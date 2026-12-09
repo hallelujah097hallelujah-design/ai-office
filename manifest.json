@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "repository": "hallelujah097hallelujah-design/ai-office",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "min_loader_version": "3.0.0",
-  "content_commit": "043aa8aab8d65fd87f2e7b4e94862abe2b8bdaf6",
-  "release_manifest_path": "releases/3.0.0.json",
-  "release_manifest_sha256": "f5f8ab35b6b6495af2360b18b0851871718d9c974480370c6358a81a631006d4"
+  "content_commit": "01c7351992cb61389ce8be88196879bf4cbebdd1",
+  "release_manifest_path": "releases/3.1.0.json",
+  "release_manifest_sha256": "c2c1dee398c3448c661641f2bbcf659611e92519e3430279e0ffbbf24a265cbb"
 }
