@@ -50,6 +50,13 @@ jobs:
       - name: Verify activity display rules
         run: node --test tests/pixel-state.test.mjs
 
+      - name: Verify finished UI installation
+        shell: bash
+        run: |
+          office_preview_dir="$(mktemp -d)"
+          python3 -B scripts/prepare_office.py install --bundle . --destination "$office_preview_dir"
+          python3 -B scripts/prepare_office.py verify --bundle . --destination "$office_preview_dir"
+
       - name: Prepare release commits and publish once
         env:
           RELEASE_EXPECTED_HEAD: ${{ steps.base.outputs.sha }}

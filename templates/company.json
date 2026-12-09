@@ -9,12 +9,58 @@
   "office_url": null,
   "global_stop": false,
   "permissions": [],
-  "budgets": {"monthly_amount": null, "currency": "JPY", "image_generations": null, "research_credits": null},
-  "connections": {"wordpress": null, "xserver": null, "google": null, "rakko": null, "offer_catalogs": {"a8": null, "afb": null, "accesstrade": null, "moshimo": null}},
-  "storage": {"notion": {"results_root": null, "design_rules_root": null}},
-  "runtime": {"analytics_connection_status": "unchecked", "agents": "unchecked", "scheduling": "unchecked", "authenticated_page": "unchecked", "persistent_state": "unchecked"},
+  "budgets": {
+    "monthly_amount": null,
+    "currency": "JPY",
+    "image_generations": null,
+    "research_credits": null
+  },
+  "connections": {
+    "wordpress": null,
+    "xserver": null,
+    "google": null,
+    "rakko": null,
+    "offer_catalogs": {
+      "a8": null,
+      "afb": null,
+      "accesstrade": null,
+      "moshimo": null
+    }
+  },
+  "storage": {
+    "notion": {
+      "results_root": null,
+      "design_rules_root": null
+    }
+  },
+  "runtime": {
+    "analytics_connection_status": "unchecked",
+    "agents": "unchecked",
+    "scheduling": "unchecked",
+    "authenticated_page": "unchecked",
+    "persistent_state": "unchecked"
+  },
   "forbidden_tools": [],
   "existing_schedules": [],
   "instructions": [],
-  "note": "本人専用の保存先へ複製する。接続には参照IDだけを保存し、キー/パスワードを入れない。空欄は未接続であり許可済みではない。"
+  "note": "本人専用の保存先へ複製する。接続には参照IDだけを保存し、キー/パスワードを入れない。空欄は未接続であり許可済みではない。",
+  "office_binding": {
+    "managing_dot_ref": null,
+    "managing_task_ref": null,
+    "skill_access_status": "unchecked",
+    "skill_source_ref": null,
+    "rules_version": null,
+    "ui_template_id": "ai-office-pixel",
+    "ui_version": null,
+    "ui_installation_receipt_ref": null,
+    "ui_files_status": "unchecked",
+    "deployment_status": "unchecked",
+    "private_ledger_ref": null,
+    "state_report_route_ref": null,
+    "state_report_status": "unchecked",
+    "instruction_route_ref": null,
+    "instruction_delivery_status": "unchecked",
+    "last_verified_at": null,
+    "evidence_refs": []
+  }
 }

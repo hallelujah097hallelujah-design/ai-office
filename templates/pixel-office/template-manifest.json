@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "template_id": "ai-office-pixel",
+  "ui_version": "1.0.0",
+  "default_mode": "live",
+  "files": [
+    {
+      "path": "index.html",
+      "bytes": 7318,
+      "sha256": "0d633037200dca313efb23a278cd68b495f3f6dd9b6eb21050cd85b3c84fd9ad"
+    },
+    {
+      "path": "styles.css",
+      "bytes": 35545,
+      "sha256": "d1d90d1bd978ed95cc0fe6dd0c651915138b7935ac78479b85ae41c9ca813b51"
+    },
+    {
+      "path": "app.js",
+      "bytes": 37065,
+      "sha256": "f732a5fe51a1f8ee6f9f5697b56a4cdf1fc4eaeb3b84a9a9419fe683cb71469f"
+    },
+    {
+      "path": "state.js",
+      "bytes": 8616,
+      "sha256": "3f463777e0f6c0600d450132ef912f4f1490881b2be13af3079f2d1081cc1a9b"
+    },
+    {
+      "path": "demo-data.js",
+      "bytes": 5860,
+      "sha256": "a9d91877f9d4c7fe0ed8e717e905b1c31a1e3060c27b4417c3bc68d5c3415dce"
+    },
+    {
+      "path": "assets/office-floor.webp",
+      "bytes": 527996,
+      "sha256": "3c933d05bd26fa1248bd0410dbba2a4c4733060f45583fe64df508b15b3cb86e"
+    },
+    {
+      "path": "assets/employee-sprite.webp",
+      "bytes": 171844,
+      "sha256": "8e51b7c2226c004476ecbc1e9af1be513f3dc792570b17f3e32d94d3d7a11761"
+    }
+  ]
+}

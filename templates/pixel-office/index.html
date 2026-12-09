@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja" data-office-mode="demo">
+<html lang="ja" data-office-mode="live" data-office-template="ai-office-pixel" data-office-template-version="1.0.0">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -13,9 +13,9 @@
   <header class="app-header">
     <a class="brand" href="./" aria-label="AIオフィス ホーム">
       <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
-      <span class="brand-copy"><span class="brand-title"><strong>AIオフィス</strong><span class="mode-stamp" id="mode-stamp" title="動きの見本・サンプルデータ">見本</span></span><small>YOUR MEDIA COMPANY</small></span>
+      <span class="brand-copy"><span class="brand-title"><strong>AIオフィス</strong><span class="mode-stamp" id="mode-stamp" title="実行記録の接続を確認しています">接続待ち</span></span><small>YOUR MEDIA COMPANY</small></span>
     </a>
-    <div class="header-center"><span class="live-indicator" id="connection-status">見本を表示中</span><time class="header-clock" id="office-clock"></time></div>
+    <div class="header-center"><span class="live-indicator" id="connection-status">接続を確認中</span><time class="header-clock" id="office-clock"></time></div>
     <div class="header-actions">
       <button class="button button-quiet" id="settings-button" type="button"><span aria-hidden="true">⚙</span> 表示設定</button>
       <button class="button button-primary" id="president-button" type="button"><span class="mini-building" aria-hidden="true">▥</span> 社長室<span class="count-pill" id="decision-count" hidden></span></button>
@@ -53,7 +53,7 @@
         <aside class="detail-panel" id="details-panel" aria-labelledby="detail-heading"><div id="detail-content"></div></aside>
         <section class="activity-panel" aria-labelledby="activity-heading"><div class="section-heading"><h2 id="activity-heading">このフロアの動き</h2><span class="section-note">記録から、仕事の流れをたどる</span></div><div class="activity-list" id="activity-list"></div></section>
       </div>
-      <footer class="workspace-footer"><span id="office-name"></span><span>作業の状態と、判断の理由をひとつの場所に。</span></footer>
+      <footer class="workspace-footer"><span id="office-name"></span><span>作業の状態と、判断の理由をひとつの場所に。</span><span>表示版 1.0.0</span></footer>
     </main>
   </div>
 

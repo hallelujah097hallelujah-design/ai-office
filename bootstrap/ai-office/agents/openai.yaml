@@ -1,4 +1,4 @@
 interface:
   display_name: "AIオフィス"
   short_description: "フロアを切り替えるドット絵オフィスでメディア運営・監査・判断記録を回す"
-  default_prompt: "$ai-office を使い、私専用のAIオフィスを立ち上げてください。"
+  default_prompt: "$ai-office を使い、このDotを私のAIオフィスの担当にしてください。完成済みの共通画面を配置・照合し、本人の台帳と接続してください。"

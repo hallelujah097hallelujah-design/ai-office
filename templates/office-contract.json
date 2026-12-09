@@ -283,7 +283,31 @@
       "at",
       "from_department",
       "to_department"
-    ]
+    ],
+    "distribution": {
+      "template_id": "ai-office-pixel",
+      "ui_version": "1.0.0",
+      "template_manifest": "templates/pixel-office/template-manifest.json",
+      "installer": "scripts/prepare_office.py",
+      "default_mode": "live",
+      "demo_query": "?mode=demo",
+      "runtime_files": [
+        "index.html",
+        "styles.css",
+        "app.js",
+        "state.js",
+        "demo-data.js",
+        "assets/office-floor.webp",
+        "assets/employee-sprite.webp"
+      ],
+      "copy_exact_bytes": true,
+      "regenerate_per_student": false,
+      "verify_final_static_directory": true,
+      "adapter_location": "outside_shared_ui",
+      "installation_receipt": "office-installation.json",
+      "file_match_proves_deployment": false,
+      "file_match_proves_backend_connection": false
+    }
   },
   "test_required": [
     "save-reload",
