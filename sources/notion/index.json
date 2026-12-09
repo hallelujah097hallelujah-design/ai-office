@@ -1,0 +1,421 @@
+{
+  "schema_version": 1,
+  "exported_on": "2026-12-09",
+  "timezone": "Asia/Tokyo",
+  "source_system": "User-designated Notion prompt collection",
+  "source_scope": {
+    "collection_pages": 1,
+    "direct_prompt_pages": 9,
+    "databases": 2,
+    "database_rows": 6,
+    "unique_database_prompt_bodies": 3,
+    "database_row_queries_complete": true
+  },
+  "retrieval_notes": [
+    "The connector returned snapshots with as-of dates; exported_on is not a claim of live source refresh.",
+    "No truncated or unknown_block metadata was returned. Content delimiters and returned bodies were checked; absence of a flag is not proof that unsupported blocks cannot exist.",
+    "Private Notion IDs and destination URLs, teacher catalog sheets, conversation links and individual runtime records are excluded from public metadata.",
+    "Main prompt bodies are preserved except declared sanitization and link localization. DB material is reusable procedure extraction, not a full public copy of private records."
+  ],
+  "routing": "../../rules/notion-routing.md",
+  "settings_references": [
+    "connections.offer_catalogs.a8",
+    "connections.offer_catalogs.afb",
+    "connections.offer_catalogs.accesstrade",
+    "connections.offer_catalogs.moshimo",
+    "storage.notion.results_root",
+    "storage.notion.design_rules_root",
+    "runtime.analytics_connection_status"
+  ],
+  "sources": [
+    {
+      "source_key": "collection-index",
+      "title": "プロンプト集",
+      "path": "collection-index.md",
+      "stages": [
+        "routing"
+      ],
+      "source_role": "collection_index_with_legacy_numbering",
+      "page_last_edited_at": "2026-11-10T04:15:34.842Z",
+      "source_snapshot_as_of": "2026-11-10T04:15:41.038Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "ba83a70f64d5647f43b3ff0e298ffab65fe1fba894726c703dac0757684dae99",
+      "public_body_sha256": "cda58567e8371df29a378a3804d2ca165b1d1bd893b3e86d73f667403c40ee53",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 12,
+        "private_notion_destination_replaced": 1,
+        "private_database_identifiers_removed": 2
+      },
+      "public_file_sha256": "c4523dbefbfad2970775129cd9c4617afa1f2d88d7c24baf0915968dede31a09"
+    },
+    {
+      "source_key": "startup-research",
+      "title": "⓪新規サイト立ち上げリサーチ｜一括実行・共通ルール",
+      "path": "startup-research.md",
+      "stages": [
+        "floor_planning",
+        "genre_discovery"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-10T04:15:36.119Z",
+      "source_snapshot_as_of": "2026-11-10T04:15:36.119Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "5dd61b94834f387e85ff39a82de807e74848dc321e812a886e2a282f151e4fc7",
+      "public_body_sha256": "12ade7b5e3b94a6e24c9495eb9bf6f8a702a4dbbafea41e04cf5d9a193140148",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 4,
+        "private_notion_destination_replaced": 1
+      },
+      "public_file_sha256": "f52bedd21c4a9ad4f8ea5072d951abe1c1645ed7fe5ed9e326ad0d252ac4b687"
+    },
+    {
+      "source_key": "offer-research",
+      "title": "①案件リサーチプロンプト",
+      "path": "offer-research.md",
+      "stages": [
+        "offer_research"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-08T15:06:02.011Z",
+      "source_snapshot_as_of": "2026-11-08T15:06:09.866Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "87bf29b6c0f559a6ef58e566412e34a4afc4897a0c75d4496668d7b383bb1502",
+      "public_body_sha256": "4b976e6e6e4948785f1251737779b574bf2c6af2836c15059f84dc180d1f4662",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1,
+        "private_offer_catalog_url_replaced": 4
+      },
+      "public_file_sha256": "f4ee980af60166f0c3df5a5acb84b59d17cf05d3d64f55a262db13d42d9bc6ab"
+    },
+    {
+      "source_key": "genre-user-understanding",
+      "title": "②ジャンル・ユーザー理解プロンプト",
+      "path": "genre-user-understanding.md",
+      "stages": [
+        "genre_research",
+        "reader_research"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-08T08:17:02.110Z",
+      "source_snapshot_as_of": "2026-11-08T08:17:02.110Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "566d49c80d3165167dea9003596bc469a9f055d88edd857d7a71a4e3e2390f28",
+      "public_body_sha256": "cb989244804fb994f2938bacd17b44a4fcd6370832bd91122fae10417b5d2b38",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1
+      },
+      "public_file_sha256": "8e5bd5b2d1f50d07d619c59ad2e48dca1290411b879a0685e6fba75958df828d"
+    },
+    {
+      "source_key": "keyword-competitor-research",
+      "title": "③商標キーワード・競合リサーチプロンプト",
+      "path": "keyword-competitor-research.md",
+      "stages": [
+        "keyword_discovery",
+        "intent_grouping"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-09T13:40:28.575Z",
+      "source_snapshot_as_of": "2026-11-09T13:40:28.575Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "51d2fe423a88e61d61b822e3ade7ea722163504b4ba69b7cf566717afdca3e5d",
+      "public_body_sha256": "76965cd46ae7de7d088c825897442e5292c4aba2251a959d691bcc6659261b60",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1
+      },
+      "public_file_sha256": "a91a5a3e3255658f0c81deda632651be2939c1610577552676f56aeee6105d05"
+    },
+    {
+      "source_key": "image-creation",
+      "title": "④画像作成プロンプト",
+      "path": "image-creation.md",
+      "stages": [
+        "image_production"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-10T04:15:39.466Z",
+      "source_snapshot_as_of": "2026-11-10T04:15:39.466Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "22148b3f3121a9efbd851176960800155dc693041e51ecc24e8784800722e0d9",
+      "public_body_sha256": "a017a45bbb4886a6ccd523aad8d55b28fccfc52f492f21ce59d31f4aa397b6af",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1
+      },
+      "public_file_sha256": "edd711853ea8783ca320bfd4629baebb398b72118ed057923fd513623914a5a5"
+    },
+    {
+      "source_key": "freshness-rewrite",
+      "title": "⑤鮮度リライトプロンプト",
+      "path": "freshness-rewrite.md",
+      "stages": [
+        "freshness_review",
+        "event_rewrite"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-10T04:15:39.990Z",
+      "source_snapshot_as_of": "2026-11-10T04:15:39.990Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "05c0ffd0cf2b2d389143370e8bbdd577049ebf406cbce8e05562abfc0fa6acb1",
+      "public_body_sha256": "7a55b3e25238b2a3ea58218024d4a1f02c538653226594fc44b3c48c624854cb",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1
+      },
+      "public_file_sha256": "62a01f4fe5113fb139aa31ae3a8c1df869f60cbe6862cf3c370c7b2d995a1d11"
+    },
+    {
+      "source_key": "seo-rewrite",
+      "title": "⑥SEOリライトプロンプト",
+      "path": "seo-rewrite.md",
+      "stages": [
+        "performance_review",
+        "seo_rewrite"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-10T04:15:40.524Z",
+      "source_snapshot_as_of": "2026-11-10T04:15:40.524Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "cb2383b38948228edf4228018075b44a5d6cfc77b2321080906445c320e0252e",
+      "public_body_sha256": "cfd470c6539a126598b3cadb527a1c891ad882068f77170e0610c4aee45f28f3",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1,
+        "malformed_link_repaired": 1,
+        "personal_runtime_observation_replaced": 1
+      },
+      "public_file_sha256": "0d8d945e2d25963ab9b4328c388ba9e693f9ddcf2c614136e9d8297b8a8020f7"
+    },
+    {
+      "source_key": "rakuten-links",
+      "title": "⑦楽天リンク設置プロンプト",
+      "path": "rakuten-links.md",
+      "stages": [
+        "monetization",
+        "link_maintenance"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-10T04:15:41.038Z",
+      "source_snapshot_as_of": "2026-11-10T04:15:41.038Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "46eef3244e4326c71dbb4114e3bc2a487b81fb2ccf1ae1042a91e66df5bef54f",
+      "public_body_sha256": "33c0a4a14f602c8d4dd46b6cfc1aa859624f148b96eec50e39347c542a324cb9",
+      "body_byte_identical": false,
+      "transformations": {
+        "common_source_links_localized": 1
+      },
+      "public_file_sha256": "4d582f906f742d7e5f1985fd85d2033d9ccfd62a01dde3c2ce8253e6381089b7"
+    },
+    {
+      "source_key": "site-design",
+      "title": "サイトデザインプロンプト",
+      "path": "site-design.md",
+      "stages": [
+        "site_design",
+        "brand_adoption"
+      ],
+      "source_role": "current_prompt",
+      "page_last_edited_at": "2026-11-10T04:14:44.505Z",
+      "source_snapshot_as_of": "2026-11-10T04:14:44.550Z",
+      "exported_on": "2026-12-09",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "sanitized_full_body",
+      "original_body_sha256": "51f19225f1597361ba7d5b95360fae4dfbaf59f74ed8d5ab019c749f7ac19065",
+      "public_body_sha256": "44276e69b7f7c29cee964c9eb2bc4f3304e5c4e0ae8ff9decd7ace2c85f98a92",
+      "body_byte_identical": false,
+      "transformations": {
+        "private_notion_destination_replaced": 4,
+        "personal_prepared_storage_claim_replaced": 2
+      },
+      "public_file_sha256": "1a6c50ab8614ca0b61b03a45b9a11bc72cfae59a34b59d5df1474f479f5730d6"
+    },
+    {
+      "source_key": "common-image-criteria",
+      "title": "画像制作プロンプト｜共通判断基準 v1",
+      "path": "common-image-criteria.md",
+      "stages": [
+        "image_production_reference"
+      ],
+      "source_role": "draft_reference_only",
+      "database_status": "案・要確認",
+      "database_updated_on": "2026-11-04",
+      "page_last_edited_at": "2026-11-06T23:34:23.014Z",
+      "source_snapshot_as_of": "2026-11-06T23:34:23.014Z",
+      "exported_on": "2026-12-09",
+      "duplicate_count": 1,
+      "duplicate_body_byte_identical": true,
+      "duplicate_last_edited_at": "2026-11-09T15:58:09.536Z",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "procedure_extraction_personal_records_omitted",
+      "original_body_sha256": "d74594797b30a40f2c289ce211dfd17d93a1e034a0b96eb083550135768c17c1",
+      "public_body_sha256": "a3566d4a7dbb13f070976c5c92beba46a586c22ec96b98187cfcf73962503dbb",
+      "body_byte_identical": false,
+      "transformations": {
+        "private_notion_reference_removed": 1,
+        "private_conversation_reference_removed": 7,
+        "private_spreadsheet_reference_removed": 1
+      },
+      "excluded_sections": [
+        "personal_validation_records",
+        "personal_adoption_history",
+        "personal_site_plan_records"
+      ],
+      "public_file_sha256": "e65fc1ef9afbb6534507dbaf45436b8a7d93f92711bd622c438e6b431bdcfc62"
+    },
+    {
+      "source_key": "person-image-profile",
+      "title": "画像制作｜commons ED記事設定 v1",
+      "path": "image-profile-fields.md",
+      "stages": [
+        "image_production_reference"
+      ],
+      "source_role": "draft_reference_only",
+      "database_status": "案・要確認",
+      "database_updated_on": "2026-11-04",
+      "page_last_edited_at": "2026-11-04T06:24:34.437Z",
+      "source_snapshot_as_of": "2026-11-04T06:24:34.437Z",
+      "exported_on": "2026-12-09",
+      "duplicate_count": 1,
+      "duplicate_body_byte_identical": true,
+      "duplicate_last_edited_at": "2026-11-09T15:58:09.605Z",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "procedure_extraction_personal_records_omitted",
+      "original_body_sha256": "5074bdeb92b611fffbdbdff66db9a8bd8f39bc58774e518097e7bd2b867c3361",
+      "public_body_sha256": "febdd4c6b1e09d9aa1a0ec7a060d17d4bdc9c531dc0bb8cd074519a18b3377a4",
+      "body_byte_identical": false,
+      "transformations": {
+        "private_conversation_reference_removed": 2
+      },
+      "excluded_sections": [
+        "personal_site_configuration_values",
+        "personal_adoption_history",
+        "private_source_records"
+      ],
+      "public_file_sha256": "febdd4c6b1e09d9aa1a0ec7a060d17d4bdc9c531dc0bb8cd074519a18b3377a4"
+    },
+    {
+      "source_key": "duo-image-profile",
+      "title": "画像制作｜みんシム設定 v1",
+      "path": "image-profile-fields.md",
+      "stages": [
+        "image_production_reference"
+      ],
+      "source_role": "draft_reference_only",
+      "database_status": "案・要確認",
+      "database_updated_on": "2026-11-04",
+      "page_last_edited_at": "2026-11-04T06:25:20.170Z",
+      "source_snapshot_as_of": "2026-11-04T06:25:20.170Z",
+      "exported_on": "2026-12-09",
+      "duplicate_count": 1,
+      "duplicate_body_byte_identical": true,
+      "duplicate_last_edited_at": "2026-11-09T15:58:09.711Z",
+      "completeness": {
+        "content_delimiters_present": true,
+        "truncated": "not_reported",
+        "unknown_block_count": "not_reported",
+        "all_returned_body_processed": true
+      },
+      "public_treatment": "procedure_extraction_personal_records_omitted",
+      "original_body_sha256": "c750c5d82bbc7288cf1e59ac71b42d0729159145e775dc52249e056995d33dc0",
+      "public_body_sha256": "febdd4c6b1e09d9aa1a0ec7a060d17d4bdc9c531dc0bb8cd074519a18b3377a4",
+      "body_byte_identical": false,
+      "transformations": {
+        "private_conversation_reference_removed": 2,
+        "private_design_reference_removed": 1
+      },
+      "excluded_sections": [
+        "personal_site_configuration_values",
+        "personal_adoption_history",
+        "private_source_records"
+      ],
+      "public_file_sha256": "febdd4c6b1e09d9aa1a0ec7a060d17d4bdc9c531dc0bb8cd074519a18b3377a4"
+    }
+  ],
+  "generated_reference_files": [
+    "database-schema.md",
+    "image-profile-fields.md"
+  ]
+}

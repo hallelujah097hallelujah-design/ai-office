@@ -1,0 +1,12 @@
+interface:
+  display_name: yamaken-seo-image
+  short_description: SEO記事の画像を依頼リストから作成
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

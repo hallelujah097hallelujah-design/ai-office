@@ -1,0 +1,388 @@
+{
+  "schema_version": 1,
+  "repository": "hallelujah097hallelujah-design/ai-office",
+  "version": "3.0.0",
+  "entrypoint": "rules/operating-model.md",
+  "files": [
+    {
+      "path": "rules/article-production.md",
+      "bytes": 21395,
+      "sha256": "8bf3fa8398c4bdc3d182591c04389df350690edd71cc8e8e10f1cd6bd12ff45d"
+    },
+    {
+      "path": "rules/floor-launch.md",
+      "bytes": 3298,
+      "sha256": "58e9babfc32ceab871772ee9d5fa3a1b2be0781220d6b94cbf065621873bbbf3"
+    },
+    {
+      "path": "rules/genre-keyword.md",
+      "bytes": 2774,
+      "sha256": "dbffa6bfcf6a20eec17da31bc94df68379feb45156b516088db9bacad22b1c91"
+    },
+    {
+      "path": "rules/image-production.md",
+      "bytes": 18913,
+      "sha256": "59e44b7c57b840527d1695abb3f6f2a58beb43e309bbfe8e488e2bc60b4c48ec"
+    },
+    {
+      "path": "rules/knowledge-priority.md",
+      "bytes": 3503,
+      "sha256": "3733d15ef1270baa8484ffc4ea1a58d9b7f4b031dcc719610b964d18adc30c46"
+    },
+    {
+      "path": "rules/learning-log.md",
+      "bytes": 1745,
+      "sha256": "87288273371160e26471716f02c6d3d5c16a3c45243021613c5b13f21ad8aa5e"
+    },
+    {
+      "path": "rules/maintenance.md",
+      "bytes": 2660,
+      "sha256": "9822dc7a598b13cf43939e16b8ec9b5c57c8514f4187e99d288846dc49e7c8fc"
+    },
+    {
+      "path": "rules/notion-routing.md",
+      "bytes": 17648,
+      "sha256": "5a811be5a2089d164516df0f94190ae3657b1b8d3e4905ca4b743837e660420e"
+    },
+    {
+      "path": "rules/office-page.md",
+      "bytes": 2830,
+      "sha256": "be750734d9c3df6c9fb1376db5fc1d88354697e4a7f860c7e78921d2c6e7992d"
+    },
+    {
+      "path": "rules/onboarding.md",
+      "bytes": 2908,
+      "sha256": "dc7980d1b8244b7922c7a63df9f221495d49c476351185cf277668c571e63065"
+    },
+    {
+      "path": "rules/operating-model.md",
+      "bytes": 3004,
+      "sha256": "962e71afcfa18890fa6a1cc10f78eddb63eb2e1363c48dbfa8df30cac2a049b7"
+    },
+    {
+      "path": "rules/orchestration.md",
+      "bytes": 5399,
+      "sha256": "09db2c70ff716a2251c4b6510def85a5da9d641815af7bb19cc11e55dadde1f3"
+    },
+    {
+      "path": "rules/permissions.md",
+      "bytes": 2703,
+      "sha256": "323ed184d162a3b2da38bee5fc5b0d4d5edf10718f831fe471e62060061e7d7f"
+    },
+    {
+      "path": "rules/publishing.md",
+      "bytes": 2661,
+      "sha256": "7e3b2f8069eb18b8d13a15d2a022ea5912980bb3b4a5bb39ab5d77e06c8462d3"
+    },
+    {
+      "path": "rules/release-management.md",
+      "bytes": 7135,
+      "sha256": "8fe08a1c8750ca5a0343363e1384c5f26a02d714df6e36350d7de8dff98e7feb"
+    },
+    {
+      "path": "rules/site-structure.md",
+      "bytes": 16693,
+      "sha256": "b8f63fdb0f60983b83a77a516cfe1b2c0bc404081406dbc6beb7d230a8406598"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/SKILL.md",
+      "bytes": 5827,
+      "sha256": "ff23209427c5744191b1e135121f916a4ff57d030b45d096ff0babc026630422"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/agents/openai.yaml",
+      "bytes": 264,
+      "sha256": "33d50382df9d2ea125bc28827586a8bf625ddd71b35755f9631dadeb81edab11"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/assets/icon.svg",
+      "bytes": 1210,
+      "sha256": "49315dda7125ec5fc77ef5f2b96126d8b2121c6e72944b4702972e90f321d3ee"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/references/decoration_rules.md",
+      "bytes": 3710,
+      "sha256": "99f9eb00d088607723735a9a2611c1d84128246b51d253a676364592c1379dd6"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/references/image_requests.md",
+      "bytes": 6042,
+      "sha256": "0621f104bd300c27cb0dfd854380c838453f317ab5dcc105f7d02d9350747661"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/references/parts.md",
+      "bytes": 4572,
+      "sha256": "97b46058d1e131c97459d51bcd4729830d90827566d235e2a77af1f14128e25d"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/references/preview_check.md",
+      "bytes": 2640,
+      "sha256": "188b48701f2ff6044dd765be423360d5f8f3e17607814d43b37133fecea898d6"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-finish/scripts/check_decoration.py",
+      "bytes": 8120,
+      "sha256": "cc69476cc55634331c1fdbd0ba1f936e144fc2743e7921be2054207361382ef5"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-image/SKILL.md",
+      "bytes": 7814,
+      "sha256": "525c1beb64c8e6f45ee5d4f16d079f44877d3ecd6f357dfbb59ac4a967f8d988"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-image/agents/openai.yaml",
+      "bytes": 269,
+      "sha256": "534a96112ab339a93e2a398e3f14a9b87ab07d6d6204630edbef56000bbd6ac8"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-image/assets/icon.svg",
+      "bytes": 1210,
+      "sha256": "49315dda7125ec5fc77ef5f2b96126d8b2121c6e72944b4702972e90f321d3ee"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-image/references/prompt_guide.md",
+      "bytes": 3190,
+      "sha256": "4657226e2542eb3a478d26d4a1b31aedd38c8e69cb74ef69ec5b047539218fba"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-image/scripts/finish_image.py",
+      "bytes": 10709,
+      "sha256": "73e16607e60e48f5c5d7c4d96a0127ef34a39d44cbe139aae8fb5b34fa322641"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-pipeline/SKILL.md",
+      "bytes": 7008,
+      "sha256": "da0a1a4a3cfffdf8b1506877def5cae11dd5e4f282a03c6af32abfdeb0eb00b2"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-pipeline/agents/openai.yaml",
+      "bytes": 278,
+      "sha256": "a36852ed77ac64c241f6d508499e427b1c4a9311c12b95ceb507545b5f513e92"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-pipeline/assets/icon.svg",
+      "bytes": 1210,
+      "sha256": "49315dda7125ec5fc77ef5f2b96126d8b2121c6e72944b4702972e90f321d3ee"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-research/SKILL.md",
+      "bytes": 7431,
+      "sha256": "62a5325325fe81caaa11db8fd202229eadd838876e4551957a766c0dc143ccab"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-research/agents/openai.yaml",
+      "bytes": 266,
+      "sha256": "0e70d758212db4017dfd6f092b0d60f00549d5d2e6509adce016984116cbe932"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-research/assets/icon.svg",
+      "bytes": 1210,
+      "sha256": "49315dda7125ec5fc77ef5f2b96126d8b2121c6e72944b4702972e90f321d3ee"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-research/references/conclusion_sheet.md",
+      "bytes": 6069,
+      "sha256": "cac1167095665ea96f0e546d610da0525f7edf554190625e8920184d15aeceda"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-research/references/research_guide.md",
+      "bytes": 20746,
+      "sha256": "4c058148717cda9ce9c4596c7d4618f09897d2f156a95fc89f1194f52a686c12"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/SKILL.md",
+      "bytes": 8202,
+      "sha256": "9494a29adbfb61f9e4e8e180d368d55f978a5811d6c48bc8e690dc8243156c98"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/agents/openai.yaml",
+      "bytes": 259,
+      "sha256": "26db38c1e7c1893cca08d27157baede10ae7b3f703e1823ebbebb8c0e9c2a3b9"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/assets/icon.svg",
+      "bytes": 1210,
+      "sha256": "49315dda7125ec5fc77ef5f2b96126d8b2121c6e72944b4702972e90f321d3ee"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
+      "bytes": 5547,
+      "sha256": "c6ee3448e97ee915ab5f9deae9487ee58f8b18e7395923be32d389d1bb91afeb"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/references/review_articles.md",
+      "bytes": 2907,
+      "sha256": "70df7f4aa0e3946a1134147d82ee6b6e37529b7ff6a1f8dd040b1b78b4c49fd8"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/references/structure.md",
+      "bytes": 3638,
+      "sha256": "a27ac49094a4e2158031a258dbd992764c72c7eb9cd9b30b1fafe6bcbd67bb4b"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/references/swell_html.md",
+      "bytes": 6622,
+      "sha256": "ce0e8232d0ee7ef29c532ac81459cba684af947a91fcd94e77ea79f7ab3a1362"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/references/writing.md",
+      "bytes": 13045,
+      "sha256": "dea404ad3ac9b7fb0d36045d7bbb0e90162b804cf60511f36825f1ef24052ff3"
+    },
+    {
+      "path": "sources/article-skills/yamaken-seo-writing/scripts/check_article.py",
+      "bytes": 12340,
+      "sha256": "118cc41ad33cd5028b9dcbdbf529ee1ca41a480e7b74cb862366547afa06ddd8"
+    },
+    {
+      "path": "sources/notion/collection-index.md",
+      "bytes": 3161,
+      "sha256": "c4523dbefbfad2970775129cd9c4617afa1f2d88d7c24baf0915968dede31a09"
+    },
+    {
+      "path": "sources/notion/common-image-criteria.md",
+      "bytes": 6699,
+      "sha256": "e65fc1ef9afbb6534507dbaf45436b8a7d93f92711bd622c438e6b431bdcfc62"
+    },
+    {
+      "path": "sources/notion/database-schema.md",
+      "bytes": 1668,
+      "sha256": "52a41879530803fa4d2b0265dfb3a4932f32f8767649be24660723a975003bea"
+    },
+    {
+      "path": "sources/notion/freshness-rewrite.md",
+      "bytes": 22559,
+      "sha256": "62a01f4fe5113fb139aa31ae3a8c1df869f60cbe6862cf3c370c7b2d995a1d11"
+    },
+    {
+      "path": "sources/notion/genre-user-understanding.md",
+      "bytes": 3259,
+      "sha256": "8e5bd5b2d1f50d07d619c59ad2e48dca1290411b879a0685e6fba75958df828d"
+    },
+    {
+      "path": "sources/notion/image-creation.md",
+      "bytes": 28844,
+      "sha256": "edd711853ea8783ca320bfd4629baebb398b72118ed057923fd513623914a5a5"
+    },
+    {
+      "path": "sources/notion/image-profile-fields.md",
+      "bytes": 3023,
+      "sha256": "febdd4c6b1e09d9aa1a0ec7a060d17d4bdc9c531dc0bb8cd074519a18b3377a4"
+    },
+    {
+      "path": "sources/notion/index.json",
+      "bytes": 17158,
+      "sha256": "2298632b037e331cd6295234c3903b7ad499a2b32e0a2e5d15b539b531bcac93"
+    },
+    {
+      "path": "sources/notion/keyword-competitor-research.md",
+      "bytes": 26173,
+      "sha256": "a91a5a3e3255658f0c81deda632651be2939c1610577552676f56aeee6105d05"
+    },
+    {
+      "path": "sources/notion/offer-research.md",
+      "bytes": 3916,
+      "sha256": "f4ee980af60166f0c3df5a5acb84b59d17cf05d3d64f55a262db13d42d9bc6ab"
+    },
+    {
+      "path": "sources/notion/rakuten-links.md",
+      "bytes": 18302,
+      "sha256": "4d582f906f742d7e5f1985fd85d2033d9ccfd62a01dde3c2ce8253e6381089b7"
+    },
+    {
+      "path": "sources/notion/seo-rewrite.md",
+      "bytes": 34799,
+      "sha256": "0d8d945e2d25963ab9b4328c388ba9e693f9ddcf2c614136e9d8297b8a8020f7"
+    },
+    {
+      "path": "sources/notion/site-design.md",
+      "bytes": 15752,
+      "sha256": "1a6c50ab8614ca0b61b03a45b9a11bc72cfae59a34b59d5df1474f479f5730d6"
+    },
+    {
+      "path": "sources/notion/startup-research.md",
+      "bytes": 14877,
+      "sha256": "f52bedd21c4a9ad4f8ea5072d951abe1c1645ed7fe5ed9e326ad0d252ac4b687"
+    },
+    {
+      "path": "sources/site-structure/site-structure-manual.md",
+      "bytes": 28992,
+      "sha256": "e1edaa3d9d3d6ba7cf95262264310e90173f99e102a321c77cd72ca4981071e9"
+    },
+    {
+      "path": "sources/upload-manifest.json",
+      "bytes": 9384,
+      "sha256": "0fc63bc4b76fb360c04ef7e16312872e599e5f581ff6178ef7ab32dcb4ddf0f5"
+    },
+    {
+      "path": "templates/company.json",
+      "bytes": 1031,
+      "sha256": "58c75d922abbdcd3e0060bd7854f272789eff267eb72ce7d06252d8e6ef18739"
+    },
+    {
+      "path": "templates/decision-record.json",
+      "bytes": 464,
+      "sha256": "763b9172f389d66032ff9b2f00b3710aadc7dac133faeee2ae552ea301d67aa1"
+    },
+    {
+      "path": "templates/floor.json",
+      "bytes": 1045,
+      "sha256": "2b801614980518946e628fd81e23cd150c88d6c1a06dba4d305ae9a70d5613ca"
+    },
+    {
+      "path": "templates/genre-research.csv",
+      "bytes": 184,
+      "sha256": "9bb4811b2a312b1a489d168a9db2bbacb8e0bc8c5fa44a6ea40432dfbc9d4e81"
+    },
+    {
+      "path": "templates/handoff.json",
+      "bytes": 1095,
+      "sha256": "c4a22358c4d4657cb5f80c0a2719681d22724b70c7ca095d72015ade423ef147"
+    },
+    {
+      "path": "templates/intent-map.csv",
+      "bytes": 116,
+      "sha256": "08c892971a5a8e6d59432c56ec319b20d37cc308e3e834ab8e6f9455a05516d7"
+    },
+    {
+      "path": "templates/maintenance.csv",
+      "bytes": 125,
+      "sha256": "843deeeb5402cba859bf376e543ffe4df04eb173db32523d678a8b7d8c29fcd0"
+    },
+    {
+      "path": "templates/office-contract.json",
+      "bytes": 1384,
+      "sha256": "68da54065e58159a15823fc622eb8f4b7d9a077fa051d6608eabc4e0845737eb"
+    },
+    {
+      "path": "templates/schedule-prompts.md",
+      "bytes": 1949,
+      "sha256": "a0072f93354ba75d28b0224906c5e60be2e325e1bb89af3128fcecc70ac1d4ab"
+    },
+    {
+      "path": "templates/site-audit.md",
+      "bytes": 13764,
+      "sha256": "2e3383c605e66dfb02c6a64d4cc41b53458d1a6c69dd2d88934161cb3ea70890"
+    },
+    {
+      "path": "scripts/auto_release.py",
+      "bytes": 10682,
+      "sha256": "0cd62a03790a21cc11ee84d27177dff7d1a9fbd7009cbb104cf6f796ecff55bb"
+    },
+    {
+      "path": "scripts/build_release.py",
+      "bytes": 2836,
+      "sha256": "fc4eeae7b2c4e40fe838fb583e6d1ef1885046bccffc57c6b7d5b25c6ed7fd2a"
+    },
+    {
+      "path": "scripts/office_state.py",
+      "bytes": 10534,
+      "sha256": "f2ddd363c7320f18164637fe174bbb4f2295b41fcf2f99206b9d24c7e85d46ba"
+    },
+    {
+      "path": "scripts/validate_handoff.py",
+      "bytes": 4596,
+      "sha256": "92c778cedf26c33bef78b76ed59697000fa7c76bf64989a7ae11d7cc4a3270ce"
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+name: Publish AI Office rules
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rules/**'
+      - 'sources/**'
+      - 'templates/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/publish-rules.yml'
+  workflow_dispatch:
+
+# No PAT, deployment permission, or external service credential is required.
+permissions:
+  contents: write
+
+concurrency:
+  group: ai-office-publish-rules-main
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'hallelujah097hallelujah-design/ai-office' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Check out current main
+        # Official v7.0.1 release, verified 2026-12-09:
+        # https://github.com/actions/checkout/releases/tag/v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          clean: true
+          persist-credentials: true
+
+      - name: Record checkout HEAD
+        id: base
+        shell: bash
+        run: printf 'sha=%s\n' "$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run all repository unit tests
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Prepare release commits and publish once
+        env:
+          RELEASE_EXPECTED_HEAD: ${{ steps.base.outputs.sha }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: python3 -B scripts/auto_release.py --repo . --expected-head "$RELEASE_EXPECTED_HEAD" --push
+
+      - name: Explain recovery if publishing failed
+        if: failure()
+        run: |
+          printf '%s\n' 'Release was not confirmed. Read the failed step, then use Run workflow on current main.'
+          printf '%s\n' 'Do not force-push or rebase generated commits. Check branch rules if ordinary push was rejected.'

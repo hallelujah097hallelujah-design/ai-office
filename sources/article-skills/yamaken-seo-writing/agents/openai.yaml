@@ -1,0 +1,12 @@
+interface:
+  display_name: yamaken-seo-writing
+  short_description: SEO記事②構成と本文の執筆
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

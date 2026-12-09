@@ -1,0 +1,4 @@
+interface:
+  display_name: "AIオフィス"
+  short_description: "GitHubの共通ルールでメディア運営と部署の監査・判断記録を回す"
+  default_prompt: "$ai-office を使い、私専用のAIオフィスを立ち上げてください。"

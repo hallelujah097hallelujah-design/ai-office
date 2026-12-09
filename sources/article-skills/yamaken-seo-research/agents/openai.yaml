@@ -1,0 +1,12 @@
+interface:
+  display_name: yamaken-seo-research
+  short_description: SEO記事①調査と結論シート作成
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

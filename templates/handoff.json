@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "is_template": true,
+  "job_id": null,
+  "floor_id": null,
+  "task_type": null,
+  "stage": null,
+  "rules_version": null,
+  "content_commit": null,
+  "read_sources": [],
+  "artifact": {"ref": null, "sha256": null},
+  "roles": [
+    {"role": "worker", "agent_id": null, "run_id": null, "artifact_sha256": null, "verdict": "unreviewed", "evidence_refs": [], "rule_ids": []},
+    {"role": "peer", "agent_id": null, "run_id": null, "artifact_sha256": null, "verdict": "unreviewed", "evidence_refs": [], "rule_ids": []},
+    {"role": "supervisor", "agent_id": null, "run_id": null, "artifact_sha256": null, "verdict": "unreviewed", "evidence_refs": [], "rule_ids": []}
+  ],
+  "required_checks": [],
+  "open_issues": [],
+  "protected_reasons": [],
+  "origin_task_id": null,
+  "decision_ref": null,
+  "permission_ref": null,
+  "permission_checked_at": null,
+  "next_stage": null,
+  "next_check_at": null,
+  "updated_at": null,
+  "note": "公開前監査ではauditor役を追加。すべて実際の確認結果を入れ、ひな形を合格記録として使わない。"
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "description": "本人専用オフィスの表示と状態の契約。実装時はサーバー側で全操作の本人/対象を検証する。",
+  "resources": ["floors", "intents", "jobs", "artifacts", "runs", "reviews", "permissions", "operations", "schedules", "instructions", "events"],
+  "job_states": ["queued", "working", "peer_review", "supervisor_review", "revision", "ready_next", "blocked_evidence", "blocked_connection", "blocked_policy", "decision_required", "retry_wait", "outcome_unknown", "paused", "done"],
+  "instruction_states": ["saved", "received", "working", "decision_required", "paused", "done"],
+  "required_job_fields": ["owner_id", "floor_id", "job_id", "task_type", "stage", "state", "rules_version", "content_commit", "artifact_ref", "artifact_version", "assignee", "last_activity_at", "next_action", "next_run_at", "blocked_reason"],
+  "required_event_fields": ["event_id", "owner_id", "job_id", "actor_run_id", "event_type", "at", "summary", "evidence_refs"],
+  "display_unknown_as": "未取得",
+  "test_required": ["save-reload", "owner-isolation", "duplicate-instruction", "failure-not-success", "stop-active-and-scheduled", "mobile-navigation"],
+  "capabilities": {"server_storage": "unchecked", "owner_auth": "unchecked", "event_trigger": "unchecked", "polling_schedule": "unchecked", "actual_task_stop": "unchecked"}
+}

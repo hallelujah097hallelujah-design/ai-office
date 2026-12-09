@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "is_template": true,
+  "record_id": null,
+  "job_id": null,
+  "stage": null,
+  "rules_version": null,
+  "purpose": null,
+  "observations": [],
+  "options": [],
+  "chosen_action": null,
+  "reason_summary": null,
+  "rejected_or_omitted": [],
+  "peer_findings": [],
+  "changes": [],
+  "supervisor_criteria": [],
+  "verdict": "unreviewed",
+  "remaining_uncertainty": [],
+  "artifact_refs": [],
+  "next_action": null,
+  "recorded_at": null
+}

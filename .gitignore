@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+private/
+runtime/
+credentials/
+cache/
+test-output/

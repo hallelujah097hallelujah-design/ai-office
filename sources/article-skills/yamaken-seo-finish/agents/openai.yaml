@@ -1,0 +1,12 @@
+interface:
+  display_name: yamaken-seo-finish
+  short_description: SEO記事③装飾と画像依頼リスト
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

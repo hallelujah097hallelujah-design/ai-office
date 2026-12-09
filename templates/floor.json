@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "is_template": true,
+  "floor_id": null,
+  "site_url": null,
+  "name": null,
+  "mode": "traffic",
+  "genre": null,
+  "reader": null,
+  "status": "setup",
+  "new_articles": {"monthly_target": 100, "daily_reference": 4, "daily_min": 3, "daily_max": 10, "traffic_total_goal": [500, 1000], "asp_initial_cap": 50, "asp_approved_cap": null},
+  "permissions": [],
+  "protected_urls": [],
+  "source_rules_version": null,
+  "image": {"hero": [1200, 630], "body": [1080, 1350], "every_h2": true, "brand_status": "unselected", "brand_approval_ref": null, "official_assets_ref": null},
+  "wordpress": {"permalink": "post_name", "new_slug": "lowercase-alphanumeric-10-to-20-no-date", "theme_ref": null, "existing_slug_changes": false},
+  "schedules": {"daily_id": null, "weekly_id": null, "monthly_id": null},
+  "maintenance_enabled": true,
+  "blocked_reasons": [],
+  "note": "modeはtraffic/asp_focused/asp_broad。数値は制作目標で品質合格を免除しない。新規制作の停止と保守の停止を分ける。"
+}
