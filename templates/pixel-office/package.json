@@ -1,0 +1,7 @@
+{
+  "name": "ai-office-pixel-view",
+  "version": "3.1.0",
+  "private": true,
+  "type": "module",
+  "description": "共有AIオフィスの表示テンプレート。標準ブラウザAPIのみ。"
+}

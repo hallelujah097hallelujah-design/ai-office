@@ -47,6 +47,9 @@ jobs:
       - name: Run all repository unit tests
         run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 
+      - name: Verify activity display rules
+        run: node --test tests/pixel-state.test.mjs
+
       - name: Prepare release commits and publish once
         env:
           RELEASE_EXPECTED_HEAD: ${{ steps.base.outputs.sha }}

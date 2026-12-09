@@ -1,12 +1,317 @@
 {
   "schema_version": 1,
-  "description": "本人専用オフィスの表示と状態の契約。実装時はサーバー側で全操作の本人/対象を検証する。",
-  "resources": ["floors", "intents", "jobs", "artifacts", "runs", "reviews", "permissions", "operations", "schedules", "instructions", "events"],
-  "job_states": ["queued", "working", "peer_review", "supervisor_review", "revision", "ready_next", "blocked_evidence", "blocked_connection", "blocked_policy", "decision_required", "retry_wait", "outcome_unknown", "paused", "done"],
-  "instruction_states": ["saved", "received", "working", "decision_required", "paused", "done"],
-  "required_job_fields": ["owner_id", "floor_id", "job_id", "task_type", "stage", "state", "rules_version", "content_commit", "artifact_ref", "artifact_version", "assignee", "last_activity_at", "next_action", "next_run_at", "blocked_reason"],
-  "required_event_fields": ["event_id", "owner_id", "job_id", "actor_run_id", "event_type", "at", "summary", "evidence_refs"],
+  "ui_contract_version": 2,
+  "description": "本人専用オフィスの表示と状態の契約。標準UIはフロア切替式のピクセルオフィス。実装時はサーバー側で全操作の本人/対象を検証する。",
+  "resources": [
+    "floors",
+    "intents",
+    "jobs",
+    "artifacts",
+    "runs",
+    "reviews",
+    "permissions",
+    "operations",
+    "schedules",
+    "instructions",
+    "events"
+  ],
+  "job_states": [
+    "queued",
+    "working",
+    "peer_review",
+    "supervisor_review",
+    "revision",
+    "ready_next",
+    "handoff",
+    "blocked_evidence",
+    "blocked_connection",
+    "blocked_policy",
+    "decision_required",
+    "retry_wait",
+    "outcome_unknown",
+    "paused",
+    "done"
+  ],
+  "instruction_states": [
+    "saved",
+    "received",
+    "working",
+    "decision_required",
+    "paused",
+    "done"
+  ],
+  "required_job_fields": [
+    "owner_id",
+    "floor_id",
+    "job_id",
+    "task_type",
+    "stage",
+    "state",
+    "rules_version",
+    "content_commit",
+    "artifact_ref",
+    "artifact_version",
+    "assignee",
+    "last_activity_at",
+    "next_action",
+    "next_run_at",
+    "blocked_reason"
+  ],
+  "required_event_fields": [
+    "event_id",
+    "owner_id",
+    "job_id",
+    "actor_run_id",
+    "event_type",
+    "at",
+    "summary",
+    "evidence_refs"
+  ],
   "display_unknown_as": "未取得",
-  "test_required": ["save-reload", "owner-isolation", "duplicate-instruction", "failure-not-success", "stop-active-and-scheduled", "mobile-navigation"],
-  "capabilities": {"server_storage": "unchecked", "owner_auth": "unchecked", "event_trigger": "unchecked", "polling_schedule": "unchecked", "actual_task_stop": "unchecked"}
+  "pixel_view": {
+    "schema_version": 1,
+    "implementation": "templates/pixel-office/",
+    "layout": {
+      "desktop": [
+        "floor_navigation",
+        "pixel_office",
+        "selected_job_detail",
+        "floor_activity_log"
+      ],
+      "mobile": [
+        "horizontal_floor_tabs",
+        "scrollable_pixel_office",
+        "selected_job_detail",
+        "floor_activity_log"
+      ],
+      "primary_region": "pixel_office",
+      "preserve_floor_selection_visibility": true,
+      "keyboard_operable": true,
+      "reduced_motion_supported": true
+    },
+    "departments": [
+      {
+        "id": "research",
+        "label": "リサーチ"
+      },
+      {
+        "id": "writing",
+        "label": "記事作成"
+      },
+      {
+        "id": "images",
+        "label": "画像制作"
+      },
+      {
+        "id": "review",
+        "label": "チェック"
+      },
+      {
+        "id": "publishing",
+        "label": "公開"
+      },
+      {
+        "id": "maintenance",
+        "label": "保守"
+      }
+    ],
+    "seats_per_department": [
+      {
+        "role": "worker",
+        "label": "社員A"
+      },
+      {
+        "role": "peer",
+        "label": "社員B"
+      },
+      {
+        "role": "supervisor",
+        "label": "上司"
+      }
+    ],
+    "snapshot_fields": [
+      "schema_version",
+      "mode",
+      "office_name",
+      "updated_at",
+      "floors"
+    ],
+    "floor_fields": [
+      "id",
+      "label",
+      "name",
+      "domain",
+      "description",
+      "theme",
+      "jobs"
+    ],
+    "job_fields": [
+      "id",
+      "title",
+      "department",
+      "state",
+      "assignee",
+      "role",
+      "run_id",
+      "started_at",
+      "heartbeat_at",
+      "updated_at",
+      "next_action",
+      "blocked_reason",
+      "evidence_ref",
+      "artifact_url",
+      "logs",
+      "handoff"
+    ],
+    "log_fields": [
+      "at",
+      "actor",
+      "text",
+      "kind"
+    ],
+    "unknown_values": null,
+    "modes": [
+      "demo",
+      "live"
+    ],
+    "api": {
+      "endpoint": "/api/office-state",
+      "same_origin_only": true,
+      "read_method": "GET",
+      "poll_interval_ms": 5000,
+      "poller_count": 1,
+      "overlapping_requests": false,
+      "poll_while_hidden": false,
+      "refresh_on_visibility_return": true,
+      "failed_read_keeps_last_snapshot": true,
+      "failed_read_disables_activity_motion": true,
+      "failed_read_fallback_to_demo": false,
+      "owner_filter": "server_side"
+    },
+    "motion": {
+      "kinds": [
+        "work",
+        "review",
+        "handoff",
+        "idle",
+        "blocked",
+        "paused",
+        "stale",
+        "unknown",
+        "done"
+      ],
+      "active_kinds": [
+        "work",
+        "review",
+        "handoff"
+      ],
+      "live_requirements": [
+        "active_current_role",
+        "actual_run_id",
+        "actual_assignee",
+        "valid_recent_heartbeat",
+        "confirmed_connection"
+      ],
+      "heartbeat_ttl_ms": 120000,
+      "heartbeat_source": "execution_source",
+      "client_receipt_is_heartbeat": false,
+      "stage_name_alone_proves_activity": false,
+      "ready_next_alone_proves_handoff": false,
+      "unknown_time_animate": false,
+      "stale_time_animate": false,
+      "unexpected_future_time_animate": false,
+      "duplicate_run_shown_as_independent_workers": false,
+      "animation_changes_job_state": false,
+      "animation_changes_progress_counts": false,
+      "handoff_duration_ms": 8000
+    },
+    "demo": {
+      "visible_label": "動きの見本・サンプルデータ",
+      "label_always_visible": true,
+      "contains_personal_operating_data": false,
+      "controls_change_sample_only": true,
+      "sample_runs_are_not_actual_runs": true,
+      "sample_results_are_not_operating_results": true
+    },
+    "controls": {
+      "animation_pause": {
+        "label": "動きの表示を止める",
+        "effect": "view_only"
+      },
+      "task_stop": {
+        "effect": "active_agents_and_schedules",
+        "requires_capability": "actual_task_stop",
+        "disable_when_unconnected": true
+      },
+      "additional_instruction": {
+        "success_requires": [
+          "durable_save",
+          "returned_instruction_id"
+        ],
+        "received_is_completed": false
+      },
+      "approval": {
+        "requires": [
+          "owner_identity",
+          "target",
+          "operation",
+          "artifact_version",
+          "permission_scope"
+        ]
+      }
+    },
+    "text_rendering": "untrusted_values_as_text",
+    "artifact_url_schemes": [
+      "https",
+      "http"
+    ],
+    "migration_preserves": [
+      "owner_identity",
+      "audience",
+      "floor_ids",
+      "site_mapping",
+      "job_ids",
+      "instructions",
+      "events",
+      "permissions",
+      "connections",
+      "active_job_rules_versions"
+    ],
+    "repository_update_alone_deploys_existing_office": false,
+    "handoff_fields": [
+      "id",
+      "at",
+      "from_department",
+      "to_department"
+    ]
+  },
+  "test_required": [
+    "save-reload",
+    "owner-isolation",
+    "duplicate-instruction",
+    "failure-not-success",
+    "stop-active-and-scheduled",
+    "mobile-navigation",
+    "floor-scoped-scene-detail-log",
+    "active-run-motion",
+    "paused-and-blocked-no-motion",
+    "stale-heartbeat-no-motion",
+    "disconnected-no-motion",
+    "live-never-falls-back-to-demo",
+    "keyboard-character-selection",
+    "reduced-motion",
+    "animation-pause-is-view-only",
+    "single-poller",
+    "existing-office-data-preserved"
+  ],
+  "capabilities": {
+    "server_storage": "unchecked",
+    "owner_auth": "unchecked",
+    "event_trigger": "unchecked",
+    "polling_schedule": "unchecked",
+    "actual_task_stop": "unchecked",
+    "live_state_reader": "unchecked",
+    "pixel_renderer": "unchecked",
+    "instruction_writer": "unchecked"
+  }
 }

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ja" data-office-mode="demo">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#234a3f">
+  <meta name="description" content="フロアごとに、AI社員の仕事と判断が見えるピクセルオフィス。">
+  <title>AIオフィス — フロアビュー</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#floor-panel">フロアへ移動</a>
+  <header class="app-header">
+    <a class="brand" href="./" aria-label="AIオフィス ホーム">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <span class="brand-copy"><span class="brand-title"><strong>AIオフィス</strong><span class="mode-stamp" id="mode-stamp" title="動きの見本・サンプルデータ">見本</span></span><small>YOUR MEDIA COMPANY</small></span>
+    </a>
+    <div class="header-center"><span class="live-indicator" id="connection-status">見本を表示中</span><time class="header-clock" id="office-clock"></time></div>
+    <div class="header-actions">
+      <button class="button button-quiet" id="settings-button" type="button"><span aria-hidden="true">⚙</span> 表示設定</button>
+      <button class="button button-primary" id="president-button" type="button"><span class="mini-building" aria-hidden="true">▥</span> 社長室<span class="count-pill" id="decision-count" hidden></span></button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="floor-sidebar" aria-label="フロア案内">
+      <div class="sidebar-heading"><span>フロア案内</span><span id="floor-count" class="muted"></span></div>
+      <nav id="floor-tabs" class="floor-tabs" role="tablist" aria-label="サイトのフロア" aria-orientation="vertical"></nav>
+      <div class="sidebar-bottom"><span class="small-pixel-plant" aria-hidden="true"></span><strong>ひとつのサイトに、ひとつのチーム。</strong><p>フロアを選ぶと、そのサイトの仕事が見えます。</p></div>
+    </aside>
+
+    <main id="floor-panel" class="workspace" role="tabpanel" tabindex="-1">
+      <section class="floor-heading" aria-labelledby="floor-name">
+        <div class="floor-heading-main"><div class="eyebrow"><span class="floor-number" id="floor-number"></span><span>MEDIA FLOOR</span></div><h1 id="floor-name">オフィスを読み込み中</h1><p id="floor-description" class="floor-description"></p></div>
+        <div class="floor-heading-aside"><a id="site-link" class="site-link" target="_blank" rel="noopener noreferrer" hidden><span aria-hidden="true">↗</span><span></span></a><span class="last-sync" id="last-sync"></span></div>
+      </section>
+
+      <div class="source-banner" id="source-banner" role="status"><span class="source-mark" aria-hidden="true">見本</span><p><strong>動きの見本・サンプルデータ</strong><span>キャラクターやフロアを選んで、画面の動きを試せます。</span></p></div>
+      <div id="connection-warning" class="connection-warning" role="status" hidden></div>
+
+      <div class="floor-layout">
+        <section class="scene-column" aria-label="オフィスの様子">
+          <div class="office-window">
+            <div class="window-toolbar"><div class="window-title"><span class="pixel-window-icon" aria-hidden="true"></span><h2>執務室</h2><span class="scene-capacity">6部署・18席</span></div><div class="scene-controls"><button class="control-button" id="motion-toggle" type="button" aria-pressed="false" title="画面のアニメーションだけを止めます。AIの仕事は停止しません。"><span aria-hidden="true">Ⅱ</span><span>アニメを止める</span></button><button class="icon-button" id="refresh-button" type="button" aria-label="表示データを更新" title="表示データを更新">↻</button></div></div>
+            <div class="scene-viewport" id="scene-viewport"><div class="office-scene" id="office-scene" aria-label="部署と社員を選べるピクセルオフィス"><div class="office-background" aria-hidden="true"></div><div class="scene-nameplate" id="scene-nameplate"></div><div class="department-layer" id="department-layer"></div><div class="room-footer"><span aria-hidden="true">▣</span> 社員を選ぶと、いまの仕事と判断が見えます</div></div></div>
+            <div class="scene-statusbar"><div id="floor-stats" class="floor-stats"></div><span class="motion-note" id="motion-note">実行状態に合わせて表示</span></div>
+          </div>
+
+          <div class="floor-legend" aria-label="キャラクターの状態"><span><i class="legend-dot work"></i>作業中</span><span><i class="legend-dot review"></i>確認中</span><span><i class="legend-dot blocked"></i>判断・接続待ち</span><span><i class="legend-dot paused"></i>停止中</span><span><i class="legend-dot idle"></i>待機</span></div>
+
+        </section>
+
+        <aside class="detail-panel" id="details-panel" aria-labelledby="detail-heading"><div id="detail-content"></div></aside>
+        <section class="activity-panel" aria-labelledby="activity-heading"><div class="section-heading"><h2 id="activity-heading">このフロアの動き</h2><span class="section-note">記録から、仕事の流れをたどる</span></div><div class="activity-list" id="activity-list"></div></section>
+      </div>
+      <footer class="workspace-footer"><span id="office-name"></span><span>作業の状態と、判断の理由をひとつの場所に。</span></footer>
+    </main>
+  </div>
+
+  <dialog id="settings-dialog" class="office-dialog"><div class="dialog-heading"><h2>表示設定</h2><button class="icon-button close-dialog" type="button" aria-label="表示設定を閉じる">×</button></div><p class="dialog-description">自分の画面の見え方を調整できます。</p><label class="setting-row"><span><strong>アニメーションを表示する</strong><small>AIの仕事の開始・停止には影響しません。</small></span><input id="animation-setting" type="checkbox" checked></label><p class="setting-note" id="reduced-motion-note" hidden>端末の「視差効果を減らす」に合わせて、動きを抑えています。</p><div class="connection-description" id="connection-description"></div><div class="dialog-footer"><button class="button button-primary close-dialog" type="button">閉じる</button></div></dialog>
+  <dialog id="president-dialog" class="office-dialog president-dialog"><div class="dialog-heading"><div><span class="dialog-eyebrow">OWNER'S ROOM</span><h2>社長室</h2></div><button class="icon-button close-dialog" type="button" aria-label="社長室を閉じる">×</button></div><p class="dialog-description">各フロアから届いている、判断や確認が必要な仕事です。</p><div id="president-content"></div><div class="dialog-footer"><button class="button button-primary close-dialog" type="button">フロアへ戻る</button></div></dialog>
+  <div id="announcement" class="sr-only" role="status" aria-live="polite"></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
