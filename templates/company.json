@@ -62,5 +62,13 @@
     "instruction_delivery_status": "unchecked",
     "last_verified_at": null,
     "evidence_refs": []
+  },
+  "office_scope": {
+    "sites": [],
+    "not_selected": [],
+    "removed": [],
+    "existing_overlaps": [],
+    "last_inventory_at": null,
+    "note": "sitesは本人が選んだ対象サイトのURL。AIオフィスはsites以外のサイトに触れない。existing_overlapsには対象サイトに対する既存の定期作業・継続指示・ほかのDotの担当と、本人の判断（止める/残す/未回答）を入れる。rules/scope-and-priority.mdを参照。"
   }
 }

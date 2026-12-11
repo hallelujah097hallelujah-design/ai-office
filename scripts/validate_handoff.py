@@ -30,7 +30,14 @@ def validate(record, for_publication=False):
     if not isinstance(roles, list):
         errors.append("Roles must be a list")
         roles = []
-    required = {"worker", "peer", "supervisor"}
+    level = record.get("review_level") or "full"
+    if level not in ("full", "standard"):
+        errors.append("Unknown review_level")
+        level = "full"
+    if level == "standard" and record.get("protected_reasons"):
+        errors.append("Protected work requires full review")
+    # standard: one production run, then a separate inspection run before publication.
+    required = {"worker"} if level == "standard" else {"worker", "peer", "supervisor"}
     if for_publication:
         required.add("auditor")
     by_role = {}

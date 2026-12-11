@@ -5,6 +5,7 @@
   "floor_id": null,
   "task_type": null,
   "stage": null,
+  "review_level": null,
   "rules_version": null,
   "content_commit": null,
   "read_sources": [],
@@ -24,5 +25,5 @@
   "next_stage": null,
   "next_check_at": null,
   "updated_at": null,
-  "note": "公開前監査ではauditor役を追加。すべて実際の確認結果を入れ、ひな形を合格記録として使わない。"
+  "note": "review_levelはfull/standard（空欄はfull扱い）。fullはworker・peer・supervisor、公開前監査ではauditor役を追加。standardはworker（制作担当）と、公開前のauditor（検品担当）の2役で、別の実行ID・担当IDにする。保護対象はfullで扱う。すべて実際の確認結果を入れ、ひな形を合格記録として使わない。"
 }

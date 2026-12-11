@@ -5,6 +5,7 @@
   "site_url": null,
   "name": null,
   "mode": "traffic",
+  "review_level": null,
   "genre": null,
   "reader": null,
   "status": "setup",
@@ -17,5 +18,5 @@
   "schedules": {"daily_id": null, "weekly_id": null, "monthly_id": null},
   "maintenance_enabled": true,
   "blocked_reasons": [],
-  "note": "modeはtraffic/asp_focused/asp_broad。数値は制作目標で品質合格を免除しない。新規制作の停止と保守の停止を分ける。"
+  "note": "modeはtraffic/asp_focused/asp_broad。review_levelはstandard/full。空欄ならmodeで決まり、trafficはstandard、asp_focused・asp_broadはfullになる。permissionsには本人が同意した標準委任をtemplates/permission-editorial.jsonの形で入れる。空欄は許可済みではない。connectionsには接続方法・サーバー名・鍵のラベル・確認日時を入れ、鍵やパスワードの値は入れない。数値は制作目標で品質合格を免除しない。新規制作の停止と保守の停止を分ける。"
 }

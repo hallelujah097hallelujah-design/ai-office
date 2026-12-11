@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "is_template": true,
+  "permission_id": "editorial_standard",
+  "owner_id": null,
+  "floor_id": null,
+  "site_url": null,
+  "operations": [
+    "editorial_publish",
+    "media_upload",
+    "editorial_freshness",
+    "internal_link_routine"
+  ],
+  "scope": "この1サイトの通常記事。新規記事の下書き保存・予約投稿・公開、記事画像のアップロードと設置、公開済み記事の鮮度更新、通常の内部リンク整備。",
+  "excluded": [
+    "structure_protected",
+    "削除・統合・301",
+    "費用が発生する操作",
+    "外部への送信・問い合わせ・ASP申請",
+    "このフロア以外のサイト",
+    "サーバー内の作業（server_ops）"
+  ],
+  "conditions": "フロアのreview_levelに沿った検品に合格した成果物だけ。",
+  "limit": {"daily_new_articles": null, "note": "空欄ならフロアのnew_articles.daily_maxを使う"},
+  "source": {"kind": null, "ref": null, "quoted_text": null, "recorded_at": null},
+  "valid_from": null,
+  "expires": "本人が撤回するまで。フロアの全作業停止、対象サイトの変更でも失効する。",
+  "revoked_at": null,
+  "note": "source.kindは owner_first_request / owner_reply / owner_instruction のいずれか。本人の発言がないまま、ひな形を許可として使わない。owner_idとsite_urlを実値にし、is_templateをfalseにしてフロアのpermissionsへ入れる。"
+}

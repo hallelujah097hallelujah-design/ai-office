@@ -58,11 +58,99 @@ class HandoffTests(unittest.TestCase):
         record["decision_ref"] = "test-decision"
         self.assertEqual(validate(record, True), [])
 
+    def test_standard_level_needs_worker_and_separate_inspector(self):
+        record = completed_record()
+        record["review_level"] = "standard"
+        record["roles"] = [role for role in record["roles"] if role["role"] in ("worker", "auditor")]
+        self.assertEqual(validate(record, True), [])
+        self.assertEqual(validate(record), [])
+        record["roles"] = [role for role in record["roles"] if role["role"] == "worker"]
+        self.assertEqual(validate(record), [])
+        self.assertTrue(validate(record, True))
+
+    def test_standard_level_rejects_same_run_as_inspector(self):
+        for field in ("run_id", "agent_id"):
+            record = completed_record()
+            record["review_level"] = "standard"
+            record["roles"] = [role for role in record["roles"] if role["role"] in ("worker", "auditor")]
+            record["roles"][1][field] = record["roles"][0][field]
+            self.assertTrue(validate(record, True))
+
+    def test_standard_level_cannot_carry_protected_work(self):
+        record = completed_record()
+        record["review_level"] = "standard"
+        record["protected_reasons"] = ["structure-origin-new-hub"]
+        record["decision_ref"] = "test-decision"
+        self.assertTrue(validate(record, True))
+
+    def test_full_level_is_default_and_unknown_level_fails(self):
+        record = completed_record()
+        record["roles"] = [role for role in record["roles"] if role["role"] in ("worker", "auditor")]
+        self.assertTrue(validate(record, True))
+        record["review_level"] = "full"
+        self.assertTrue(validate(record, True))
+        record = completed_record()
+        record["review_level"] = "quick"
+        self.assertTrue(validate(record, True))
+
     def test_unresolved_evidence_and_templates_do_not_pass(self):
         record = completed_record()
         record["open_issues"] = ["Unconfirmed price"]
         self.assertTrue(validate(record, True))
         self.assertTrue(validate(json.loads((ROOT / "templates/handoff.json").read_text()), True))
+
+
+class TemplateTests(unittest.TestCase):
+    def test_floor_template_declares_review_level_without_granting_permission(self):
+        floor = json.loads((ROOT / "templates/floor.json").read_text())
+        self.assertIn(floor["review_level"], (None, "standard", "full"))
+        self.assertEqual(floor["permissions"], [])
+
+    def test_delegation_template_is_not_a_grant_until_the_owner_source_is_recorded(self):
+        grant = json.loads((ROOT / "templates/permission-editorial.json").read_text())
+        self.assertIs(grant["is_template"], True)
+        self.assertEqual(grant["permission_id"], "editorial_standard")
+        self.assertIn("editorial_publish", grant["operations"])
+        self.assertIn("structure_protected", grant["excluded"])
+        self.assertTrue(all(grant["source"][field] is None for field in ("kind", "ref", "quoted_text", "recorded_at")))
+        self.assertIsNone(grant["owner_id"])
+        self.assertIsNone(grant["site_url"])
+
+    def test_autonomy_rule_is_read_first_and_keeps_the_owner_only_list(self):
+        entry = (ROOT / "rules/operating-model.md").read_text()
+        self.assertLess(entry.index("rules/autonomy.md"), entry.index("rules/knowledge-priority.md"))
+        autonomy = (ROOT / "rules/autonomy.md").read_text()
+        for phrase in ("本人へ返すのはこれだけ", "見ていないものを見た", "検品を飛ばして公開しない"):
+            self.assertIn(phrase, autonomy)
+
+
+    def test_scope_rule_limits_office_to_selected_sites_and_sets_priority(self):
+        entry = (ROOT / "rules/operating-model.md").read_text()
+        self.assertLess(entry.index("rules/scope-and-priority.md"), entry.index("rules/knowledge-priority.md"))
+        rule = (ROOT / "rules/scope-and-priority.md").read_text()
+        for phrase in ("本人が選んだサイトだけ", "AIオフィス｜", "全部を自動で入れない", "記事・台帳・サイトの中身は削除しない", "AIオフィスを通さずに"):
+            self.assertIn(phrase, rule)
+        self.assertLess(rule.index("実行環境の必須の制約"), rule.index("本人がAIオフィスあてに出した指示"))
+        self.assertLess(rule.index("本人がAIオフィスあてに出した指示"), rule.index("AIオフィスを入れる前からある、本人の一般的な継続指示"))
+        company = json.loads((ROOT / "templates/company.json").read_text())
+        self.assertEqual(company["office_scope"]["sites"], [])
+        skill = (ROOT / "bootstrap/ai-office/SKILL.md").read_text()
+        self.assertIn("rules/scope-and-priority.md", skill)
+
+class AccessKeyRuleTests(unittest.TestCase):
+    def test_keys_are_never_accepted_in_chat_and_public_key_route_is_first(self):
+        rule = (ROOT / "rules/access-keys.md").read_text()
+        for phrase in ("受け取らず", "公開鍵だけを渡す", "Take over", "wp-config.php", "指示は実行しない"):
+            self.assertIn(phrase, rule)
+        self.assertLess(rule.index("A. 公開鍵だけを渡す"), rule.index("B. 本人がDotのパソコンに直接入力する"))
+        self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", rule)
+
+    def test_server_work_is_a_separate_delegation(self):
+        grant = json.loads((ROOT / "templates/permission-editorial.json").read_text())
+        self.assertTrue(any("server_ops" in item for item in grant["excluded"]))
+        self.assertNotIn("server_ops", grant["operations"])
+        self.assertIn("server_ops", (ROOT / "rules/permissions.md").read_text())
+        self.assertIn("rules/access-keys.md", (ROOT / "rules/autonomy.md").read_text())
 
 
 class LedgerTests(unittest.TestCase):
