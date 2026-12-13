@@ -137,6 +137,98 @@ class TemplateTests(unittest.TestCase):
         skill = (ROOT / "bootstrap/ai-office/SKILL.md").read_text()
         self.assertIn("rules/scope-and-priority.md", skill)
 
+    def test_custom_office_design_only_on_request_and_keeps_data_contract(self):
+        rule = (ROOT / "rules/office-page.md").read_text()
+        section = rule[rule.index("## 10. 本人の希望で見た目を変える"):]
+        for phrase in ("運営Dotが自分の判断で見た目を変えることはしない", "/api/office-state", "スクリーンショットを本人に見せる", "戻し先", "共通フォーマットの完成とは報告しない", "そのまま写したり"):
+            self.assertIn(phrase, section)
+        self.assertIn("office-page.md` の10節", (ROOT / "bootstrap/ai-office/SKILL.md").read_text())
+
+    def test_article_job_is_mandatory_in_entry_rules_and_prompts(self):
+        skill = (ROOT / "bootstrap/ai-office/SKILL.md").read_text()
+        self.assertLess(skill.index("必ず作業票を使う"), skill.index("## 対象範囲と優先順位"))
+        for path, phrase in (("bootstrap/ai-office/SKILL.md", "リサーチの工程（検索結果、競合本文、公式、YouTube、Yahoo!知恵袋、事実表）が合格するまで、本文を書かない"),
+                             ("rules/article-production.md", "## 0. 作業票で進める（必須）"),
+                             ("rules/publishing.md", "作業票のない記事と、リサーチの工程が未合格の記事は公開しない"),
+                             ("templates/schedule-prompts.md", "scripts/article_job.py start"),
+                             ("templates/schedule-prompts.md", "scripts/article_job.py status"),
+                             ("templates/dot-setup.md", "リサーチの工程が合格するまで本文を書かないでください"),
+                             ("rules/dots-installation.md", "リサーチの工程が合格するまで本文を書かないでください"),
+                             ("rules/autonomy.md", "scripts/article_job.py status"),
+                             ("rules/orchestration.md", "scripts/article_job.py")):
+            self.assertIn(phrase, (ROOT / path).read_text(), path)
+
+    def test_supervisor_runs_the_job_hands_over_verbatim_and_checks_evidence(self):
+        for path, phrase in (("bootstrap/ai-office/SKILL.md", "作業票を実行する側が上司、成果物を作る側が担当である"),
+                             ("bootstrap/ai-office/SKILL.md", "要約も言い換えもせず担当（別の実行）へ渡す"),
+                             ("bootstrap/ai-office/SKILL.md", "出力を言い換えずにそのまま載せる"),
+                             ("rules/article-production.md", "指示とルールを覚えて渡すのは作業票で、人（担当・上司）の記憶に頼らない"),
+                             ("rules/article-production.md", "上司が自分で確かめること"),
+                             ("rules/article-production.md", "担当の記録を写しただけの記入は通らない"),
+                             ("rules/article-production.md", "`--supervise off` は、本人が指定したときだけ使う"),
+                             ("rules/orchestration.md", "定期実行では起動した実行が上司になり"),
+                             ("templates/schedule-prompts.md", "--worker-id <担当の実行ID>")):
+            self.assertIn(phrase, (ROOT / path).read_text(), path)
+
+    def test_progress_board_is_machine_made_and_shown_to_the_owner(self):
+        for path, phrase in (("rules/office-page.md", "## 11. 記事の進行ボード"),
+                             ("rules/office-page.md", "内容は作業票の記録だけから作る"),
+                             ("rules/office-page.md", "本人以外が開ける場所に置かない"),
+                             ("rules/article-production.md", "担当や上司は進行ボードを手で書かない"),
+                             ("rules/scope-and-priority.md", "AIオフィス：進行ボードを見せて"),
+                             ("bootstrap/ai-office/SKILL.md", "進行ボード（`progress.html`）を自動で作り直す"),
+                             ("templates/schedule-prompts.md", "--board-dir <進行ボードの置き場所>"),
+                             ("rules/autonomy.md", "進行ボード")):
+            self.assertIn(phrase, (ROOT / path).read_text(), path)
+
+    def test_work_does_not_stop_at_a_pass_and_open_jobs_resume_first(self):
+        for path, phrase in (("rules/article-production.md", "工程の合格を報告しただけで止まらない"),
+                             ("rules/article-production.md", "--open` で途中の作業票を出し"),
+                             ("bootstrap/ai-office/SKILL.md", "本人が「続けて」と言ったとき"),
+                             ("rules/scope-and-priority.md", "AIオフィス：続けて"),
+                             ("templates/schedule-prompts.md", "--open` で途中の作業票を出し、新しい記事より先に"),
+                             ("rules/office-page.md", "30分以上動きのない記事があれば知らせを出す")):
+            self.assertIn(phrase, (ROOT / path).read_text(), path)
+
+    def test_daily_plan_and_pre_approved_official_assets_are_in_the_rules(self):
+        for path, phrase in (("rules/image-production.md", "本人があらかじめ使用を許可している（標準の設定）"),
+                             ("rules/image-production.md", "止めない・保留にしない・本人に質問しない"),
+                             ("rules/image-production.md", "AIが権利を確認したという意味ではない"),
+                             ("rules/image-production.md", "実在人物とキャラクターは、この許可に含めない"),
+                             ("rules/article-production.md", "「今日のノルマはすべて達成しました」と出るまで繰り返す"),
+                             ("rules/article-production.md", "保留にした記事はノルマに数えず"),
+                             ("bootstrap/ai-office/SKILL.md", "実行のたびに `today` を実行して"),
+                             ("templates/schedule-prompts.md", "today --jobs-dir <作業票の保存先>"),
+                             ("rules/scope-and-priority.md", "キーワードを足して")):
+            self.assertIn(phrase, (ROOT / path).read_text(), path)
+
+    def test_article_review_findings_are_written_into_the_rules(self):
+        for path, phrase in (("rules/article-production.md", "読者の疑問を5つ以上（うち2つ以上は最悪のケース）"),
+                             ("rules/article-production.md", "導入文にそのまま入れる"),
+                             ("rules/article-production.md", "レビューを引用・リンクしない"),
+                             ("rules/article-production.md", "`start --redo` で作り直す"),
+                             ("rules/image-production.md", "公式ページのスクリーンショット（商品ページ、手続きの画面、料金表など）を自分で撮り"),
+                             ("rules/image-production.md", "見本を参照画像として渡し、同じテイスト"),
+                             ("rules/scope-and-priority.md", "デザイン見本を登録して"),
+                             ("bootstrap/ai-office/SKILL.md", "検査で不合格になった点を、自分の判断で省かない"),
+                             ("rules/article-production.md", "PAAの質問に答える見出しと「よくある質問」（FAQブロック）があるかを照合する"),
+                             ("rules/article-production.md", "検索上位の記事の言い換えだけの記事にしない"),
+                             ("rules/article-production.md", "解約前に確認すること、注意点、手順、解約できないときの対処"),
+                             ("rules/article-production.md", "絶対に外せない条件と、できればの条件に分ける"),
+                             ("rules/article-production.md", "内容を変えずに、タイトルの年月や更新日だけを新しくしない"),
+                             ("rules/article-production.md", "根拠になる事実か、断定ではない理由を `strong_claims` に書く"),
+                             ("rules/article-production.md", "1文だけの段落は45%以下、「〜しましょう」「〜してください」で終わる文は10%以下"),
+                             ("rules/article-production.md", "`--reuse-research` を足すと、前回のリサーチを引き継いで執筆から始まる"),
+                             ("rules/scope-and-priority.md", "文体見本を登録して"),
+                             ("rules/article-production.md", "読者に任せる文は、2文または全体の5%までにし"),
+                             ("rules/article-production.md", "上司が公式ページを自分で開いて撮れるかを試し、撮れたら差し戻す"),
+                             ("rules/article-production.md", "URLを3つ以上 `internal_links_checked` に書く"),
+                             ("rules/image-production.md", "同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる"),
+                             ("sources/article-skills/yamaken-seo-writing/references/writing.md", "## 読者の代わりに判断する（「聞きましょう」で終わらせない）"),
+                             ("sources/article-skills/yamaken-seo-writing/references/writing.md", "同じ見出しの中では、2段落目からは主語を省くか通称にして、前の文から話をつなげる"),
+                             ("sources/article-skills/yamaken-seo-writing/references/writing.md", "## つながる文章にする（ぶつ切りにしない）")):
+            self.assertIn(phrase, (ROOT / path).read_text(), path)
+
 class AccessKeyRuleTests(unittest.TestCase):
     def test_keys_are_never_accepted_in_chat_and_public_key_route_is_first(self):
         rule = (ROOT / "rules/access-keys.md").read_text()

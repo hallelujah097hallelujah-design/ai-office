@@ -4,7 +4,7 @@
 
 利用者ごとに非公開オフィスを作り、1サイト=1フロアで運営する。共通の判断基準をGitHubから取得し、個別の権限・台帳・成果物は本人専用の保存先に置く。共通ルールを記憶だけで再現しない。
 
-最初に `rules/autonomy.md`、`rules/scope-and-priority.md`、`rules/knowledge-priority.md`、`rules/permissions.md`、`rules/orchestration.md`、`rules/onboarding.md` を読む。工程を始める前に該当モジュールと指定原本を読む。次工程には会話全体ではなく、版・根拠・成果物・未確認事項を明示した引継ぎを渡す。
+最初に `rules/autonomy.md`、`rules/scope-and-priority.md`、`rules/knowledge-priority.md`、`rules/permissions.md`、`rules/orchestration.md`、`rules/onboarding.md` を読む。工程を始める前に該当モジュールと指定原本を読む。記事を作るだけの実行では、これらを読み直さず、作業票（`scripts/article_job.py`）が表示する指示とファイルに従う。次工程には会話全体ではなく、版・根拠・成果物・未確認事項を明示した引継ぎを渡す。
 
 ## 対象範囲と優先順位
 
@@ -22,7 +22,7 @@ AIオフィスが扱うのは、本人が選んで `office_scope.sites` に入�
 2. ジャンル/案件の調査、収益モデルとフロア方針の確定。
 3. サイト開設、初期設定、デザイン、計測接続。
 4. キーワード群を検索意図単位へまとめ、既存/制作中の記事に照合。
-5. 記事リサーチ→構成・執筆→装飾・画像依頼→画像制作→設置。
+5. 記事リサーチ→構成・執筆→装飾・画像依頼→画像制作→設置。作業票（`scripts/article_job.py`）で1工程ずつ検査に合格させて進める。
 6. 公開前監査→公開担当による権限照合→公開結果の読み直し。
 7. 日次の期限対応、週次の構造・内部リンク、月次の鮮度と成果確認。
 

@@ -1,0 +1,2252 @@
+#!/usr/bin/env python3
+"""記事1本の作業票。
+
+工程ごとに「今やること・読むもの・保存するもの」を表示し、成果物がそろうまで次の工程へ進めない。
+長い共通ルールを毎回読み直す代わりに、この出力に従って1工程ずつ進める。
+
+  start   作業票を作り、最初の工程（リサーチ）の指示を表示する
+  next    今の工程の指示をもう一度表示する
+  submit  今の工程の成果物を検査する。合格なら次の工程へ進み、その指示を表示する
+  status  作業票の状態とリサーチ件数を1行ずつ表示する（1日のまとめに使う）
+  hold    進められない作業票を保留にする（理由を残して次の記事へ進むため）
+  resume  保留を解く
+  board   進行ボード（progress.html）を作り直す。置き場所を --out-dir で覚えさせる
+  plan    ノルマ表（サイトごとの1日の記事数とキーワード）を登録・表示する
+  today   今日のノルマに対して、先に進める作業票と、新しく始める記事のコマンドを出す
+
+作業票が動くたびに、できごと（開始・不合格・上司の確認待ち・差し戻し・合格・保留）を job.json に記録し、
+全サイト・全記事の進み具合を1枚にまとめた進行ボード（progress.html）を自動で作り直す。
+
+役割は3つに分ける。
+  作業票（このプログラム）  工程ごとの指示とルールの場所を出し、成果物の形式と件数を検査する
+  担当                      渡された1工程の指示どおりに成果物を作る
+  上司                      作業票を実行し、指示を言い換えずに担当へ渡し、機械の検査に合格した成果物を
+                            自分で開いて確かめる（確かめる対象は作業票が選ぶ）。成果物は作らない
+
+機械の検査は形式と件数を確かめるもので、書かれた内容が事実かどうかまでは保証しない。
+内容は、上司の確認（工程1〜4）と、別の実行で行う検品（inspect）が受け持つ。
+"""
+import argparse
+import hashlib
+import html as html_lib
+import json
+import os
+import random
+import re
+import struct
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = ROOT / "sources" / "article-skills"
+BUILD = "2026-12-13a"
+SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
+JST = timezone(timedelta(hours=9))
+STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
+SEARCH_URL = {"youtube": "https://www.youtube.com/results?search_query=", "chiebukuro": "https://chiebukuro.yahoo.co.jp/search?p="}
+LABELS = {"research": "リサーチ", "write": "構成・執筆", "finish": "装飾・画像依頼", "images": "画像制作",
+          "draft": "下書き保存", "inspect": "検品（別の実行）", "publish": "公開"}
+PRODUCTION = ["research", "write", "finish", "images", "draft"]
+# 上司が自分で確かめる工程。確かめる対象は、成果物の中から作業票が選ぶ。
+SUPERVISED = ["research", "write", "finish", "images"]
+HOW = {
+    "research": "上のURLを、上司が自分で開く。opened に開けたか（true／false）、seen にそのページで実際に見えた内容（タイトルや該当の一文）、match に担当の記録（claim）と合うか（true／false）を書く。「不足の確認」は、表示された検索ページを上司が自分で開き、found に関係のある結果の件数を書く。担当の一覧より多く見つかったら match を false にする",
+    "write": "article.html を上司が自分で読む。quote に、その事実を使っている本文の一文をそのまま写し、match に事実表の内容（fact）と合うか（true／false）を書く。「PAAへの答え」は、その質問に答えている本文の一文を写し、match にきちんと答えになっているかを書く。questions は answer（true／false）と、根拠（quote＝本文の一文、または note）を書く",
+    "finish": "article_finished.html と image_requests.md を上司が自分で読む。quote に、その見出しの画像の計画（image_requests.md の一文）をそのまま写し、match に見出しの内容が一目で伝わる計画か（true／false）を書く。questions は answer（true／false）と note を書く",
+    "images": "上の画像ファイルを、上司が自分で開いて見る。opened に開けたか（true／false）、seen に画像に実際に写っているものと入っている文字、match に見出しの内容と合い、正式名称が入り、文字が崩れていないか（true／false）を書く",
+}
+# 前の工程の成果物（入力）。入力が変わったのに出力が同じままなら、反映漏れとして止める。
+INPUTS = {"finish": ("article.html", "article_finished.html"), "draft": ("article_finished.html", "article_final.html")}
+MIN = {"serp": 8, "competitors": {"pinpoint": 5, "roundup": 8}, "official": 1, "listed": 40, "deep": 5, "facts": 5}
+HERO_SIZE, BODY_SIZE = (1200, 630), (1080, 1350)
+SHOT_AREA = 200_000  # スクリーンショットの最小の広さ（横×縦）。1行だけの切り抜きを通さない
+# リサーチにだけ使い、本文には引用もリンクもしないページ
+REVIEW_LINK = re.compile(r"review\.rakuten\.co\.jp|amazon\.co\.jp/[^\"'\s>]*(?:product-reviews|customer-reviews)|shopping\.yahoo\.co\.jp/[^\"'\s>]*(?:store_rating|review)"
+                         r"|://[^\"'\s>/]+/(?:[^\"'\s>]*/)?reviews?/", re.I)
+REVIEW_WORDS = re.compile(r"購入確認済み|購入者レビュー|ショップレビュー|(?:楽天|Amazon|アマゾン|Yahoo!?ショッピング)の(?:レビュー|口コミ)")
+NO_CATEGORY = ("", "未分類", "uncategorized")
+FAQ_BLOCK = re.compile(r"wp:loos/faq|swell-block-faq|FAQPage|faq-block", re.I)
+DECORATION = re.compile(r"<strong\b|swl-marker|mark_yellow|has-inline-color|<mark\b", re.I)
+STEPS = re.compile(r"手順|方法|流れ|やり方|使い方|申し込み|手続き")
+# キーワードの種類ごとに、検索する人が必ず知りたがる話題。扱わないときは理由を書く
+TOPICS = (
+    (r"解約|退会|やめ方|停止", ["解約の方法（窓口・連絡先・受付時間）", "解約の締め切り（いつまでに連絡するか）", "解約する前に確認すること", "解約するときの注意点（違約金・回数の縛り・返金・引き止め）",
+                          "電話や問い合わせで伝えること・用意するもの（会員情報・注文番号など）",
+                          "解約の手順（画面や電話の流れ）", "解約できないとき・連絡がつかないときの対処", "解約以外の選択肢（休止・お届け周期の変更など）",
+                          "電話以外の方法（メール・問い合わせフォーム・LINE・マイページ）で解約できるか",
+                          "次の発送・更新までの間隔と、初回のあと何日以内に連絡が必要か"]),
+    (r"口コミ|評判|レビュー|効果", ["良い口コミから分かること", "悪い口コミから分かること", "向いている人・向いていない人", "買う前に確認すること", "いちばん得な買い方"]),
+    (r"どこで売ってる|販売店|売り場|取扱店|市販", ["売っている店", "売っていない店", "通販で買えるか・いちばん安い買い方", "在庫がないときの対処", "買う前に確認すること"]),
+    (r"キャンペーン|クーポン|割引|セール|キャッシュバック", ["今いちばん得なキャンペーン", "対象になる人・ならない人", "いつ申し込むと得か", "条件の厳しさ", "対象外になる条件（もらえない失敗例）"]),
+)
+
+
+# 根拠なしに使うと、読む人に誤解を与える強い言い方。使うときは、根拠になる事実か、断定ではない理由を記録する
+STRONG = re.compile(r"絶対|必ず|誰でも|業界最安|最安値|No\.?\s?1|ナンバーワン|日本一|デメリットなし|今だけ|100[%％]|確実に|間違いなく")
+
+
+PROSE = {"single": 0.45, "push": 0.10, "long": 0.28, "name_first": 0.25, "same_start": 0.08, "defer": 0.05}
+# 読者に「聞いてください」と任せる文。公式に答えがあるのに使うと、記事が判断を助けなくなる
+DEFER = re.compile(r"(聞い|聞き|問い合わせ|お問い合わせ|相談し|ご相談)(て|ておき|てみ)?(ましょう|ください)|(聞く|問い合わせる|相談する)のが(先|確実|早い|安心|無難)")
+# 調べきれなかったことを、そのまま本文に書いた文
+HEDGE = re.compile(r"(確認|判断|断定)(は)?できません。")
+MEMO = re.compile(r"本記事の根拠|根拠に含めて|だけでは判断できません|本記事では[^。]{0,24}(確認|検証)(できて|して)いません")
+
+
+def prose_check(html, names, kind=""):
+    """文章が機械的になっていないかを、数で確かめる。
+
+    基準は、本人が「読みやすい」と選んだ記事（1文だけの段落25%、指示で終わる文0.3%、70字超の文21%、前と同じ書き出しの段落2%）と、
+    ぶつ切りと指摘された記事（同77%、32%、31%、13%。見出しの直下を除いた段落の37%が商品名で始まる）を、同じ数え方で比べて決めた。
+    """
+    body = re.sub(r"<!-- wp:loos/faq.*?<!-- /wp:loos/faq -->|<table\b.*?</table>|<ul\b.*?</ul>|<ol\b.*?</ol>|<dl\b.*?</dl>|<blockquote\b.*?</blockquote>|<figcaption\b.*?</figcaption>",
+                  "", html, flags=re.S | re.I)
+    paras, lead, after = [], [], False
+    for m in re.finditer(r"<(h[2-4])\b[^>]*>.*?</\1>|<p\b[^>]*>(.*?)</p>", body, flags=re.S | re.I):
+        if m.group(1):
+            after = True
+            continue
+        text = re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", m.group(2)))
+        if len(text) >= 30 and not re.match(r"出典|※|引用", text):
+            paras.append(text)
+            lead.append(after)  # 見出しの直下の段落（正式名称で始めてよい）
+            after = False
+    if len(paras) < 8:
+        return [], {}
+    split = [[x for x in re.split(r"(?<=[。！？])", p) if len(x) > 1] for p in paras]
+    sents = [x for group in split for x in group]
+    single = [p for p, group in zip(paras, split) if len(group) == 1]
+    push = [x for x in sents if re.search(r"(ましょう|ください)。?$", x)]
+    long = [x for x in sents if len(x) > 70]
+    names = [n for n in dict.fromkeys(re.sub(r"\s+", "", text_of(n)) for n in names) if len(n) >= 2]
+    rest = [p for p, is_lead in zip(paras, lead) if not is_lead]
+    heads = [p for p in rest if kind != "roundup" and any(n in p[:len(n) + 8] for n in names)]
+    same = [p for prev, p, is_lead in zip(paras, paras[1:], lead[1:]) if not is_lead and p[:6] == prev[:6]]
+    stats = {"paragraphs": len(paras), "sentences": len(sents), "single": round(len(single) / len(paras), 2), "push": round(len(push) / len(sents), 2),
+             "long": round(len(long) / len(sents), 2), "name_first": round(len(heads) / max(len(rest), 1), 2), "same_start": round(len(same) / len(paras), 2)}
+    defer = [x for x in sents if DEFER.search(x)]
+    hedge = [x for x in sents if HEDGE.search(x) or MEMO.search(x)]
+    memo = [x for x in sents if MEMO.search(x)]
+    stats.update(defer=round(len(defer) / len(sents), 2), hedge=len(hedge))
+
+    def show(items):
+        return "／".join("「" + x[:24] + "…」" for x in items[:3])
+
+    def pct(key):
+        return f"{round(stats[key] * 100)}%（基準 {round(PROSE[key] * 100)}%以下）"
+    errors = []
+    if stats["single"] > PROSE["single"]:
+        errors.append(f"文章がぶつ切りです：1文だけの段落が{pct('single')}。1文ごとに段落を変えず、1つの段落で「言いたいこと→理由や条件→例外や次の行動」を2〜3文でつなげてください。例：{show(single)}")
+    if stats["push"] > PROSE["push"]:
+        errors.append(f"指示で終わる文が多すぎます：「〜しましょう」「〜してください」で終わる文が{pct('push')}。調べて分かったことを言い切り、読者にしてほしい行動は番号つきの手順にまとめてください。例：{show(push)}")
+    if stats["long"] > PROSE["long"]:
+        errors.append(f"長い文が多すぎます：70字を超える文が{pct('long')}。1文に条件を3つ以上詰めず、文を分けるか表にしてください。例：{show(long)}")
+    if len(rest) >= 6 and stats["name_first"] > PROSE["name_first"]:
+        errors.append(f"段落の頭が商品名・サービス名ばかりです：見出しの直下を除いた段落の{pct('name_first')}。正式名称は見出しの直下の1文目で使えば足ります。2段落目からは、前の文から話をつなげてください。例：{show(heads)}")
+    if stats["same_start"] > PROSE["same_start"]:
+        errors.append(f"同じ書き出しの段落が続いています：前の段落と同じ語で始まる段落が{pct('same_start')}。同じ主語の話は1つの段落にまとめ、主語を繰り返さないでください。例：{show(same)}")
+    if len(defer) > max(2, PROSE["defer"] * len(sents)):
+        errors.append(f"読者に任せる文が多すぎます：「聞きましょう」「相談しましょう」「問い合わせてください」が{len(defer)}文（基準：2文、または全体の5%まで）。"
+                      f"公式に書いてあることは記事で言い切り、問い合わせを勧めるのは公式に書かれていないことだけにして、何を聞けばよいかを具体的に書いてください。例：{show(defer)}")
+    if memo or len(hedge) > 1:
+        errors.append(f"調べきれなかったことを本文に書いています（{len(hedge)}か所）。「確認できません」「判断できません」で終えず、公式に書かれていないなら「公式には書かれていません」と言い切り、"
+                      f"読者が次に取る行動を書いてください。調査の限界や根拠の範囲は、本文ではなく作業票の不足欄に書きます。例：{show(hedge)}")
+    return errors, stats
+
+
+def voice_samples(base):
+    """本人が「この文章が読みやすい」と選んだ文体見本（保存したファイルと、記事のURL）。"""
+    folder = Path(base) / "voice"
+    files = sorted(str(p) for p in folder.iterdir() if p.is_file()) if folder.is_dir() else []
+    return files + [u for u in load_plan(base).get("voice_urls", []) if is_url(u)]
+
+
+def research_rows(d, key):
+    try:
+        data = json.loads((d / "research.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return rows(data.get(key)) if isinstance(data, dict) else []
+
+
+def coverage_asks(job, d):
+    """本文が答えるべき問いの一覧。値は「理由を書けば扱わなくてよいか」。必須の条件だけは省けない。"""
+    out = {text_of(q["q"]): True for q in research_rows(d, "reader_questions") if text_of(q.get("q"))}
+    out.update({q: True for q in research_list(d, "paa")})
+    out.update({t: True for t in required_topics(job["keyword"])})
+    for c in research_rows(d, "conditions"):
+        if text_of(c.get("text")):
+            out[("【条件・必須】" if c.get("must") is True else "【条件・希望】") + text_of(c["text"])] = c.get("must") is not True
+    return out
+
+
+def required_topics(keyword):
+    return next((["【必須】" + t for t in topics] for pattern, topics in TOPICS if re.search(pattern, keyword)), [])
+
+
+def research_list(d, key):
+    """research.json の lsi・paa（文字の一覧）を読む。"""
+    try:
+        data = json.loads((d / "research.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [text_of(x) for x in data.get(key, []) if text_of(x)] if isinstance(data, dict) and isinstance(data.get(key), list) else []
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def style_dir(base, floor):
+    """サイトごとのデザイン見本（本人が選んだ画像）の置き場所。"""
+    return Path(base) / "style" / re.sub(r"[^\w-]", "_", floor)
+
+
+def style_samples(base, floor):
+    folder = style_dir(base, floor)
+    return sorted(p.name for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXT) if folder.is_dir() else []
+
+
+def body_size(job):
+    size = job.get("body_size")
+    return tuple(size) if isinstance(size, list) and len(size) == 2 and all(isinstance(x, int) and x > 0 for x in size) else BODY_SIZE
+
+
+def headings(html):
+    return [strip_tags(x) for x in re.findall(r"<h[23]\b[^>]*>(.*?)</h[23]>", html, flags=re.I | re.S)]
+YOUTUBE = re.compile(r"^https?://((www|m)\.)?(youtube\.com/(watch\?(.*&)?v=|shorts/)|youtu\.be/)([\w-]{6,})")
+CHIEBUKURO = re.compile(r"^https?://([\w-]+\.)*chiebukuro\.yahoo\.co\.jp/\S+")
+URL = re.compile(r"^https?://[^\s/]+\.[^\s/]+")
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{8,18}[a-z0-9]$")
+DATE_IN_SLUG = re.compile(r"(19|20)\d{2}")
+INSPECTION_CHECKS = {"facts": "価格・期限・条件・固有名詞・リンクを、事実表と公式ページで照合した",
+                     "duplicate": "同じ検索意図の公開・下書き・予約・制作中の記事がない",
+                     "images": "アイキャッチと全H2の画像を実際に開き、本文との一致・寸法・設置を確認した",
+                     "display": "下書きのスマホ表示とPC表示（表・ボタン・画像）が崩れていない",
+                     "links": "リンク切れ・仮リンク・作業メモ・画像依頼の目印が残っていない",
+                     "permission": "公開の委任（フロアのpermissions）が対象・操作・条件を満たす",
+                     "next_check": "次回の鮮度確認と、期間限定情報の期限対応が台帳にある"}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def write_json(path, data):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path, errors, label):
+    path = Path(path)
+    if not path.is_file():
+        errors.append(f"{label}（{path.name}）がありません")
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        errors.append(f"{path.name} をJSONとして読めません：{exc}")
+        return None
+    if isinstance(data, dict) and data.get("is_template") is not False:
+        errors.append(f"{path.name} がひな形のままです。記入して is_template を false にしてください")
+        return None
+    return data
+
+
+def text_of(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def is_url(value):
+    return bool(URL.match(text_of(value)))
+
+
+def rows(value):
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
+def host_of(url):
+    return re.sub(r"^https?://", "", text_of(url)).split("/")[0].split("?")[0].lower()
+
+
+def shortfall_ok(s, zero):
+    """件数が目標に届かないときの記録。理由と試した方法があれば進める（止めない）。"""
+    if not isinstance(s, dict) or len(text_of(s.get("reason"))) < 8:
+        return False
+    tried = [t for t in s.get("tried", []) if text_of(t)] if isinstance(s.get("tried"), list) else []
+    return len(tried) >= (2 if zero else 1)
+
+
+def search_gap(s, names, listed, label):
+    """一覧が目標に届かないときの、検索した語の記録。キーワードそのままの検索だけで「なかった」にしない。"""
+    queries, found = [], []
+    for row in rows(s.get("searches") if isinstance(s, dict) else None):
+        q, n = norm(text_of(row.get("query"))), row.get("found")
+        counted = isinstance(n, int) and not isinstance(n, bool) and n >= 0
+        if q and q not in queries and (counted or (n is None and len(text_of(row.get("blocked"))) >= 8)):
+            queries.append(q)
+            found.append((n if counted else 0, text_of(row["query"])))
+    if len(queries) < 3 or not any(q in [norm(n) for n in names] for q in queries):
+        return (f"{label}：キーワードそのままの検索だけで終わりにしないでください。shortfall.searches に、検索した語を3つ以上（うち1つは正式名称だけ。"
+                "ほかは正式名称＋口コミ・評判・定期・返金など）と、語ごとの関係のある結果の件数（found。開けなかった語は found を null にして blocked に理由）を書いてください。上司が同じ語で検索して確かめます")
+    top = max(found)
+    if top[0] > listed:
+        return f"{label}：「{top[1]}」で関係のある結果が{top[0]}件あったと記録しているのに、一覧は{listed}件です。見えたものは一覧（listed）に入れてください"
+    return None
+
+
+def strip_tags(html):
+    html = re.sub(r"<!--.*?-->", "", html, flags=re.S)
+    return re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", html))
+
+
+def h2_list(html):
+    return [strip_tags(m) for m in re.findall(r"<h2\b[^>]*>(.*?)</h2>", html, flags=re.S | re.I)]
+
+
+def image_size(path):
+    """PNG・JPEG・WebPの実寸を読む。読めなければNone。"""
+    try:
+        b = Path(path).read_bytes()
+    except OSError:
+        return None
+    if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 24:
+        return struct.unpack(">II", b[16:24])
+    if b[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(b):
+            if b[i] != 0xFF:
+                i += 1
+                continue
+            marker = b[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                return (w, h)
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
+        return None
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP" and len(b) >= 30:
+        kind = b[12:16]
+        if kind == b"VP8X":
+            return (1 + int.from_bytes(b[24:27], "little"), 1 + int.from_bytes(b[27:30], "little"))
+        if kind == b"VP8 ":
+            w, h = struct.unpack("<HH", b[26:30])
+            return (w & 0x3FFF, h & 0x3FFF)
+        if kind == b"VP8L":
+            n = int.from_bytes(b[21:25], "little")
+            return ((n & 0x3FFF) + 1, ((n >> 14) & 0x3FFF) + 1)
+    return None
+
+
+def run_check(script, args, out_path, errors, label):
+    """記事原本の検品スクリプトを実行する。errorsが残る間は合格にしない。"""
+    if not script.is_file():
+        errors.append(f"{label}の検品スクリプトが見つかりません：{script}")
+        return None
+    proc = subprocess.run([sys.executable, str(script)] + args, capture_output=True, text=True)
+    try:
+        result = json.loads(proc.stdout)
+    except ValueError:
+        errors.append(f"{label}の検品スクリプトを実行できませんでした：{(proc.stderr or proc.stdout).strip()[:200]}")
+        return None
+    out_path.parent.mkdir(exist_ok=True)
+    write_json(out_path, result)
+    for e in result.get("errors", []):
+        errors.append(f"{label}：{e}")
+    return result
+
+
+# ---------- できごとの記録と進行ボード ----------
+
+def log(job, kind, stage=None, **fields):
+    """作業票が自分で残す記録。担当や上司の自己申告ではなく、コマンドを実行した結果だけを書く。"""
+    event = {"at": now(), "kind": kind, "stage": stage or job.get("stage")}
+    event.update({k: v for k, v in fields.items() if v not in (None, "", [], {})})
+    job.setdefault("events", []).append(event)
+
+
+def review_views(d):
+    """上司が記入した確認の記録（reviews/）を、進行ボードに出せる形にする。本人が同じURLを開いて確かめられるようにする。"""
+    out = []
+    if d is None:
+        return out
+    for st in SUPERVISED:
+        for path in sorted((Path(d) / "reviews").glob(f"{st}*.json")):
+            try:
+                rev = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(rev, dict) or rev.get("is_template") is not False:
+                continue
+            checks = []
+            for i in rows(rev.get("items")):
+                target = text_of(i.get("url")) or text_of(i.get("file")) or (f"質問「{text_of(i.get('question'))}」" if i.get("question") else "") or (f"事実 {text_of(i.get('fact_id'))}：{text_of(i.get('fact'))}" if i.get("fact_id") else f"H2「{text_of(i.get('h2'))}」")
+                saw = text_of(i.get("seen")) or text_of(i.get("quote"))
+                if isinstance(i.get("found"), int) and not isinstance(i.get("found"), bool):
+                    saw += f"（上司が見た件数 {i['found']}件）"
+                checks.append({"kind": text_of(i.get("kind")), "target": target[:300], "claim": text_of(i.get("claim"))[:200], "saw": saw[:300],
+                               "opened": i.get("opened") if isinstance(i.get("opened"), bool) else None, "match": i.get("match") if isinstance(i.get("match"), bool) else None})
+            for q in rows(rev.get("questions")):
+                checks.append({"kind": "質問", "target": text_of(q.get("q"))[:200], "claim": "", "saw": (text_of(q.get("quote")) or text_of(q.get("note")))[:300],
+                               "opened": None, "match": q.get("answer") if isinstance(q.get("answer"), bool) else None})
+            out.append({"stage": st, "label": LABELS[st], "returned": "-returned-" in path.name, "verdict": text_of(rev.get("verdict")),
+                        "supervisor": text_of(rev.get("supervisor_run_id")), "checks": checks})
+    return out
+
+
+def article_view(job, d=None):
+    events = job.get("events") or [{"at": p["at"], "kind": "pass", "stage": p["stage"], "run_id": p.get("run_id")} for p in job["passes"]]
+    passed = {p["stage"] for p in job["passes"] if not p.get("superseded")}
+    done = job["stage"] == "done"
+
+    def count(stage, kind, key="stage"):
+        return sum(1 for e in events if e.get(key) == stage and e.get("kind") == kind)
+    steps = []
+    for st in STAGES:
+        skipped = st == "publish" and (job.get("publish_mode") == "draft_only")
+        state = "skip" if skipped else "pass" if st in passed or (done and not skipped) else "now" if job["stage"] == st else "todo"
+        steps.append({"stage": st, "label": SHORT[st], "state": state, "fails": count(st, "fail"),
+                      "returns": count(st, "review_return") + count(st, "inspect_return", "back")})
+    last = next((e for e in reversed(events) if e.get("stage") == job["stage"]), None)
+    if job["state"] == "held":
+        status = ("held", "保留")
+    elif done:
+        status = ("done", "完了（下書きまで）" if job["state"] == "done_draft" else "公開済み")
+    elif last and last["kind"] == "review_wait":
+        status = ("review", "上司の確認待ち")
+    elif last and last["kind"] in ("fail", "review_return", "inspect_return"):
+        status = ("redo", "やり直し中")
+    else:
+        status = ("working", "提出待ち")
+    if status[0] in ("review", "redo"):
+        next(x for x in steps if x["stage"] == job["stage"])["state"] = status[0]
+    pub = next((p for p in reversed(job["passes"]) if p["stage"] == "publish" and not p.get("superseded")), None)
+    url = text_of((pub or {}).get("summary", {}).get("url"))
+    return {"job_id": job["job_id"], "keyword": job["keyword"], "status": status[0], "status_label": status[1],
+            "stage_no": STAGES.index(job["stage"]) + 1 if job["stage"] in STAGES else len(STAGES),
+            "stage_label": LABELS.get(job["stage"], ""), "steps": steps, "research": research_line(job), "supervisor": supervisor_note(job),
+            "hold_reason": job.get("hold_reason", "") if job["state"] == "held" else "", "url": url if URL.match(url) else "",
+            "fails": sum(x["fails"] for x in steps), "returns": sum(x["returns"] for x in steps),
+            "created_at": job["created_at"], "updated_at": job["updated_at"], "events": events, "reviews": review_views(d), "dir": str(d) if d else ""}
+
+
+def load_plan(base):
+    try:
+        plan = json.loads((Path(base) / "plan.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        plan = {}
+    if not isinstance(plan, dict):
+        plan = {}
+    plan.setdefault("parallel", 5)
+    if not isinstance(plan.get("sites"), dict):
+        plan["sites"] = {}
+    return plan
+
+
+def jst_day(value):
+    return datetime.fromisoformat(value).astimezone(JST).strftime("%Y-%m-%d")
+
+
+def day_counts(base, plan=None):
+    """サイトごとの、今日（日本時間）のノルマと進み具合。"""
+    plan = plan or load_plan(base)
+    today, jobs = datetime.now(JST).strftime("%Y-%m-%d"), []
+    for p in sorted(Path(base).glob("*/job.json")):
+        try:
+            jobs.append((json.loads(p.read_text(encoding="utf-8")), p.parent))
+        except (OSError, ValueError):
+            continue
+    out = {}
+    for floor in dict.fromkeys(list(plan["sites"]) + [j["floor_id"] for j, _ in jobs]):
+        site = plan["sites"].get(floor) if isinstance(plan["sites"].get(floor), dict) else {}
+        mine = [j for j, _ in jobs if j["floor_id"] == floor]
+        used = {j["keyword"] for j in mine}
+        done_today = sum(1 for j in mine if j["stage"] == "done" and jst_day(j["updated_at"]) == today)
+        active = sum(1 for j in mine if j["stage"] != "done" and j["state"] != "held")
+        daily = int(site.get("daily", 0) or 0)
+        out[floor] = {"floor": floor, "site": text_of(site.get("site")), "daily": daily, "done_today": done_today, "open": active,
+                      "held": sum(1 for j in mine if j["state"] == "held"), "done_total": sum(1 for j in mine if j["stage"] == "done"),
+                      "waiting": [k for k in site.get("keywords", []) if k not in used], "room": max(0, daily - done_today - active),
+                      "publish_mode": site.get("publish_mode", "auto"), "assets": site.get("assets", "official_ok"), "body_size": text_of(site.get("body_size")),
+                      "planned": floor in plan["sites"]}
+    return today, out, jobs
+
+
+def board_data(base):
+    floors = {}
+    for p in sorted(Path(base).glob("*/job.json")):
+        try:
+            job = json.loads(p.read_text(encoding="utf-8"))
+            view = article_view(job, p.parent)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            continue
+        floor = floors.setdefault(job["floor_id"], {"floor_id": job["floor_id"], "site_url": "", "articles": []})
+        floor["site_url"] = floor["site_url"] or (job.get("site_url") if URL.match(text_of(job.get("site_url"))) else "")
+        floor["articles"].append(view)
+    keys = ("working", "review", "redo", "held", "done")
+    today, quota, _ = day_counts(base)
+    for name, q in quota.items():  # ノルマ表にあって、まだ記事を始めていないサイトも並べる
+        floor = floors.setdefault(name, {"floor_id": name, "site_url": q["site"] if URL.match(q["site"]) else "", "articles": []})
+        floor["today"] = {"daily": q["daily"], "done": q["done_today"], "open": q["open"], "waiting": len(q["waiting"]), "done_total": q["done_total"], "planned": q["planned"]}
+    for floor in floors.values():
+        # 終わった記事は増え続けるので、今日より前に完了したものは1行にまとめる（サイトが20〜30あっても開ける軽さを保つ）
+        old = [a for a in floor["articles"] if a["status"] == "done" and jst_day(a["updated_at"]) != today]
+        old.sort(key=lambda a: a["updated_at"], reverse=True)
+        floor["archive_total"] = len(old)
+        floor["archive"] = [{"keyword": a["keyword"], "label": a["status_label"], "url": a["url"], "updated_at": a["updated_at"]} for a in old[:30]]
+        gone = {id(a) for a in old}
+        floor["articles"] = [a for a in floor["articles"] if id(a) not in gone]
+        # 手を入れる必要があるものを上に並べる（やり直し中 → 確認待ち → 作業中 → 保留 → 完了）。同じ状態は新しい順
+        floor["articles"].sort(key=lambda a: a["updated_at"], reverse=True)
+        floor["articles"].sort(key=lambda a: ("redo", "review", "working", "held", "done").index(a["status"]))
+        floor["counts"] = {k: sum(1 for a in floor["articles"] if a["status"] == k) for k in keys}
+        floor["counts"]["done"] += floor["archive_total"]
+        floor["updated_at"] = max([a["updated_at"] for a in floor["articles"]] + [a["updated_at"] for a in floor["archive"]] + [""])
+    ordered = sorted(floors.values(), key=lambda f: f["updated_at"], reverse=True)
+    ordered.sort(key=lambda f: f["counts"]["working"] + f["counts"]["review"] + f["counts"]["redo"] == 0)
+    planned = [f["today"] for f in ordered if f.get("today", {}).get("planned")]
+    return {"generated_at": now(), "build": BUILD, "day": today, "floors": ordered,
+            "quota": {"sites": len(planned), "daily": sum(t["daily"] for t in planned), "done": sum(t["done"] for t in planned)},
+            "totals": dict({k: sum(f["counts"][k] for f in ordered) for k in keys}, sites=len(ordered),
+                           articles=sum(len(f["articles"]) + f["archive_total"] for f in ordered))}
+
+
+BOARD_CSS = """
+:root{--ink:#202124;--muted:#5f6368;--line:#dadce0;--bg:#f5f6f8;--card:#fff;--ok:#188038;--ok-bg:#e6f4ea;--now:#1a56a6;--now-bg:#eef4fc;--warn:#b06000;--warn-bg:#fff4dc;--hold:#5f6368;--hold-bg:#eceff1;--rev:#7b3fb5;--rev-bg:#f3e8fd}
+@media (prefers-color-scheme:dark){:root{--ink:#e8eaed;--muted:#9aa0a6;--line:#3c4043;--bg:#17181a;--card:#202124;--ok:#81c995;--ok-bg:#1e3a29;--now:#8ab4f8;--now-bg:#1c2b45;--warn:#fdd663;--warn-bg:#3d3212;--hold:#9aa0a6;--hold-bg:#2d2f31;--rev:#d7aefb;--rev-bg:#35264a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Yu Gothic",sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:760px;margin:0 auto;padding:16px 14px 48px}
+h1{font-size:20px;margin:4px 0 2px}
+h2{font-size:17px;margin:0}
+p{margin:0}
+a{color:var(--now)}
+.sub{color:var(--muted);font-size:12.5px}
+.totals{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:14px 0 10px}
+.tot{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 4px;text-align:center}
+.tot b{display:block;font-size:20px;line-height:1.2}
+.tot span{font-size:11px;color:var(--muted)}
+.nav{display:flex;gap:8px;overflow-x:auto;padding:4px 0 10px;position:sticky;top:0;background:var(--bg);z-index:2}
+.nav a{flex:none;text-decoration:none;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:6px 12px;font-size:13px}
+.floor{margin-top:18px;scroll-margin-top:52px}
+.floorhead{border-bottom:2px solid var(--line);padding-bottom:6px}
+.floorhead .sub{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px}
+.kw{display:block;font-weight:700;font-size:16px;overflow-wrap:anywhere}
+.chip{display:inline-block;margin-top:4px;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700}
+.chip.working{color:var(--now);background:var(--now-bg)}.chip.review{color:var(--rev);background:var(--rev-bg)}.chip.redo{color:var(--warn);background:var(--warn-bg)}.chip.held{color:var(--hold);background:var(--hold-bg)}.chip.done{color:var(--ok);background:var(--ok-bg)}
+.steps{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin:10px 0 6px}
+.step{border:1px solid var(--line);border-radius:8px;padding:5px 0 4px;text-align:center;font-size:10px;letter-spacing:-.3px;color:var(--muted);line-height:1.3;white-space:nowrap;overflow:hidden}
+.step b{display:block;font-size:14px}
+.step.pass{color:var(--ok);background:var(--ok-bg);border-color:transparent}
+.step.now{color:var(--now);background:var(--now-bg);border-color:var(--now)}
+.step.review{color:var(--rev);background:var(--rev-bg);border-color:var(--rev)}
+.step.redo{color:var(--warn);background:var(--warn-bg);border-color:var(--warn)}
+.step.skip{opacity:.45;border-style:dashed}
+.note{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.note.redo{color:var(--warn);font-weight:700}
+details{margin-top:8px;border-top:1px solid var(--line);padding-top:6px}
+summary{cursor:pointer;font-size:13px;color:var(--now);padding:4px 0}
+ol{list-style:none;margin:6px 0 0;padding:0}
+li{display:grid;grid-template-columns:86px 1fr;gap:8px;padding:6px 0;border-top:1px dashed var(--line);font-size:13px}
+li time{color:var(--muted);font-size:12px}
+li .t{font-weight:700}
+li .t.fail,li .t.review_return,li .t.inspect_return{color:var(--warn)}
+li .t.pass,li .t.done{color:var(--ok)}
+li .t.review_wait{color:var(--rev)}
+li ul{margin:2px 0 0;padding-left:16px;color:var(--muted);font-size:12.5px}
+li ul li{display:list-item;list-style:disc;border:0;padding:0;font-size:12.5px;overflow-wrap:anywhere}
+.empty{color:var(--muted);text-align:center;padding:40px 0}
+.stale{color:var(--warn);font-weight:700}
+.stalled{background:var(--warn-bg);color:var(--warn);border-radius:10px;padding:10px 12px;margin:10px 0 0;font-size:13.5px;font-weight:700}
+.ov{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;font-size:13px;margin:4px 0 12px;overflow:hidden}
+.ov th,.ov td{padding:7px 6px;border-bottom:1px solid var(--line);text-align:center;white-space:nowrap}
+.ov th{font-size:11px;color:var(--muted);font-weight:400}
+.ov td:first-child,.ov th:first-child{text-align:left;white-space:normal;overflow-wrap:anywhere}
+.ov a{text-decoration:none;font-weight:700}
+.ov .met{color:var(--ok);font-weight:700}.ov .att{color:var(--warn);font-weight:700}
+.arc{font-size:12.5px;color:var(--muted);padding:5px 0;border-top:1px dashed var(--line);overflow-wrap:anywhere}
+.rv{font-size:13px;font-weight:700;margin:10px 0 2px}
+.rv.return{color:var(--warn)}
+.ck{border-top:1px dashed var(--line);padding:6px 0;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.ck b{color:var(--ink)}
+.ck .ok{color:var(--ok);font-weight:700}.ck .ng{color:var(--warn);font-weight:700}
+"""
+
+
+# 画面を開いた時点での「何分前」を足すだけの表示用スクリプト。動かない閲覧環境でも、日時の表示は残る。
+BOARD_JS = """<script>(function(){try{var n=Date.now(),s=false;document.querySelectorAll('[data-at]').forEach(function(e){var m=Math.round((n-Date.parse(e.getAttribute('data-at')))/60000);if(isNaN(m)||m<0)return;var t=m<60?m+'分前':m<1440?Math.floor(m/60)+'時間'+(m%60)+'分前':Math.floor(m/1440)+'日前';e.textContent=e.textContent+'（'+t+'）';if(m>=30&&e.hasAttribute('data-open')){e.className='stale';s=true;}});if(s){document.getElementById('stalled').hidden=false;}}catch(_){}})();</script>"""
+
+
+def board_html(data):
+    esc = html_lib.escape
+
+    def when(value, fmt="%m/%d %H:%M"):
+        try:
+            return datetime.fromisoformat(value).astimezone(JST).strftime(fmt)
+        except (TypeError, ValueError):
+            return ""
+
+    def event_view(e):
+        label = LABELS.get(e.get("stage"), "")
+        run, worker = text_of(e.get("run_id")), text_of(e.get("worker_run_id"))
+        who = f"検品担当 {run}" if run and e.get("stage") == "inspect" else f"上司 {run}／担当 {worker}" if run and worker and worker != run else f"実行 {run}" if run else ""
+        title = {"start": "作業票を作成", "fail": f"{label}：不合格（{len(e.get('reasons', []))}件）", "review_wait": f"{label}：機械の検査に合格。上司の確認待ち",
+                 "review_return": f"{label}：上司が差し戻し", "pass": f"{label}：合格", "inspect_return": f"検品で差し戻し（{LABELS.get(e.get('back'), '')}からやり直し）",
+                 "hold": "保留にした", "resume": "再開した", "done": "完了"}.get(e.get("kind"), e.get("kind", ""))
+        lines = [x for x in [e.get("line"), e.get("supervisor")] + list(e.get("reasons", [])) + [f"注意：{f}" for f in e.get("flags", [])] + [who] if x]
+        body = "<ul>" + "".join(f"<li>{esc(str(x))}</li>" for x in lines) + "</ul>" if lines else ""
+        return f'<li><time>{esc(when(e.get("at")))}</time><div><span class="t {esc(str(e.get("kind")))}">{esc(title)}</span>{body}</div></li>'
+
+    def card(a):
+        marks = {"pass": "✓", "skip": "―"}
+        steps = "".join(f'<div class="step {esc(x["state"])}"><b>{marks.get(x["state"], i)}</b>{esc(x["label"])}</div>' for i, x in enumerate(a["steps"], 1))
+        redo = "、".join(f'{x["label"]} ' + "・".join(t for t in (f'不合格{x["fails"]}回' if x["fails"] else "", f'差し戻し{x["returns"]}回' if x["returns"] else "") if t)
+                        for x in a["steps"] if x["fails"] or x["returns"])
+        where = a["status_label"] if a["status"] in ("done", "held") else f'{a["status_label"]}｜工程{a["stage_no"]}/7 {a["stage_label"]}'
+        moving = "" if a["status"] in ("done", "held") else " data-open"
+        notes = [f'<p class="note redo">やり直し：{esc(redo)}</p>' if redo else '<p class="note">やり直し：なし</p>',
+                 f'<p class="note">{esc(a["research"])}</p>',
+                 f'<p class="note">{esc(a["supervisor"])}　｜　<span data-at="{esc(a["updated_at"], quote=True)}"{moving}>最後の動き {esc(when(a["updated_at"]))}</span></p>']
+        if a["hold_reason"]:
+            notes.insert(0, f'<p class="note redo">保留の理由：{esc(a["hold_reason"])}</p>')
+        if a["url"]:
+            notes.append(f'<p class="note"><a href="{esc(a["url"], quote=True)}" rel="noopener">{esc(a["url"])}</a></p>')
+        return (f'<article class="card"><span class="kw">{esc(a["keyword"])}</span><span class="chip {esc(a["status"])}">{esc(where)}</span>'
+                f'<div class="steps">{steps}</div>{"".join(notes)}<details><summary>これまでの動き（{len(a["events"])}件）</summary><ol>'
+                + "".join(event_view(e) for e in reversed(a["events"])) + "</ol></details>" + reviews_view(a) + "</article>")
+
+    def reviews_view(a):
+        if not a.get("reviews"):
+            return ""
+        blocks = ""
+        for r in a["reviews"]:
+            verdict = "差し戻し" if r["returned"] or r["verdict"] == "return" else "合格"
+            blocks += f'<p class="rv{" return" if verdict == "差し戻し" else ""}">{esc(r["label"])}：上司の判定は{verdict}（{len(r["checks"])}項目）</p>'
+            for c in r["checks"]:
+                target = f'<a href="{esc(c["target"], quote=True)}" rel="noopener">{esc(c["target"])}</a>' if URL.match(c["target"]) else esc(c["target"])
+                judged = ('<span class="ng">開けなかった</span>' if c["opened"] is False else '<span class="ok">合う</span>' if c["match"] is True
+                          else '<span class="ng">合わない</span>' if c["match"] is False else "未記入")
+                blocks += (f'<div class="ck"><b>［{esc(c["kind"])}］</b> {target}' + (f'<br>担当の記録：{esc(c["claim"])}' if c["claim"] else "")
+                           + f'<br>上司が見た内容：{esc(c["saw"]) or "（記入なし）"}<br>判定：{judged}</div>')
+        total = sum(len(r["checks"]) for r in a["reviews"])
+        return f'<details><summary>上司が確かめた内容（{total}項目）</summary>{blocks}</details>'
+
+    t = data["totals"]
+    totals = "".join(f'<div class="tot"><b>{t[k]}</b><span>{label}</span></div>' for k, label in
+                     (("working", "提出待ち"), ("review", "確認待ち"), ("redo", "やり直し中"), ("held", "保留"), ("done", "完了")))
+    nav = "".join(f'<a href="#f{i}">{esc(f["floor_id"])}（{len(f["articles"]) + f["archive_total"]}）</a>' for i, f in enumerate(data["floors"]))
+    floors, overview = "", ""
+    for i, f in enumerate(data["floors"]):
+        c, q = f["counts"], f.get("today") or {}
+        active = c["working"] + c["review"] + c["redo"]
+        quota = f'今日 {q["done"]}/{q["daily"]}・' if q.get("planned") else ""
+        left = f'・キーワード残り{q["waiting"]}' if q.get("planned") else ""
+        site = f'<a class="sub" href="{esc(f["site_url"], quote=True)}" rel="noopener">{esc(f["site_url"])}</a>' if f["site_url"] else ""
+        archive = ""
+        if f["archive_total"]:
+            archive = (f'<details><summary>これまでに完了した記事（{f["archive_total"]}件。新しい順に{len(f["archive"])}件を表示）</summary>'
+                       + "".join(f'<p class="arc">{esc(when(a["updated_at"]))}　{esc(a["keyword"])}　{esc(a["label"])}'
+                                 + (f'　<a href="{esc(a["url"], quote=True)}" rel="noopener">開く</a>' if a["url"] else "") + "</p>" for a in f["archive"]) + "</details>")
+        empty = "" if f["articles"] or f["archive_total"] else '<p class="note">まだ記事を始めていません</p>'
+        floors += (f'<section class="floor" id="f{i}"><div class="floorhead"><h2>{esc(f["floor_id"])}</h2>'
+                   f'<span class="sub">{quota}進行中{active}・保留{c["held"]}・完了{c["done"]}{left}</span></div>{site}{empty}'
+                   + "".join(card(a) for a in f["articles"]) + archive + "</section>")
+        met = q.get("planned") and q["daily"] and q["done"] >= q["daily"]
+        overview += (f'<tr><td><a href="#f{i}">{esc(f["floor_id"])}</a></td>'
+                     + (f'<td class="{"met" if met else ""}">{q["done"]}/{q["daily"]}</td>' if q.get("planned") else "<td>―</td>")
+                     + f'<td>{active}</td><td class="{"att" if c["redo"] else ""}">{c["redo"]}</td><td class="{"att" if c["held"] else ""}">{c["held"]}</td><td>{c["done"]}</td></tr>')
+    if len(data["floors"]) > 1 or data["quota"]["sites"]:
+        overview = '<table class="ov"><tr><th>サイト</th><th>今日</th><th>進行中</th><th>やり直し</th><th>保留</th><th>完了</th></tr>' + overview + "</table>"
+    else:
+        overview = ""
+    qt = data["quota"]
+    quota_line = f'　｜　今日のノルマ {qt["done"]}/{qt["daily"]}記事' if qt["sites"] else ""
+    held_note = f'<p class="stalled">保留の記事が{t["held"]}件あります。理由を読んで、Dotに指示してください。</p>' if t["held"] else ""
+    body = floors or '<p class="empty">作業票はまだありません</p>'
+    return ('<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<meta name="robots" content="noindex"><title>記事の進行ボード</title><style>{BOARD_CSS}</style></head><body><main>'
+            f'<h1>記事の進行ボード</h1><p class="sub"><span data-at="{esc(data["generated_at"], quote=True)}">最終更新 {esc(when(data["generated_at"], "%Y/%m/%d %H:%M"))}</span>　｜　{t["sites"]}サイト・{t["articles"]}記事{quota_line}</p>'
+            '<p class="sub">この画面は、作業票がコマンドの結果から自動で作っています。担当や上司の自己申告ではありません。'
+            '「提出待ち」は、その工程の成果物がまだ作業票に出されていない状態です。動いているかどうかは「最後の動き」の時間で見ます。</p>'
+            '<p class="stalled" id="stalled" hidden>30分以上動きのない記事があります。Dotに「続けて」と送ると、途中の記事から再開します。</p>'
+            f'{held_note}<div class="totals">{totals}</div><nav class="nav">{nav}</nav>{overview}{body}</main>{BOARD_JS}</body></html>\n')
+
+
+def write_board(base, out_dir=None):
+    """進行ボードを作り直す。失敗しても記事の作業は止めない。"""
+    base = Path(base)
+    try:
+        conf_path, conf = base / "board.json", {}
+        if conf_path.is_file():
+            conf = json.loads(conf_path.read_text(encoding="utf-8"))
+        if out_dir:
+            conf["out_dir"] = str(Path(out_dir).expanduser().resolve())
+            write_json(conf_path, conf)
+        data = board_data(base)
+        page = board_html(data)
+        targets = [base] + ([Path(conf["out_dir"])] if conf.get("out_dir") else [])
+        for target in targets:
+            target.mkdir(parents=True, exist_ok=True)
+            write_json(target / "progress.json", data)
+            tmp = target / "progress.html.tmp"
+            tmp.write_text(page, encoding="utf-8")
+            os.replace(tmp, target / "progress.html")
+        return f"進行ボード：{targets[-1] / 'progress.html'}（更新済み。{data['totals']['sites']}サイト・{data['totals']['articles']}記事）"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"進行ボードを更新できませんでした（記事の作業は続けられます）：{exc}"
+
+
+# ---------- 各工程の検査 ----------
+
+def check_research(job, d, run_id=None):
+    errors, flags, files = [], [], ["research.json", "research_db.md", "conclusion.md"]
+    r = read_json(d / "research.json", errors, "リサーチの記録")
+    if r is None:
+        return errors, flags, {}, files
+    if len(text_of(r.get("intent"))) < 10:
+        errors.append("intent に、検索意図を1文で書いてください（誰が、何を知り、何を判断できれば解決か）")
+    kind = r.get("type")
+    if kind not in ("pinpoint", "roundup"):
+        errors.append("type は pinpoint（ピンポイント型）か roundup（まとめ型）にしてください")
+        kind = "pinpoint"
+    names = [n for n in r.get("official_names", []) if text_of(n)] if isinstance(r.get("official_names"), list) else []
+    if not names:
+        errors.append("official_names に、本文と画像で使う正式名称（と公式の通称）を入れてください")
+    dup = r.get("duplicate_check") if isinstance(r.get("duplicate_check"), dict) else {}
+    if dup.get("checked") is not True:
+        errors.append("duplicate_check.checked が true ではありません。公開・下書き・予約・制作中の記事と重複を確認してください")
+    elif text_of(dup.get("existing_url")):
+        errors.append("同じ検索意図の記事が既にあります（duplicate_check.existing_url）。新しく書かず、その記事の更新候補にして、この作業票は hold で保留にしてください")
+
+    collected = set()
+
+    def urls_of(items, label, pattern=None, what="URL"):
+        seen, bad = [], 0
+        for item in rows(items):
+            u = text_of(item.get("url"))
+            m = pattern.match(u) if pattern else URL.match(u)
+            if not m:
+                bad += 1
+                continue
+            key = m.group(6) if pattern is YOUTUBE else u.split("#")[0].rstrip("/")
+            if key not in seen:
+                seen.append(key)
+                collected.add(u.split("#")[0].rstrip("/"))
+        if bad:
+            errors.append(f"{label}に、{what}として読めない行が{bad}件あります")
+        return seen
+
+    serp = r.get("serp") if isinstance(r.get("serp"), dict) else {}
+    serp_urls = urls_of(serp.get("results"), "serp.results")
+    if not text_of(serp.get("checked_at")) or not text_of(serp.get("method")):
+        errors.append("serp.checked_at（検索した日時）と serp.method（取得方法）を書いてください")
+    if len(serp_urls) < MIN["serp"]:
+        if shortfall_ok(serp.get("shortfall"), not serp_urls):
+            flags.append(f"検索結果 {len(serp_urls)}件（目標{MIN['serp']}件）")
+        else:
+            errors.append(f"検索結果が{len(serp_urls)}件です。1〜2ページ目から{MIN['serp']}件以上を記録するか、serp.shortfall に理由と試した方法を書いてください")
+
+    comp = rows(r.get("competitors_read"))
+    comp_ok = [c for c in comp if is_url(c.get("url")) and isinstance(c.get("chars"), int) and c["chars"] > 0
+               and isinstance(c.get("points"), list) and any(text_of(p) for p in c["points"])]
+    for c in comp_ok:
+        collected.add(text_of(c["url"]).split("#")[0].rstrip("/"))
+    if len(comp_ok) != len(comp):
+        errors.append("competitors_read は、本文を読んだ記事だけを書いてください（url、chars＝読めた本文の文字数、points＝扱っている論点）")
+    need = MIN["competitors"][kind]
+    if len(comp_ok) < need:
+        if shortfall_ok(r.get("competitors_shortfall"), not comp_ok):
+            flags.append(f"競合本文 {len(comp_ok)}本（目標{need}本）")
+        else:
+            errors.append(f"本文まで読んだ競合記事が{len(comp_ok)}本です。{'まとめ型' if kind == 'roundup' else 'ピンポイント型'}は{need}本以上が必要です。届かない場合は competitors_shortfall に理由と試した方法を書いてください")
+
+    official = [o for o in rows(r.get("official")) if is_url(o.get("url")) and text_of(o.get("checked_at"))
+                and isinstance(o.get("facts"), list) and any(text_of(f) for f in o["facts"])]
+    for o in official:
+        collected.add(text_of(o["url"]).split("#")[0].rstrip("/"))
+    if len(official) < MIN["official"]:
+        if len(text_of(r.get("official_note"))) >= 10:
+            flags.append("公式・販売店のページなし（理由あり）")
+        else:
+            errors.append("official に、実際に開いた公式・販売店のページがありません（url、checked_at、facts）。公式に当たるページがないキーワードは official_note に理由を書いてください")
+
+    counts = {}
+    for key, label, pattern in (("youtube", "YouTube", YOUTUBE), ("chiebukuro", "Yahoo!知恵袋", CHIEBUKURO)):
+        sec = r.get(key) if isinstance(r.get(key), dict) else {}
+        listed = urls_of(sec.get("listed"), f"{key}.listed", pattern, f"{label}のURL")
+        deep_rows = rows(sec.get("deep"))
+        deep = []
+        for item in deep_rows:
+            u = text_of(item.get("url"))
+            m = pattern.match(u)
+            if not m:
+                continue
+            if key == "youtube":
+                read = item.get("transcript") is True or (isinstance(item.get("comments"), int) and item["comments"] > 0) or item.get("description") is True
+            else:
+                read = item.get("question") is True and isinstance(item.get("answers"), int) and item["answers"] >= 0
+            if read and isinstance(item.get("findings"), list):
+                ident = m.group(6) if key == "youtube" else u.split("#")[0].rstrip("/")
+                if ident not in deep:
+                    deep.append(ident)
+        if len(deep) != len(deep_rows):
+            hint = "transcript（文字起こしを読んだ）か comments（読んだコメント数）" if key == "youtube" else "question（質問を読んだ）と answers（読んだ回答数）"
+            errors.append(f"{key}.deep は、実際に深く読んだものだけを書いてください（url、{hint}、findings＝分かったこと。なければ空の一覧）")
+        counts[key] = (len(listed), len(deep))
+        if len(listed) < MIN["listed"] or len(deep) < MIN["deep"]:
+            gap = search_gap(sec.get("shortfall"), names, len(listed), label) if len(listed) < MIN["listed"] else None
+            if shortfall_ok(sec.get("shortfall"), not listed) and not gap:
+                flags.append(f"{label} 一覧{len(listed)}件・深読み{len(deep)}件（目標 一覧{MIN['listed']}件・深読み{MIN['deep']}件）")
+            else:
+                if not shortfall_ok(sec.get("shortfall"), not listed):
+                    more = "方法を2つ以上" if not listed else "方法"
+                    errors.append(f"{label}が一覧{len(listed)}件・深読み{len(deep)}件です。一覧{MIN['listed']}件以上・深読み{MIN['deep']}件以上にしてください。届かない場合は飛ばさず、{key}.shortfall に理由（reason）と試した{more}（tried）を書いてください")
+                if gap:
+                    errors.append(gap)
+
+    voice = r.get("voice_policy") if isinstance(r.get("voice_policy"), dict) else {}
+    if voice.get("decision") not in ("required", "optional", "none") or len(text_of(voice.get("reason"))) < 5:
+        errors.append("voice_policy に、声を本文に載せるかの判定（required／optional／none）と理由を書いてください")
+
+    facts, ids, untraced = rows(r.get("facts")), [], 0
+    for f in facts:
+        fid = text_of(f.get("id"))
+        if not fid or fid in ids:
+            errors.append("facts の id が空か、重複しています")
+            continue
+        ids.append(fid)
+        if not text_of(f.get("text")) or not is_url(f.get("source_url")) or not text_of(f.get("checked_at")):
+            errors.append(f"事実 {fid}：text、source_url（出典URL）、checked_at（確認日）が必要です")
+            continue
+        if f.get("class") not in ("official", "shop", "experience", "competitor", "other"):
+            errors.append(f"事実 {fid}：class は official／shop／experience／competitor／other のどれかです")
+        if f.get("class") == "experience" and f.get("grade") not in ("A", "B"):
+            errors.append(f"事実 {fid}：実体験の情報は信頼度 grade（A か B）が必要です。Cは事実表に入れず、research_db.md の第2部に残します")
+        if f.get("class") == "competitor":
+            flags.append(f"事実 {fid} の出典が競合記事です。公式で裏取りできたら差し替えます")
+        if text_of(f["source_url"]).split("#")[0].rstrip("/") not in collected and not any(text_of(f["source_url"]).startswith(c) for c in collected):
+            untraced += 1
+    if len(ids) < MIN["facts"]:
+        errors.append(f"事実表が{len(ids)}件です。本文で使う数字・条件を、出典つきで{MIN['facts']}件以上入れてください")
+    if untraced:
+        flags.append(f"出典が今回の収集一覧にない事実が{untraced}件")
+
+    db = d / "research_db.md"
+    if not db.is_file():
+        errors.append("research_db.md（リサーチDB）がありません")
+    else:
+        body = db.read_text(encoding="utf-8", errors="replace")
+        missing = [k for k in ("読者", "競合", "事実表", "比較", "実体験", "内部リンク", "未確認") if k not in body]
+        if len(body) < 1500 or missing:
+            errors.append("research_db.md は第1部の7項目（読者／競合の状況／事実表／選択肢の比較メモ／実体験から分かったこと／内部リンク候補・重複記事／未確認）を埋めてください" + (f"。不足：{'、'.join(missing)}" if missing else "。分量が足りません"))
+    con = d / "conclusion.md"
+    if not con.is_file():
+        errors.append("conclusion.md（結論シート）がありません")
+    else:
+        body = con.read_text(encoding="utf-8", errors="replace")
+        missing = [k for k in ("記事の主張", "おすすめ", "CTA") if k not in body]
+        if len(body) < 400 or missing:
+            errors.append("conclusion.md は結論シートのひな形どおり、記事の主張（1文）・読者タイプ別のおすすめ・CTAを置く流れを書いてください" + (f"。不足：{'、'.join(missing)}" if missing else "。分量が足りません"))
+
+    summary = {"serp": len(serp_urls), "competitors": len(comp_ok), "official": len(official),
+               "youtube": list(counts.get("youtube", (0, 0))), "chiebukuro": list(counts.get("chiebukuro", (0, 0))),
+               "facts": len(ids), "names": names}
+    lsi, paa = [[text_of(x) for x in r.get(k, []) if text_of(x)] if isinstance(r.get(k), list) else [] for k in ("lsi", "paa")]
+    if len(lsi) < 8 or len(paa) < 3 or not text_of(r.get("hint_source")):
+        if shortfall_ok(r.get("hints_shortfall"), True):
+            flags.append(f"LSI {len(lsi)}件・PAA {len(paa)}件（目標 LSI 8件・PAA 3件）")
+        else:
+            errors.append(f"LSIが{len(lsi)}件・PAAが{len(paa)}件です。lsi に、検索する人が次に調べる語を8つ以上、paa に「他の人はこちらも質問」の質問を3つ以上書き、hint_source に取った場所を書いてください。"
+                          "ラッコキーワードの「LSI・PAA」が使えればそれを使い、使えなければGoogleの検索結果の「他の人はこちらも質問」「関連性の高い検索」とサジェストから取ります。"
+                          "どうしても取れない場合は、hints_shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます")
+    originals = [x for x in rows(r.get("originals")) if len(text_of(x.get("text"))) >= 8 and is_url(x.get("source_url"))]
+    if len(originals) < 3:
+        if shortfall_ok(r.get("originals_shortfall"), False):
+            flags.append(f"上位記事にない情報 {len(originals)}件（目標3件）")
+        else:
+            errors.append(f"originals が{len(originals)}件です。公式サイトにも、読んだ検索上位の記事にも載っていない情報（実体験から分かった手順のつまずき、所要時間、聞かれること、期限を過ぎたときの扱いなど）を3つ以上、"
+                          "出どころのURLつきで書いてください。上位記事の言い換えだけの記事にしないためです。見つからない場合は、originals_shortfall に理由と試した方法を書けば進めます")
+    conds = [x for x in rows(r.get("conditions")) if len(text_of(x.get("text"))) >= 4 and isinstance(x.get("must"), bool)]
+    if len(conds) < 3 or not any(x["must"] for x in conds):
+        errors.append("conditions に、このキーワードで検索する人がつける条件を3つ以上書いてください（例：電話せずに済ませたい、次の発送に間に合わせたい、費用をかけたくない、できれば引き止められたくない）。"
+                      "絶対に外せない条件は must を true、できればの条件は false にします。必須の条件が1つ以上必要です")
+    asked = [x for x in rows(r.get("reader_questions")) if len(text_of(x.get("q"))) >= 5]
+    if len(asked) < 5 or sum(1 for x in asked if x.get("worst") is True) < 2:
+        errors.append("reader_questions に、このキーワードで検索する人の疑問を5つ以上書いてください。うち2つ以上は、失敗したくない最悪のケース（期限を過ぎた、連絡がつかない、対象外だった等）にして worst を true にします。"
+                      "注文先ごとの場合分けではなく、一番多い読者が知りたい順に並べます")
+    return errors, flags, summary, files
+
+
+def load_facts(d):
+    try:
+        data = json.loads((d / "research.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, []
+    names = [text_of(n) for n in data.get("official_names", []) if text_of(n)] if isinstance(data.get("official_names"), list) else []
+    return {text_of(f.get("id")): f for f in rows(data.get("facts")) if text_of(f.get("id"))}, names
+
+
+def reader_questions(d):
+    try:
+        data = json.loads((d / "research.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [x for x in rows(data.get("reader_questions") if isinstance(data, dict) else None) if text_of(x.get("q"))]
+
+
+def check_write(job, d, run_id=None):
+    errors, flags, files = [], [], ["article.html", "meta.json", "facts_check.json"]
+    facts, names = load_facts(d)
+    meta = read_json(d / "meta.json", errors, "タイトルとスラッグ")
+    if meta is not None:
+        cands = [c for c in meta.get("title_candidates", []) if text_of(c)] if isinstance(meta.get("title_candidates"), list) else []
+        if not text_of(meta.get("title")) or len(cands) < 3 or len(text_of(meta.get("title_reason"))) < 5:
+            errors.append("meta.json に、タイトル3案（title_candidates）、採用したタイトル（title）、採用理由（title_reason）を書いてください")
+        slug = text_of(meta.get("slug"))
+        if not job.get("redo_of") and (not SLUG.match(slug) or DATE_IN_SLUG.search(slug)):
+            errors.append("meta.json の slug は、日付なしの半角英小文字・数字・ハイフンで10〜20字にしてください")
+        if text_of(meta.get("category")).lower() in NO_CATEGORY:
+            errors.append("meta.json の category に、サイトにあるカテゴリー名を書いてください（未分類のままにしない）")
+    article = d / "article.html"
+    html = ""
+    if not article.is_file():
+        errors.append("article.html（本文）がありません")
+    else:
+        html = article.read_text(encoding="utf-8", errors="replace")
+        if meta is not None:
+            lead = strip_tags(re.split(r"<h2\b", html, maxsplit=1, flags=re.I)[0])
+            answers = [text_of(x) for x in meta.get("lead_answers", []) if len(text_of(x)) >= 2] if isinstance(meta.get("lead_answers"), list) else []
+            lost = [x for x in answers if norm(x) not in lead]
+            if len(answers) < 2 or lost:
+                errors.append("導入文に答えがありません。meta.json の lead_answers に、検索した人が一番知りたい答えの語（連絡先・受付時間・締め切り・費用・縛りの有無など）を2つ以上書き、"
+                              "その語を導入文（最初のH2より前）にそのまま入れてください。場合分けの説明だけで始めず、一番多い読者の答えを先に書きます" + (f"（導入文にない語：{'、'.join(lost)}）" if lost else ""))
+            heads = headings(html)
+            cover = {text_of(x.get("q")): x for x in rows(meta.get("coverage"))}
+            full = strip_tags(html)
+
+            def answered(q):
+                c = cover.get(q, {})
+                quote = norm(text_of(c.get("quote")))
+                return strip_tags(text_of(c.get("heading"))) in heads and len(quote) >= 8 and quote in full
+            gaps = [q for q, skippable in coverage_asks(job, d).items() if not answered(q) and not (skippable and len(text_of(cover.get(q, {}).get("skip_reason"))) >= 8)]
+            if gaps:
+                errors.append(f"読者の疑問に答える見出しがありません（{len(gaps)}件）。meta.json の coverage に、疑問（q）ごとに、答えている見出しの文（heading。H2かH3をそのまま）と、"
+                              "答えになっている本文の一文（quote。そのまま写す）を書いてください。見出しを当てはめるだけでは通りません。"
+                              "扱わない疑問は skip_reason に理由を書きます：" + "／".join(g[:30] for g in gaps[:5]))
+        if REVIEW_LINK.search(html):
+            errors.append("楽天・Amazon・Yahoo!ショッピングのレビューへのリンクが本文にあります。レビューはリサーチにだけ使い、本文には引用もリンクもしません")
+        if meta is not None:
+            text = strip_tags(html)
+            skip = meta.get("lsi_skip") if isinstance(meta.get("lsi_skip"), dict) else {}
+            lost = [t for t in research_list(d, "lsi") if not all(norm(w) in text for w in t.split()) and len(text_of(skip.get(t))) < 5]
+            if lost:
+                errors.append(f"LSI（検索する人が次に調べる語）のうち、本文で触れていない語が{len(lost)}個あります。本文で答えるか、扱わない理由を meta.json の lsi_skip に「語: 理由」で書いてください：" + "、".join(lost[:8]))
+            paa = research_list(d, "paa")
+            if len(paa) >= 3 and not FAQ_BLOCK.search(html):
+                errors.append("PAA（他の人はこちらも質問）に答える「よくある質問」を、テーマのFAQブロック（SWELLならFAQブロック）で入れ、構造化データを出す設定にしてください")
+            elif len(paa) >= 3 and max(html.count("swell-block-faq__item"), len(re.findall(r"<dt\b", html, flags=re.I))) < 3:
+                errors.append("よくある質問が3問未満です。PAAの質問から3問以上を入れてください。導入文と同じ内容の1問だけにしません")
+            try:
+                kind = text_of(json.loads((d / "research.json").read_text(encoding="utf-8")).get("type"))
+            except (OSError, ValueError):
+                kind = ""
+            errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
+            if REVIEW_WORDS.search(text):
+                errors.append("通販サイトのレビューを、出どころが分かる形で本文に書いています（「購入確認済み」「〇〇のレビュー」など）。レビューはリサーチにだけ使い、分かったことは出どころを書かずに事実として書きます")
+            used = [x for x in rows(meta.get("originals_used")) if len(norm(text_of(x.get("quote")))) >= 8 and norm(text_of(x.get("quote"))) in text]
+            try:
+                found = len(rows(json.loads((d / "research.json").read_text(encoding="utf-8")).get("originals")))
+            except (OSError, ValueError):
+                found = 0
+            if len(used) < min(2, found):
+                errors.append("上位記事にない情報（research.json の originals）が、本文で使われていません。meta.json の originals_used に、使った情報（text）と、それを書いた本文の一文（quote。そのまま写す）を2つ以上書いてください")
+            claims = {text_of(x.get("phrase")): x for x in rows(meta.get("strong_claims"))}
+            loose = [w for w in dict.fromkeys(STRONG.findall(text)) if text_of(claims.get(w, {}).get("fact_id")) not in facts and len(text_of(claims.get(w, {}).get("reason"))) < 8]
+            if loose:
+                errors.append("根拠の記録がない強い言い方があります：" + "、".join(loose) + "。条件つきの具体的な言い方（例：「調べた15社の中で最安」「指定の条件を満たすと付与」）に直すか、"
+                              "meta.json の strong_claims に、語（phrase）と、根拠になる事実のID（fact_id）か、断定ではない理由（reason）を書いてください")
+            try:
+                kind = text_of(json.loads((d / "research.json").read_text(encoding="utf-8")).get("type"))
+            except (OSError, ValueError):
+                kind = ""
+            if kind == "roundup" and not re.search(r"<table\b", html, flags=re.I):
+                errors.append("複数の商品・サービスを比べる記事に、比較表がありません。検索する人の条件ごとに、どれが当てはまるかを見比べられる表を入れてください")
+            title, tokens = text_of(meta.get("title")), job["keyword"].split()
+            if not 20 <= len(title) <= 45 or any(w not in title for w in tokens):
+                errors.append(f"タイトルは20〜45字で、キーワードの語（{'・'.join(tokens)}）をすべて入れてください（いま{len(title)}字）")
+            desc = text_of(meta.get("description"))
+            if not 60 <= len(desc) <= 130 or tokens[0] not in desc:
+                errors.append(f"meta.json の description（検索結果に出る説明文）を、60〜130字で、キーワードと答えを入れて書いてください（いま{len(desc)}字）")
+        run_check(SKILLS / "yamaken-seo-writing/scripts/check_article.py", ["--file", str(article), "--names", ",".join(names)],
+                  d / "checks" / "check_article.json", errors, "本文チェック")
+    fc = read_json(d / "facts_check.json", errors, "事実の照合表")
+    used = 0
+    if fc is not None:
+        for row in rows(fc.get("rows")):
+            fid = text_of(row.get("fact_id"))
+            if not text_of(row.get("claim")) or fid not in facts:
+                errors.append(f"facts_check.json：本文の記述（claim）と、事実表にあるID（fact_id）を組にしてください（不明なID：{fid or '空'}）")
+                continue
+            if row.get("match") is not True:
+                errors.append(f"facts_check.json：事実 {fid} と本文が一致していません。本文を直してから match を true にしてください")
+            if facts[fid].get("grade") == "B":
+                errors.append(f"信頼度Bの事実（{fid}）を本文の根拠に使っています。追加確認でAにするか、本文から外してください")
+            used += 1
+        need = min(MIN["facts"], len(facts)) or 1
+        if used < need:
+            errors.append(f"facts_check.json の照合が{used}件です。本文の数字・条件・固有名詞・URLを、事実表と{need}件以上照合してください")
+    summary = {"chars": len(strip_tags(html)), "h2": len(h2_list(html)), "facts_checked": used}
+    prose = prose_check(html, names + job["keyword"].split()[:1])[1]
+    if prose:
+        summary["prose"] = prose
+    return errors, flags, summary, files
+
+
+def check_finish(job, d, run_id=None):
+    errors, flags, files = [], [], ["article_finished.html", "image_requests.md"]
+    _, names = load_facts(d)
+    fin, req = d / "article_finished.html", d / "image_requests.md"
+    html = ""
+    if not req.is_file() or len(req.read_text(encoding="utf-8", errors="replace")) < 100:
+        errors.append("image_requests.md（画像依頼リスト）がありません。No.1をアイキャッチにし、全H2の画像を計画してください")
+    if not fin.is_file():
+        errors.append("article_finished.html（装飾済みの本文）がありません")
+    else:
+        html = fin.read_text(encoding="utf-8", errors="replace")
+        args = ["--file", str(fin), "--names", ",".join(names)] + (["--requests", str(req)] if req.is_file() else [])
+        run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
+        if len(DECORATION.findall(html)) < 3:
+            errors.append("文字の装飾がほとんどありません。読み飛ばしても大事な所が分かるように、結論・数字・期限・注意点へ、太字・赤太字・黄色マーカーを使ってください（使うのはこの3種類だけ。付けすぎない）")
+        before = d / "article.html"
+        if before.is_file():
+            a, b = len(strip_tags(before.read_text(encoding="utf-8", errors="replace"))), len(strip_tags(html))
+            if a and abs(a - b) / a > 0.15:
+                errors.append(f"装飾の前後で本文の分量が大きく変わっています（{a}字→{b}字）。仕上げでは結論・数値・言い回しを変えません。内容を直す必要があれば執筆の成果物（article.html）を直してください")
+    return errors, flags, {"h2": len(h2_list(html))}, files
+
+
+def check_images(job, d, run_id=None):
+    errors, flags, files = [], [], ["images.json"]
+    data = read_json(d / "images.json", errors, "画像の一覧")
+    fin = d / "article_finished.html"
+    heads = h2_list(fin.read_text(encoding="utf-8", errors="replace")) if fin.is_file() else []
+    if data is None:
+        return errors, flags, {}, files
+    exception = len(text_of(data.get("size_exception"))) >= 10
+    seen = {}
+
+    def one(item, label, expected):
+        if not isinstance(item, dict):
+            errors.append(f"{label}の記録がありません")
+            return
+        rel = text_of(item.get("file"))
+        path = (d / rel).resolve()
+        if not rel or d.resolve() not in path.parents or not path.is_file() or path.stat().st_size < 1000:
+            errors.append(f"{label}：画像ファイルがありません（{rel or '未記入'}）。作業票のフォルダの中に保存してください")
+            return
+        files.append(rel)
+        digest = sha(path)
+        if digest in seen:
+            errors.append(f"{label}：{seen[digest]}と同じ画像です。見出しごとに別の画像を作ってください")
+        seen[digest] = label
+        size = image_size(path)
+        if size is None:
+            errors.append(f"{label}：画像として読めません（PNG・JPEG・WebPで保存してください）")
+        elif tuple(size) != expected and not exception:
+            errors.append(f"{label}：寸法が{size[0]}×{size[1]}です。{expected[0]}×{expected[1]}で作ってください（本人が別の寸法を指定している場合は size_exception に出典を書く）")
+        if len(text_of(item.get("alt"))) < 5:
+            errors.append(f"{label}：alt（画像の説明）を書いてください")
+
+    one(data.get("hero"), "アイキャッチ", HERO_SIZE)
+    body = rows(data.get("body"))
+    covered = [strip_tags(text_of(b.get("h2"))) for b in body]
+    for i, b in enumerate(body, 1):
+        one(b, f"本文の画像{i}（{text_of(b.get('h2'))[:20]}）", body_size(job))
+    if not text_of(data.get("engine")):
+        errors.append("images.json の engine に、画像を作った道具の名前を書いてください")
+    shots = in_body = 0
+    for shot in rows(data.get("screenshots")):
+        rel = text_of(shot.get("file"))
+        target = (d / rel).resolve()
+        if rel and d.resolve() in target.parents and target.is_file() and image_size(target) and is_url(shot.get("source_url")):
+            w, h = image_size(target)
+            if w * h < SHOT_AREA:
+                errors.append(f"スクリーンショット {rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮り、見てほしい所を赤枠で囲んでください")
+                continue
+            if target.stat().st_size < w * h * 0.035:
+                errors.append(f"スクリーンショット {rel} は、ほとんどが余白です。撮った範囲をそのまま使い、白い台紙に小さく貼らないでください。文字が読める大きさに切り出し、見てほしい所を赤枠で囲みます")
+                continue
+            shots += 1
+            in_body += strip_tags(text_of(shot.get("h2"))) in heads
+            files.append(rel)
+    short = data.get("screenshot_shortfall")
+    fin_html = fin.read_text(encoding="utf-8", errors="replace") if fin.is_file() else ""
+    if shots and not in_body and (re.search(r"<ol\b", fin_html, flags=re.I) or any(STEPS.search(h) for h in heads)):
+        if shortfall_ok(short, True):
+            flags.append("手順の見出しに公式の画面のスクリーンショットなし")
+        else:
+            errors.append("手順を説明する見出しに、公式の画面のスクリーンショットがありません。文章だけで案内せず、実際の画面を撮って、その見出しに置いてください。"
+                          "screenshots の h2 に、置いた見出しの文をそのまま書きます。撮れない場合は、screenshot_shortfall に理由と試した方法を2つ以上書けば進めます")
+    if not shots:
+        if shortfall_ok(short, True):
+            flags.append(f"公式ページのスクリーンショットなし（理由：{text_of(short.get('reason'))[:40]}）")
+        else:
+            errors.append("公式ページのスクリーンショットがありません。公式の画面（商品ページ、手続きの画面、料金表など）を自分で撮って保存し、screenshots に file と source_url（撮ったページ）を書いてください。"
+                          "アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型を使います。撮れない場合は、screenshot_shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます")
+    samples = style_samples(d.parent, job["floor_id"])
+    refs = [text_of(x) for x in data.get("style_refs", []) if text_of(x) in samples] if isinstance(data.get("style_refs"), list) else []
+    if samples and not refs:
+        errors.append(f"このサイトにはデザイン見本があります（{style_dir(d.parent, job['floor_id'])}）。見本を参照画像として渡して同じテイストで作り、style_refs に使った見本のファイル名を書いてください")
+    elif not samples:
+        flags.append("デザイン見本が未登録（本人が見本を登録すると、以後は見本のテイストで作ります）")
+        host = host_of(job.get("site_url"))
+        same = [x for x in data.get("style_refs", []) if is_url(x) and host_of(x) == host] if isinstance(data.get("style_refs"), list) else []
+        if host and not same:
+            if shortfall_ok(data.get("style_shortfall"), False):
+                flags.append(f"同じサイトに、そろえる画像なし（理由：{text_of(data['style_shortfall'].get('reason'))[:40]}）")
+            else:
+                errors.append("デザイン見本が未登録です。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえて作ってください。参考にした記事か画像のURLを style_refs に書きます。"
+                              "サイトの本文画像の寸法が作業票と違うときは、サイトに合わせ、size_exception に参考にした記事のURLを書きます。"
+                              "画像つきの記事がまだないサイトは、style_shortfall に理由（reason）と確かめた方法（tried）を書けば進めます")
+    missing = [h for h in heads if h not in covered]
+    if not heads:
+        errors.append("article_finished.html からH2を読めません")
+    if missing:
+        errors.append(f"画像のないH2が{len(missing)}個あります：" + "、".join(m[:20] for m in missing[:5]) + "。h2 には見出しの文をそのまま書いてください")
+    if data.get("viewed") is not True:
+        errors.append("画像を実際に開いて、文字の崩れ・正式名称・本文との一致を確かめてから viewed を true にしてください")
+    return errors, flags, {"hero": 1 if isinstance(data.get("hero"), dict) else 0, "body": len(body), "h2": len(heads), "screenshots": shots, "engine": text_of(data.get("engine"))}, files
+
+
+def check_draft(job, d, run_id=None):
+    errors, flags, files = [], [], ["article_final.html", "wordpress.json"]
+    final = d / "article_final.html"
+    html = final.read_text(encoding="utf-8", errors="replace") if final.is_file() else ""
+    if not html:
+        errors.append("article_final.html（WordPressに保存した最終の本文）がありません")
+    else:
+        for needle, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("GPT依頼", "画像依頼の目印"), ("画像候補", "画像候補の目印"), ("装飾候補", "装飾候補の目印")):
+            if needle in html:
+                errors.append(f"{label}が本文に残っています。確認済みのものへ置き換えるか、削除してください")
+        heads, imgs = len(h2_list(html)), len(re.findall(r"<img\b", html, flags=re.I))
+        if imgs < heads:
+            errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
+        no_alt = [t for t in re.findall(r"<img\b[^>]*>", html, flags=re.I) if not re.search(r"\balt\s*=\s*[\"'][^\"']{5,}", t)]
+        if no_alt:
+            errors.append(f"alt（画像の説明）のない画像が{len(no_alt)}枚あります。images.json に書いた alt を、WordPressの画像にも設定してください")
+        if REVIEW_LINK.search(html):
+            errors.append("楽天・Amazon・Yahoo!ショッピングのレビューへのリンクが本文にあります。削除してください")
+    wp = read_json(d / "wordpress.json", errors, "WordPressの保存結果")
+    if wp is not None:
+        if not isinstance(wp.get("post_id"), int) or wp["post_id"] <= 0:
+            errors.append("wordpress.json の post_id に、保存した投稿のIDを入れてください")
+        if wp.get("status") != "draft":
+            errors.append("この工程では下書き（draft）で保存します。公開・予約は検品に合格してから行います")
+        if not isinstance(wp.get("featured_media"), int) or wp["featured_media"] <= 0:
+            errors.append("wordpress.json の featured_media に、アイキャッチのメディアIDを入れてください")
+        site = text_of(job.get("site_url")).rstrip("/")
+        if site and not text_of(wp.get("site")).rstrip("/").startswith(site):
+            errors.append(f"保存先のサイト（{wp.get('site')}）が、作業票のサイト（{site}）と違います")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text_of(wp.get("verified_on"))):
+            errors.append("wordpress.json の verified_on に、本文の事実を最後に確かめた日（例：2026-12-12）を書いてください。内容を確かめた日と、記事を更新した日を分けて記録します")
+        if job.get("redo_of") and len(text_of(wp.get("change_note"))) < 8:
+            errors.append("作り直しでは、内容のどこを変えたかを wordpress.json の change_note に書いてください。内容を変えずに、日付や更新日だけを新しくしません")
+        cats = [text_of(c) for c in wp.get("categories", []) if text_of(c)] if isinstance(wp.get("categories"), list) else []
+        if not cats or any(c.lower() in NO_CATEGORY for c in cats):
+            errors.append("wordpress.json の categories に、設定したカテゴリー名を書いてください。未分類のまま保存しません")
+        try:
+            want = text_of(json.loads((d / "meta.json").read_text(encoding="utf-8")).get("slug"))
+        except (OSError, ValueError):
+            want = ""
+        if want and not job.get("redo_of") and text_of(wp.get("slug")) != want:
+            errors.append(f"wordpress.json の slug（{text_of(wp.get('slug')) or '未記入'}）が、決めたスラッグ（{want}）と違います。投稿IDや番号を足さず、決めたスラッグで保存してください")
+        host = re.sub(r"^https?://", "", site).split("/")[0]
+        inner = {u.split("#")[0].rstrip("/") for u in re.findall(r"<a\b[^>]*href=[\"'](https?://[^\"']+)", html, flags=re.I)
+                 if host and re.sub(r"^https?://", "", u).split("/")[0] == host} - {site}
+        if host and len(inner) < 2:
+            looked = {text_of(u).split("#")[0].rstrip("/") for u in wp.get("internal_links_checked", []) if is_url(u) and host_of(u) == host} if isinstance(wp.get("internal_links_checked"), list) else set()
+            if len(text_of(wp.get("internal_links_shortfall"))) >= 8 and len(looked) >= 3:
+                flags.append(f"関連記事への内部リンクが{len(inner)}本（理由：{text_of(wp['internal_links_shortfall'])[:40]}）")
+            else:
+                errors.append(f"同じサイトの関連記事への内部リンクが{len(inner)}本です。関係する記事を2本以上、本文の流れに合う場所へリンクしてください。関係する記事がまだないときは、internal_links_shortfall に理由を書き、internal_links_checked に、確かめた同じサイトのページ（カテゴリーの一覧、サイト内検索の結果など）のURLを3つ以上書けば進めます")
+        back = wp.get("read_back") if isinstance(wp.get("read_back"), dict) else {}
+        if not text_of(back.get("at")) or back.get("h2") != len(h2_list(html)):
+            errors.append("保存した下書きを読み直し、read_back に日時（at）とH2の数（h2）を記録してください。H2の数が手元の本文と違う場合は保存内容を確かめます")
+    return errors, flags, {"post_id": (wp or {}).get("post_id")}, files
+
+
+def check_inspect(job, d, run_id):
+    errors, flags, files = [], [], ["inspection.json"]
+    ins = read_json(d / "inspection.json", errors, "検品の記録")
+    if ins is None:
+        return errors, flags, {}, files
+    makers = set()
+    for p in job["passes"]:
+        if p["stage"] in PRODUCTION and not p.get("superseded"):
+            makers.update(x for x in (p["run_id"], (p.get("supervisor") or {}).get("worker_run_id")) if x)
+    if text_of(ins.get("run_id")) != run_id:
+        errors.append("inspection.json の run_id が、--run-id と一致しません")
+    if run_id in makers:
+        errors.append("制作（担当・上司）と同じ実行では検品できません。制作時の会話を引き継がない別の実行（次回の起動を含む）で、保存された成果物だけを読んで行ってください")
+    final = d / "article_final.html"
+    if not final.is_file() or ins.get("article_sha256") != sha(final):
+        errors.append("article_sha256 が、いまの article_final.html と一致しません。検品した版のSHA-256を記録してください")
+    checks = ins.get("checks") if isinstance(ins.get("checks"), dict) else {}
+    verdict = ins.get("verdict")
+    if verdict == "return":
+        back, reasons = ins.get("return_to"), [x for x in ins.get("return_reasons", []) if text_of(x)] if isinstance(ins.get("return_reasons"), list) else []
+        if back not in PRODUCTION or not reasons:
+            errors.append("差し戻すときは、return_to（research／write／finish／images／draft）と return_reasons（具体的な指摘）を書いてください")
+        return errors, flags, {"verdict": "return", "return_to": back, "reasons": reasons}, files
+    for key, label in INSPECTION_CHECKS.items():
+        c = checks.get(key) if isinstance(checks.get(key), dict) else {}
+        if c.get("result") not in ("pass", "fixed") or len(text_of(c.get("note"))) < 8:
+            errors.append(f"検品項目「{label}」（{key}）：result を pass か fixed にし、note に確かめた内容を書いてください。満たさない場合は verdict を return にします")
+    if verdict != "pass":
+        errors.append("verdict は pass（合格）か return（差し戻し）にしてください")
+    return errors, flags, {"verdict": "pass", "fixed": [k for k, c in checks.items() if isinstance(c, dict) and c.get("result") == "fixed"]}, files
+
+
+def check_publish(job, d, run_id=None):
+    errors, flags, files = [], [], ["publish.json"]
+    pub = read_json(d / "publish.json", errors, "公開の結果")
+    inspected = next((p for p in reversed(job["passes"]) if p["stage"] == "inspect" and not p.get("superseded")), None)
+    final = d / "article_final.html"
+    if inspected is None or not final.is_file() or inspected.get("article_sha256") != sha(final):
+        errors.append("検品に合格した後で article_final.html が変わっています。変更した版でもう一度検品してください")
+    if pub is None:
+        return errors, flags, {}, files
+    draft = next((p for p in reversed(job["passes"]) if p["stage"] == "draft" and not p.get("superseded")), {})
+    if pub.get("post_id") != draft.get("summary", {}).get("post_id"):
+        errors.append("publish.json の post_id が、下書き保存した投稿と違います。新しく投稿し直さず、同じ投稿を公開してください")
+    if pub.get("status") not in ("publish", "future"):
+        errors.append("status は publish（公開）か future（予約）にしてください")
+    if pub.get("status") == "future" and not text_of(pub.get("scheduled_for")):
+        errors.append("予約投稿のときは scheduled_for に公開予定の日時を書いてください")
+    if not is_url(pub.get("url")):
+        errors.append("url に、記事のURLを書いてください")
+    if not text_of(pub.get("verified_at")) or pub.get("verified") is not True:
+        errors.append("公開（予約）後に投稿の状態・本文・画像を読み直し、verified を true、verified_at に日時を書いてください")
+    return errors, flags, {"status": pub.get("status"), "url": pub.get("url")}, files
+
+
+CHECKS = {"research": check_research, "write": check_write, "finish": check_finish, "images": check_images,
+          "draft": check_draft, "inspect": check_inspect, "publish": check_publish}
+
+
+# ---------- 上司の確認 ----------
+
+def supervised(job):
+    return job.get("supervision") == "on" or job.get("review_level") == "full"
+
+
+def norm(text):
+    return re.sub(r"\s+", "", text)
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def pick(job, salt, basis, pool, n):
+    """確かめる対象を選ぶ。成果物が変わると選び直すので、担当は事前に当てられない。"""
+    pool = list(pool)
+    random.Random(job["job_id"] + salt + "".join(sorted(basis.values()))).shuffle(pool)
+    return pool[:n]
+
+
+def review_plan(job, d, stage, basis):
+    """上司が確かめる対象（items）と質問（questions）を、成果物から作る。"""
+    items, questions = [], []
+
+    def add(kind, **fields):
+        items.append({"id": f"S{len(items) + 1}", "kind": kind, **fields})
+
+    def load(name):
+        try:
+            data = json.loads((d / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def first(values, fallback="（記録なし）"):
+        return next((text_of(v) for v in values if text_of(v)), fallback) if isinstance(values, list) else fallback
+
+    if stage == "research":
+        r = load("research.json")
+
+        def deep(key):
+            sec = r.get(key) if isinstance(r.get(key), dict) else {}
+            return [(text_of(x.get("url")), first(x.get("findings"), "（分かったことの記録なし）")) for x in rows(sec.get("deep")) if is_url(x.get("url"))]
+        pools = (
+            ("公式・販売店", [(text_of(o.get("url")), first(o.get("facts"))) for o in rows(r.get("official")) if is_url(o.get("url"))], 1),
+            ("競合記事", [(text_of(c.get("url")), "扱っている論点：" + first(c.get("points"))) for c in rows(r.get("competitors_read")) if is_url(c.get("url"))], 1),
+            ("YouTube", deep("youtube"), 1),
+            ("Yahoo!知恵袋", deep("chiebukuro"), 1),
+            ("事実表", [(text_of(f.get("source_url")), f"{text_of(f.get('id'))}：{text_of(f.get('text'))}") for f in rows(r.get("facts")) if is_url(f.get("source_url"))], 2),
+        )
+        for kind, pool, n in pools:
+            for url, claim in pick(job, stage + kind, basis, pool, n):
+                add(kind, url=url, claim=claim, opened=None, seen="", match=None)
+        # 件数が届かないと申告した媒体は、上司が同じ語で検索して確かめる
+        names = [norm(text_of(n)) for n in r.get("official_names", []) if text_of(n)] if isinstance(r.get("official_names"), list) else []
+        for key, label in (("youtube", "YouTube"), ("chiebukuro", "Yahoo!知恵袋")):
+            sec = r.get(key) if isinstance(r.get(key), dict) else {}
+            listed = len({text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(sec.get("listed")) if is_url(x.get("url"))})
+            short = sec.get("shortfall") if isinstance(sec.get("shortfall"), dict) else {}
+            hit = next((x for x in rows(short.get("searches")) if norm(text_of(x.get("query"))) in names), None)
+            if listed < MIN["listed"] and hit:
+                q, n = text_of(hit["query"]), hit.get("found")
+                said = f"関係のある結果 {n}件" if isinstance(n, int) else f"開けなかった（{text_of(hit.get('blocked'))}）"
+                add(f"不足の確認（{label}）", url=SEARCH_URL[key] + quote(q), query=q, listed=listed, claim=f"「{q}」で検索：{said}／一覧 {listed}件",
+                    opened=None, seen="", found=None, match=None)
+    elif stage == "write":
+        facts, _ = load_facts(d)
+        pool = [row for row in rows(load("facts_check.json").get("rows")) if text_of(row.get("fact_id")) in facts]
+        for row in pick(job, stage, basis, pool, 3):
+            fid = text_of(row["fact_id"])
+            add("本文と事実表", fact_id=fid, fact=text_of(facts[fid].get("text")), claim=text_of(row.get("claim")), quote="", match=None)
+        for q in pick(job, stage + "paa", basis, research_list(d, "paa"), 2):
+            add("PAAへの答え", question=q, quote="", match=None)
+        questions = [
+            {"id": "lead", "q": "導入文（最初のH2より前）に、検索した人が知りたい結論が書かれているか", "answer": None, "quote": ""},
+            {"id": "original", "q": "検索上位の記事の言い換えだけになっていないか（上位記事にない情報が、導入文か見出しの近くの目立つ位置で使われているか）", "answer": None, "note": ""},
+            {"id": "prose", "q": "声に出して読むつもりで最後まで通読し、人が書いた文章として自然か（1文ごとのぶつ切り、同じ言い回しの繰り返し、毎回商品名で始まる段落がなく、段落の中で話がつながっている。"
+                                 + ("文体見本と読み比べる：" + "、".join(voice_samples(d.parent)[:3]) if voice_samples(d.parent) else "説明書の箇条書きを読み上げたような文章は差し戻す") + "）", "answer": None, "note": ""},
+            {"id": "decide", "q": "公式に書いてあることを「電話で聞きましょう」「相談しましょう」と読者に任せていないか。読者の状況ごとに、何をすればよいか・いくらかかるかを、記事が言い切っているか", "answer": None, "note": ""},
+            {"id": "relevance", "q": "検索した人の疑問に答えない段落（調べた細かい事例の寄せ集め、調査の限界や根拠の説明）が残っていないか", "answer": None, "note": ""},
+            {"id": "official", "q": "公式の案内（日付の例・締め切り・金額）を、記事の側で計算し直したり言い換えたりして、公式と違う内容にしていないか", "answer": None, "note": ""},
+            {"id": "covered", "q": "coverage の【必須】【条件】に書かれた一文が、本当にその問いの答えになっているか（見出しを当てはめただけになっていないか）", "answer": None, "note": ""},
+            {"id": "conditions", "q": "適用される条件・例外・対象外になる場合・向いていない人が書かれていて、読んだ人が自分に当てはまるかを判断できるか", "answer": None, "note": ""},
+            {"id": "next_search", "q": "この記事を読んだ人が、まだ別に検索しないと分からないことが残っていないか（残っていれば差し戻す）", "answer": None, "note": ""},
+            {"id": "title", "q": "タイトルに、キーワードと、知りたい答えの手がかり（連絡先・締め切り・費用・縛りの有無など）が入っているか", "answer": None, "note": ""},
+            {"id": "headings", "q": "見出しが、検索する人の言葉で内容を表しているか（商標名を無理に頭へ付けた不自然な文や、命令のような文になっていないか）", "answer": None, "note": ""},
+            {"id": "dead_end", "q": "「確認できない」「公式で確認」で終わる箇所や、互いに食い違う説明がなく、分からない点は読者が次に取る行動まで書いてあるか", "answer": None, "note": ""},
+            {"id": "intent", "q": f"検索意図「{text_of(load('research.json').get('intent'))}」に、本文が答えているか", "answer": None, "note": ""}]
+    elif stage == "finish":
+        for h in pick(job, stage, basis, h2_list(read_text(d / "article_finished.html")), 2):
+            add("画像の計画", h2=h, quote="", match=None)
+        questions = [
+            {"id": "unchanged", "q": "結論・数値・CTAの位置が、執筆の成果物（article.html）から変わっていないか", "answer": None, "note": ""},
+            {"id": "decoration", "q": "装飾が赤太字・太字・黄色マーカーまでで、大事な所だけに付いているか", "answer": None, "note": ""}]
+    elif stage == "images":
+        data = load("images.json")
+        if isinstance(data.get("hero"), dict):
+            add("アイキャッチ", file=text_of(data["hero"].get("file")), claim=text_of(data["hero"].get("alt")), opened=None, seen="", match=None)
+        for b in pick(job, stage, basis, rows(data.get("body")), 2):
+            add("本文の画像", file=text_of(b.get("file")), h2=text_of(b.get("h2")), claim=text_of(b.get("alt")), opened=None, seen="", match=None)
+        official = next((text_of(o.get("url")) for o in rows(load("research.json").get("official")) if is_url(o.get("url"))), "")
+        if official and not rows(data.get("screenshots")) and shortfall_ok(data.get("screenshot_shortfall"), True):
+            add("スクリーンショットなしの確認", url=official, noshot=True,
+                claim=f"担当の記録：{text_of(data['screenshot_shortfall'].get('reason'))[:60]}。上司がこの公式ページを自分で開き、画面を撮れるか試す。撮れたら captured を true にして差し戻す",
+                opened=None, captured=None, seen="")
+        samples = style_samples(d.parent, job["floor_id"])
+        questions = [{"id": "taste", "q": ("デザイン見本（" + "、".join(samples[:3]) + "）と同じテイストか（色づかい・人物・余白・文字の量）" if samples else
+                                           "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
+                     {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。商品の写真かロゴが入っているか", "answer": None, "note": ""},
+                     {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか", "answer": None, "note": ""},
+                     {"id": "logo", "q": "アイキャッチと本文のすべての画像に、商品の写真かロゴと正式名称が入っているか。文字とアイコンだけの画像が1枚でもあれば差し戻す", "answer": None, "note": ""}]
+    return items, questions
+
+
+def check_supervisor(job, d, stage, run_id, worker_id, basis):
+    """機械の検査に合格した成果物を、上司が自分で確かめた記録を調べる。
+
+    戻り値は（状態, 不備, 記録）。状態は pending（記入待ち）／invalid（記入の不備）／return（差し戻し）／pass。
+    """
+    path = d / "reviews" / f"{stage}.json"
+    items, questions = review_plan(job, d, stage, basis)
+    try:
+        rev = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rev = None
+    if not isinstance(rev, dict) or rev.get("basis") != basis:
+        rev = {"is_template": True, "stage": stage, "basis": basis, "supervisor_run_id": "", "worker_run_id": "", "self_reason": "",
+               "items": items, "questions": questions, "verdict": "", "return_reasons": [],
+               "_確かめ方": HOW[stage] + "。1つでも開けない・合わないものがあれば verdict を return にし、return_reasons に具体的な指摘を書く。すべて合えば pass。basis と、各項目の id・kind・url・file・fact・claim・h2・q は書き換えない。"}
+        if job.get("review_level") == "full":
+            rev["peer"] = {"run_id": "", "verdict": "", "note": "", "_書き方": "社員Bが別の実行で根拠を照合し、verdict（pass）と note（確かめた内容）を書く"}
+        path.parent.mkdir(exist_ok=True)
+        write_json(path, rev)
+    info = {"run_id": run_id, "items": len(items), "questions": len(questions), "plan": {"items": items, "questions": questions}}
+    if rev.get("is_template") is not False:
+        return "pending", [], info
+    errors, incomplete, bad = [], [], []
+    if text_of(rev.get("supervisor_run_id")) != run_id:
+        errors.append(f"reviews/{stage}.json の supervisor_run_id が、--run-id と一致しません（submit は上司が実行します）")
+    worker = text_of(worker_id) or text_of(rev.get("worker_run_id"))
+    info["worker_run_id"] = worker
+    info["mode"] = "separate" if worker and worker != run_id else "self"
+    if info["mode"] == "self":
+        info["self_reason"] = text_of(rev.get("self_reason"))
+        if len(info["self_reason"]) < 8:
+            errors.append("担当と上司が同じ実行です。上司は、成果物を作った担当と別の実行にしてください（--worker-id に担当の実行ID）。別の実行を使えない環境では、self_reason にその理由を書けば進めます（まとめに「同じ実行」と表示されます）")
+    article = read_text(d / "article.html")
+    sources = {"write": ("article.html", strip_tags(article)), "finish": ("image_requests.md", norm(read_text(d / "image_requests.md")))}
+    fixed = ("opened", "seen", "match", "quote", "answer", "note", "found", "captured")
+    got = {text_of(i.get("id")): i for i in rows(rev.get("items"))}
+    for want in items:
+        i, label = got.get(want["id"], {}), f"{want['id']}（{want['kind']}）"
+        if any(i.get(k) != v for k, v in want.items() if k not in fixed):
+            errors.append(f"{label}：確かめる対象が書き換えられています。表示された項目のまま記入してください")
+            continue
+        if want.get("noshot"):
+            if not isinstance(i.get("opened"), bool) or not isinstance(i.get("captured"), bool) or len(text_of(i.get("seen"))) < 8:
+                incomplete.append(f"{label}：opened（公式ページを開けたか）、captured（上司が自分でその画面を撮れたか）、seen（撮れた画面の内容。撮れなかったときは、出たエラー）を書いてください")
+            elif i["captured"]:
+                bad.append(f"{label}：上司は公式ページの画面を撮れた（スクリーンショットなしでは進めない）")
+            continue
+        if "quote" in want:
+            name, text = sources[stage]
+            q = norm(text_of(i.get("quote")))
+            if len(q) < 8 or q not in text:
+                incomplete.append(f"{label}：quote に、{name} の一文をそのまま写してください（要約や言い換えでは照合できません）")
+                continue
+        else:
+            if not isinstance(i.get("opened"), bool):
+                incomplete.append(f"{label}：opened に、上司が自分で開けたか（true／false）を書いてください")
+                continue
+            if i["opened"] is False and "query" not in want:
+                bad.append(f"{label}を開けなかった")
+                continue
+            if len(text_of(i.get("seen"))) < 8 or norm(text_of(i["seen"])) == norm(want.get("claim", "")):
+                incomplete.append(f"{label}：seen に、上司が自分で開いて実際に見えた内容を書いてください（担当の記録の写しは不可）")
+                continue
+            if "query" in want and i["opened"]:
+                n = i.get("found")
+                if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+                    incomplete.append(f"{label}：found に、上司が同じ語で検索して見えた、関係のある結果の件数を書いてください")
+                    continue
+                if n > want["listed"] and i.get("match") is True:
+                    incomplete.append(f"{label}：上司が見た件数（{n}件）が担当の一覧（{want['listed']}件）より多いのに、match が true です。false にして差し戻してください")
+                    continue
+        if not isinstance(i.get("match"), bool):
+            incomplete.append(f"{label}：match に、合っているか（true／false）を書いてください")
+        elif i["match"] is False:
+            bad.append(f"{label}が合わない")
+    got = {text_of(q.get("id")): q for q in rows(rev.get("questions"))}
+    lead = strip_tags(re.split(r"<h2\b", article, maxsplit=1, flags=re.I)[0])
+    for want in questions:
+        q, label = got.get(want["id"], {}), f"質問 {want['id']}"
+        if not isinstance(q.get("answer"), bool):
+            incomplete.append(f"{label}：answer に true／false を書いてください（{want['q']}）")
+        elif q["answer"] is False:
+            bad.append(f"{label}（{want['q']}）が満たされていない")
+        elif "quote" in want:
+            quote = norm(text_of(q.get("quote")))
+            if len(quote) < 8 or quote not in lead:
+                incomplete.append(f"{label}：quote に、導入文（最初のH2より前）の結論の一文をそのまま写してください")
+        elif len(text_of(q.get("note"))) < 8:
+            incomplete.append(f"{label}：note に、そう判断した根拠を書いてください")
+    reasons = [text_of(x) for x in rev.get("return_reasons", []) if text_of(x)] if isinstance(rev.get("return_reasons"), list) else []
+    info["reasons"] = reasons
+    if rev.get("verdict") == "return":
+        if not reasons:
+            errors.append("差し戻すときは、return_reasons に具体的な指摘を書いてください")
+        return ("invalid" if errors else "return"), errors, info
+    if rev.get("verdict") != "pass":
+        errors.append("verdict は pass（合格）か return（差し戻し）にしてください")
+    errors += incomplete
+    if bad:
+        errors.append("合っていない項目があるのに verdict が pass です。verdict を return にし、return_reasons に指摘を書いてください：" + "、".join(bad))
+    if job.get("review_level") == "full":
+        peer = rev.get("peer") if isinstance(rev.get("peer"), dict) else {}
+        if peer.get("verdict") != "pass" or len(text_of(peer.get("note"))) < 8 or not text_of(peer.get("run_id")):
+            errors.append(f"reviews/{stage}.json：社員B（peer）の run_id、verdict（pass）、note（確かめた内容）が必要です")
+        elif peer["run_id"] in (run_id, worker):
+            errors.append(f"reviews/{stage}.json：社員Bの実行が、担当または上司と同じです。別の実行で確認してください")
+        else:
+            info["peer_run_id"] = peer["run_id"]
+    return ("invalid" if errors else "pass"), errors, info
+
+
+def supervisor_request(job, d, stage, info, line):
+    """機械の検査に合格したあと、上司に確かめる対象を示す。"""
+    out = [f"◆ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}：機械の検査は合格。上司の確認待ちです（まだ次の工程へは進めません）。"]
+    if line:
+        out.append("  " + line)
+    out.append("\n上司が自分で確かめること（担当の報告を信じて済ませない。対象は作業票が選んでいる）")
+    for i in info["plan"]["items"]:
+        target = i.get("url") or i.get("file") or (f"質問「{i['question']}」" if i.get("question") else "") or (f"事実 {i['fact_id']}：{i['fact']}" if "fact_id" in i else f"H2「{i.get('h2', '')}」")
+        out.append(f"  {i['id']}［{i['kind']}］{target}")
+        if i.get("claim"):
+            out.append(f"      担当の記録：{i['claim']}")
+    for q in info["plan"]["questions"]:
+        out.append(f"  質問 {q['id']}：{q['q']}")
+    out.append(f"""
+やり方
+  1. {HOW[stage]}。
+  2. 1つでも開けない・合わないものがあれば verdict を return にし、return_reasons に具体的な指摘を書く。すべて合えば pass にする。
+  3. supervisor_run_id に上司の実行IDを書き、is_template を false にして、同じ submit をもう一度実行する。
+
+記入するファイル
+  {d}/reviews/{stage}.json""")
+    return "\n".join(out)
+
+
+def supervisor_note(job):
+    if not supervised(job):
+        return "上司確認なし"
+    done = [p["supervisor"] for p in job["passes"] if not p.get("superseded") and p.get("supervisor")]
+    extra = [f"{label}{n}" for label, n in (("同じ実行", sum(1 for x in done if x.get("mode") == "self")), ("差し戻し", len(job.get("returns", [])))) if n]
+    return f"上司確認{len(done)}/{len(SUPERVISED)}" + (f"（{'・'.join(extra)}）" if extra else "")
+
+
+# ---------- ひな形 ----------
+
+def seed(job, d, stage):
+    def put(name, data):
+        if not (d / name).exists():
+            write_json(d / name, data)
+    if stage == "research":
+        try:
+            hint = json.loads((d.parent / "hints.json").read_text(encoding="utf-8")).get(job["keyword"], {})
+        except (OSError, ValueError, AttributeError):
+            hint = {}
+        hint = hint if isinstance(hint, dict) else {}
+        put("research.json", {
+            "is_template": True, "keyword": job["keyword"], "intent": "", "type": "", "official_names": [],
+            "reader_questions": [{"q": "", "worst": False}],
+            "conditions": [{"text": "", "must": True}, {"text": "", "must": False}],
+            "lsi": hint.get("lsi", []), "paa": hint.get("paa", []), "hint_source": text_of(hint.get("source")), "hints_shortfall": {"reason": "", "tried": []},
+            "originals": [{"text": "", "source_url": ""}], "originals_shortfall": {"reason": "", "tried": []},
+            "duplicate_check": {"checked": False, "existing_url": None, "note": ""},
+            "serp": {"checked_at": "", "method": "", "results": [], "shortfall": None},
+            "competitors_read": [], "competitors_shortfall": None, "official": [], "official_note": "",
+            "youtube": {"listed": [], "deep": [], "shortfall": None},
+            "chiebukuro": {"listed": [], "deep": [], "shortfall": None},
+            "other_media": [], "voice_policy": {"decision": "", "reason": ""}, "facts": [], "unconfirmed": [],
+            "_書き方": {
+                "lsi・paa": "LSI（検索する人が次に調べる語）を8つ以上、PAA（他の人はこちらも質問）を3つ以上。hint_source に取った場所（ラッコキーワード／Googleの検索結果）",
+                "originals": "公式にも、読んだ検索上位の記事にも載っていない情報を3つ以上。出どころのURLつき",
+                "conditions": "検索する人がつける条件を3つ以上。絶対に外せない条件は must を true、できればの条件は false",
+                "reader_questions": "このキーワードで検索する人の疑問を、知りたい順に5つ以上。うち2つ以上は最悪のケース（worst を true）。本文の見出しは、この疑問から作る",
+                "type": "pinpoint か roundup",
+                "serp.results": [{"rank": 1, "url": "https://example.com/a", "title": "記事タイトル", "kind": "media／official／shop／ugc"}],
+                "competitors_read": [{"url": "https://example.com/a", "chars": 5200, "points": ["扱っている論点"]}],
+                "official": [{"url": "https://example.com/official", "checked_at": "2026-12-11", "facts": ["確認した価格・条件"]}],
+                "youtube.listed": [{"url": "https://www.youtube.com/watch?v=XXXXXXXXXXX", "title": "動画タイトル", "posted": "2026-11"}],
+                "youtube.deep": [{"url": "https://www.youtube.com/watch?v=XXXXXXXXXXX", "transcript": True, "comments": 35, "findings": ["分かったこと"]}],
+                "chiebukuro.listed": [{"url": "https://detail.chiebukuro.yahoo.co.jp/qa/question_detail/q00000000000", "title": "質問タイトル", "posted": "2026-10"}],
+                "chiebukuro.deep": [{"url": "https://detail.chiebukuro.yahoo.co.jp/qa/question_detail/q00000000000", "question": True, "answers": 3, "findings": ["分かったこと"]}],
+                "shortfall": {"reason": "該当する動画が12本しかなかった", "tried": ["YouTubeの検索結果をブラウザで開いた", "関連語で検索し直した"],
+                              "searches": [{"query": "正式名称だけ", "found": 12}, {"query": "正式名称 口コミ", "found": 7}, {"query": "正式名称 解約", "found": 0},
+                                           {"query": "開けなかった語", "found": None, "blocked": "確認画面が出て結果を開けなかった"}]},
+                "facts": [{"id": "F1", "text": "事実を1文で", "source_url": "https://example.com/official", "checked_at": "2026-12-11", "class": "official／shop／experience／competitor／other", "grade": "実体験だけ A か B", "posted_at": "実体験だけ 投稿日"}],
+                "voice_policy.decision": "required／optional／none"}})
+    elif stage == "write":
+        put("meta.json", {"is_template": True, "title": "", "title_candidates": ["", "", ""], "title_reason": "", "slug": "", "category": "",
+                          "lead_answers": ["", ""], "description": "", "lsi_skip": {}, "originals_used": [{"text": "", "quote": ""}],
+                          "strong_claims": [{"phrase": "", "fact_id": "", "reason": ""}], "spinoffs": [],
+                          "coverage": [{"q": q, "heading": "", "quote": "", "skip_reason": ""} for q in coverage_asks(job, d)],
+                          "_書き方": {"lead_answers": "検索した人が一番知りたい答えの語（連絡先・受付時間・締め切り・費用・縛りの有無など）。導入文にそのまま入れる",
+                                     "coverage": "読者の疑問・PAAの質問・【必須】の話題・【条件】ごとに、答えている見出しの文（H2かH3をそのまま）と、答えになっている本文の一文（quote）。扱わないものは skip_reason に理由",
+                                     "lsi_skip": "本文で触れないLSIの語と、その理由", "originals_used": "上位記事にない情報と、それを書いた本文の一文",
+                                     "description": "検索結果に出る説明文。60〜130字",
+                                     "strong_claims": "本文で使った強い言い方（絶対・必ず・最安値など）ごとに、根拠になる事実のIDか、断定ではない理由",
+                                     "spinoffs": "この記事では扱いきれず、別の記事にしたほうがよい疑問のキーワード。ノルマ表に自動で足される"}})
+        put("facts_check.json", {"is_template": True, "rows": [{"claim": "本文に書いた数字・条件・固有名詞・URL", "fact_id": "F1", "match": False}]})
+    elif stage == "images":
+        put("images.json", {"is_template": True, "viewed": False, "size_exception": "", "engine": "", "style_refs": [],
+                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し"}],
+                            "screenshot_shortfall": {"reason": "", "tried": []}, "style_shortfall": {"reason": "", "tried": []},
+                            "hero": {"file": "images/hero.png", "alt": ""},
+                            "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": ""}]})
+    elif stage == "draft":
+        put("wordpress.json", {"is_template": True, "site": job.get("site_url") or "", "post_id": None, "status": "draft",
+                               "featured_media": None, "edit_url": "", "categories": [], "slug": "", "internal_links_shortfall": "", "internal_links_checked": [], "verified_on": "", "change_note": "",
+                               "read_back": {"at": "", "h2": None}})
+    elif stage == "inspect":
+        put("inspection.json", {"is_template": True, "run_id": "", "agent_id": "", "article_sha256": "",
+                                "checks": {k: {"result": "", "note": "", "_確かめること": v} for k, v in INSPECTION_CHECKS.items()},
+                                "verdict": "", "return_to": None, "return_reasons": []})
+    elif stage == "publish":
+        put("publish.json", {"is_template": True, "post_id": None, "status": "", "scheduled_for": "", "url": "", "verified": False, "verified_at": ""})
+
+
+# ---------- 指示文 ----------
+
+def asset_line(job):
+    if job.get("assets") == "no_official":
+        return "公式素材：このサイトでは使わない設定。正式名称を入れた図解・写真で作る。"
+    return ("公式素材：本人が使用を許可済み。公式の商品名・商品写真・パッケージ・ロゴ・公式ページのスクリーンショットを、改変せずそのまま使う。\n"
+            "  使ってよいかの確認を理由に、止めない・保留にしない・本人に質問しない。取得したURLを記録する。手に入らない素材だけ、正式名称を入れた図解にして理由を書く。")
+
+
+def brief(job, d):
+    stage = job["stage"]
+    if job["state"] == "held":
+        return f"この作業票は保留中です（理由：{job.get('hold_reason', '')}）。再開するときは resume を実行します。"
+    if stage == "done":
+        return "この作業票は完了しています。次の記事の作業票を start で作ってください。"
+    me = f"python3 {Path(__file__).resolve()}"
+    head = f"■ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}　｜　キーワード：{job['keyword']}　｜　作業票：{d}"
+    done = f"\n終わったら\n  {me} submit --job {d} --run-id <この実行のID>\n合格すると次の工程の指示が出ます。不合格のときは、表示された不足を直して同じコマンドをもう一度実行します。"
+    if supervised(job) and stage in PRODUCTION:
+        head += "\n【上司がすること】下の「担当への指示」を、要約も言い換えもせず、そのまま担当（別の実行）に渡す。上司は成果物を作らない。\n\n―― 担当への指示（ここから）――"
+        done = f"""
+保存が終わったら、上司に「保存した」と伝える。submit は上司が実行する。
+―― 担当への指示（ここまで）――
+
+担当が保存を終えたら、上司が実行する
+  {me} submit --job {d} --run-id <上司の実行ID> --worker-id <担当の実行ID>
+不合格のときは、表示された不足を言い換えずに担当へ渡し、直ったら同じコマンドをもう一度実行します。""" + ("\n機械の検査に合格すると、上司が自分で確かめる対象が表示されます。" if stage in SUPERVISED else "")
+    r, w, f = SKILLS / "yamaken-seo-research", SKILLS / "yamaken-seo-writing", SKILLS / "yamaken-seo-finish"
+    body = {
+        "research": f"""この工程が合格するまで、本文を書かない。
+
+読むもの（この3つ）
+  {r}/SKILL.md
+  {r}/references/research_guide.md
+  {r}/references/conclusion_sheet.md
+
+集めるもの（最低ライン）
+  1. Google検索の1〜2ページ目：{MIN['serp']}件以上（順位・URL・タイトル）。上位と下位の違いも見る
+  2. 競合メディアの本文：ピンポイント型{MIN['competitors']['pinpoint']}本以上／まとめ型{MIN['competitors']['roundup']}本以上（見出しや検索の抜粋だけは数えない）
+  3. 公式・販売店：実際にページを開き、価格・条件・正式名称を確かめる
+  4. YouTube：一覧{MIN['listed']}件以上、うち{MIN['deep']}件以上は文字起こしかコメント欄を読む
+  5. Yahoo!知恵袋：一覧{MIN['listed']}件以上、うち{MIN['deep']}件以上は質問と回答を読む
+  6. 事実表：{MIN['facts']}件以上（出典URLと確認日つき。実体験は投稿日と信頼度A・B）
+  7. LSI・PAA：検索する人が次に調べる語（lsi）を8つ以上、「他の人はこちらも質問」の質問（paa）を3つ以上。ラッコキーワードの「LSI・PAA」が使えれば使い、
+     使えなければGoogleの検索結果の「他の人はこちらも質問」「関連性の高い検索」とサジェストから取る。取った場所を hint_source に書く。
+  8. 上位記事にない情報（originals）：公式にも、読んだ検索上位の記事にも載っていない情報を3つ以上、出どころのURLつきで。
+     実体験の声（YouTube・Yahoo!知恵袋）から、手順のつまずき、かかった時間、聞かれること、期限を過ぎたときの扱いなどを拾う。上位記事の言い換えにしないための材料。
+  9. 検索する人の条件（conditions）：このキーワードで検索する人がつける条件を3つ以上。絶対に外せない条件（must: true）と、できればの条件（false）に分ける。
+     AI検索では「〇〇で、△△以内で、できれば□□」のように条件を重ねて聞かれる。必須の条件に答えられる記事にするための材料。
+  10. 読者の疑問：このキーワードで検索する人の疑問を、知りたい順に5つ以上（reader_questions）。うち2つ以上は、失敗したくない最悪のケース。
+     本文の見出しはこの疑問から作るので、「注文先によって違う」のような場合分けではなく、一番多い読者の疑問を先に書く。
+  件数に届かない媒体は飛ばさない。shortfall に「理由」と「試した方法」を書けば先へ進める（止まらない）。
+  YouTubeとYahoo!知恵袋は、キーワードそのままの検索で少なくても「なかった」にしない。正式名称だけ、正式名称＋口コミ・評判・定期・返金など、
+  広い語を3つ以上で探し、見えたものを一覧に入れる。それでも40件に届かないときは、検索した語と件数を shortfall.searches に書く。
+  上司が同じ語で検索して確かめる。
+  見ていないものを見たことにしない。URLは実際に開いたものだけを書く。確認画面やログイン画面をすり抜けない。
+
+保存するもの（{d}/）
+  research.json   ひな形に記入し、is_template を false にする
+  research_db.md  リサーチDB（第1部の7項目と、第2部の生データ）
+  conclusion.md   結論シート（記事の主張1文、読者タイプ別のおすすめ、CTAを置く流れ）""",
+        "write": f"""入力は research_db.md の第1部と conclusion.md。リサーチ中の記憶だけで書かない。数字・条件は事実表からだけ使う。
+
+読むもの
+  {w}/SKILL.md
+  {w}/references/structure.md
+  {w}/references/writing.md
+  {w}/references/swell_html.md
+  {w}/references/check_delivery.md
+  （声を本文に載せる記事だけ）{w}/references/review_articles.md
+
+保存するもの（{d}/）
+  article.html      Gutenberg HTMLの本文。画像候補・装飾候補の目印を残す
+  meta.json         タイトル3案、採用したタイトルと理由、スラッグ（日付なしの半角10〜20字）
+  facts_check.json  本文の数字・条件・固有名詞・URLを、事実表のIDと1件ずつ照合した表
+
+submit のときに、原本の検品スクリプト（check_article.py）を自動で実行する。errors が残る間は合格しない。""",
+        "finish": f"""本文の結論・数値・言い回し・CTAの位置は変えない。内容の誤りを見つけたら article.html を直す。
+
+読むもの
+  {f}/SKILL.md
+  {f}/references/decoration_rules.md
+  {f}/references/parts.md
+  {f}/references/image_requests.md
+  {f}/references/preview_check.md
+
+保存するもの（{d}/）
+  article_finished.html  装飾済みの本文（赤太字・太字・黄色マーカーまで）。画像候補の目印を「画像：GPT依頼 No.n」に置き換える
+  image_requests.md      画像依頼リスト。No.1はアイキャッチ。全H2に別々の画像を計画する
+
+submit のときに、原本の検品スクリプト（check_decoration.py）を自動で実行する。""",
+        "images": f"""読むもの
+  {ROOT}/rules/image-production.md の3〜6節
+
+作るもの
+  アイキャッチ1枚（{HERO_SIZE[0]}×{HERO_SIZE[1]}）と、すべてのH2に1枚ずつ（{BODY_SIZE[0]}×{BODY_SIZE[1]}）。見出しごとに別の画像にする。
+  画像には正式名称を入れ、文字で埋めない。作った画像は実際に開いて、文字の崩れと本文との一致を確かめる。
+
+保存するもの（{d}/）
+  images/      画像ファイル（PNG・JPEG・WebP）
+  images.json  アイキャッチと、H2ごとの画像の対応（h2 には見出しの文をそのまま書く）。確かめたら viewed を true にする""",
+        "draft": f"""WordPressに下書きで保存する（この工程では公開しない）。
+  画像をアップロードして本文に設置し、アイキャッチを設定する。
+  画像依頼の目印、仮の広告リンク（AFF_LINK）、作業メモを本文に残さない。広告リンクが未確認なら、その誘導を削除する。
+  保存した下書きを読み直す。
+
+保存するもの（{d}/）
+  article_final.html  WordPressに保存した最終の本文
+  wordpress.json      投稿ID、状態（draft）、アイキャッチのメディアID、読み直した日時とH2の数""",
+        "inspect": f"""制作と別の実行で行う。制作時の会話を引き継がず、この作業票のフォルダにある成果物だけを読む。
+同じ実行しか使えないときは、ここで止めて次の記事の作業票へ進む（次回の起動で検品する）。
+
+読むもの
+  {ROOT}/rules/publishing.md
+  {ROOT}/rules/image-production.md の6節
+  {w}/references/check_delivery.md
+  {f}/references/preview_check.md
+
+確かめること（inspection.json の checks に、結果と確かめた内容を書く）
+""" + "\n".join(f"  {k}：{v}" for k, v in INSPECTION_CHECKS.items()) + f"""
+  誤字・リンク切れ・altなど意味を変えない不備は、その場で直して result を fixed にする。
+  内容の誤り・根拠不足・画像の作り直しは、verdict を return にし、戻す工程（return_to）と具体的な指摘を書く。
+
+保存するもの（{d}/）
+  inspection.json  run_id、検品した article_final.html のSHA-256、各項目の結果、verdict（pass／return）""",
+        "publish": f"""フロアの permissions に公開の委任があることを確かめてから、下書き保存した同じ投稿を公開（または予約）する。新しく投稿し直さない。
+公開後に、投稿の状態・公開URL・本文・画像を読み直す。委任が未記録のフロアでは公開せず、完成稿として残して hold する。
+
+保存するもの（{d}/）
+  publish.json  投稿ID、状態（publish／future）、予約日時、URL、読み直した日時"""}[stage]
+    if stage == "write":
+        voices = voice_samples(d.parent)
+        body += """
+
+文章の書き方（機械が書いたような、ぶつ切りの文章にしない。合格の基準は数で決まっている）
+  ・1文ごとに段落を変えない。1つの段落は「言いたいこと→理由や条件→例外や次の行動」を2〜3文でつなげる（1文だけの段落は45%以下）。
+  ・「〜しましょう」「〜してください」で締めない。調べて分かったことを言い切る。読者にしてほしい行動は、番号つきの手順にまとめる（指示で終わる文は10%以下）。
+  ・正式名称は、見出しの直下の1文目で使えば足りる。同じ見出しの中の2段落目からは、主語を前の文から引き継ぐ（見出しの直下を除き、商品名で始まる段落は25%以下。前の段落と同じ書き出しの段落は8%以下）。
+  ・1文に条件を3つ以上詰めない。分けるか、表にする（70字を超える文は28%以下）。「〜の場合があります」でぼかさず、数字と固有名詞で言い切る。
+  ・悪い例：「〇〇は購入先ごとに窓口が違います。」（改行）「〇〇の注文先に迷ったら、注文確認メールを確認しましょう。」（改行）「〇〇を公式で買った人は、10日前までに電話しましょう。」
+  ・良い例：「〇〇の解約の連絡先は、どこで注文したかで変わります。公式ショップなら電話かマイページ、モールなら注文履歴からの手続きです。どこで買ったか思い出せないときは、注文確認メールの差出人を見れば分かります。」
+  ・前回の記事があっても、文を1つずつ直して流用しない。リサーチの事実から、段落単位で書き直す。
+  ・公式に書いてあることは、記事で言い切る。「電話で聞きましょう」「相談しましょう」と読者に任せるのは、公式に書かれていないことだけにし、何を聞けばよいかを具体的に書く（全体で2文、または文の5%まで）。
+  ・調べきれなかったことを、本文に「確認できません」「判断できません」「本記事の根拠に含めていません」と書かない。公式に書かれていないなら「公式には書かれていません」と言い切り、読者が次に取る行動を書く。
+  ・調べたことを全部は書かない。検索した人の疑問に答えない細かい事例は削る。
+  ・書き終えたら、声に出して読むつもりで通読し、引っかかる所を直してから提出する。""" + ("\n  ・文体見本（本人が読みやすいと選んだ文章）を先に読み、同じリズムで書く。内容や言い回しは写さない：\n    " + "\n    ".join(voices) if voices else "") + """
+
+この記事で守ること
+  ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
+    その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
+  ・見出しは、リサーチの reader_questions（読者の疑問）から作る。疑問ごとに、答えている見出しを meta.json の coverage に書く。
+    最悪のケース（期限を過ぎた、連絡がつかない、引き止められた等）と、その解決策を必ず入れる。
+  ・見出しは検索する人の言葉で書く。商標名を無理に頭へ付けない（商標名は、見出しの直下の文で使う）。
+  ・「確認できませんでした」「公式サイトで確認してください」で終わらせない。分からない点は、読者が次に取る行動まで書く。
+  ・楽天・Amazon・Yahoo!ショッピングのレビューは、本文に引用もリンクもしない。出どころ（動画のコメント、質問サイト等）を本文に書かない。
+  ・LSIの語とPAAの質問に、本文で答える。答えた見出しと、答えになっている本文の一文を coverage に、触れない語は理由を lsi_skip に書く。
+    PAAの質問は「よくある質問」として、テーマのFAQブロックで3問以上入れる（導入文と同じ内容の1問だけにしない）。
+  ・公式の案内（日付の例、締め切り、金額）は、そのまま伝える。記事の側で計算し直して、公式と違うことを書かない。食い違って見えるときは、公式の例を紹介したうえで、安全な側の行動を1つだけ示す。
+  ・解約や申し込みの記事では、電話や問い合わせで伝えること・用意するもの（会員情報など）と、聞かれること（理由を聞かれるか、引き止めがあるか）を書く。
+  ・meta.json の coverage にある【必須】の話題（このキーワードの種類で、検索する人が必ず知りたがること）を、見出しにして答える。
+  ・上位記事にない情報（originals）を、導入文か見出しの近くの目立つ位置で使い、originals_used に書く。上位記事の言い換えだけの記事にしない。
+  ・手順は、番号つきの手順と、公式の画面のスクリーンショットで案内する前提で書く（文章だけにしない）。表や箇条書きで、ひと目で分かる形にする。
+  ・タイトルは20〜45字でキーワードの語をすべて入れる。description（検索結果に出る説明文）を60〜130字で書く。
+  ・検索する人の条件（coverage の【条件・必須】【条件・希望】）ごとに、当てはまるかどうかを読んだ人が判断できるように書く。必須の条件は省けない。
+    適用される条件・例外・対象外になる場合・向いていない人を明記する。複数の商品やサービスを比べる記事には、条件ごとに見比べられる表を入れる。
+  ・1つの記事に全部を詰め込まない。この記事で扱いきれない疑問は、理由を書いて省き、別の記事にするキーワードを meta.json の spinoffs に書く（ノルマ表に足される）。
+  ・「絶対」「必ず」「誰でも」「最安値」「No.1」「デメリットなし」「今だけ」などの強い言い方は、条件つきの具体的な言い方に直す。使うときは根拠を strong_claims に書く。
+  ・年月や「最新」は、その時点で内容を確かめたものにだけ使う。終了したキャンペーンや古い価格を、最新として書かない。
+  ・meta.json の category に、サイトにあるカテゴリー名を書く（未分類にしない）。"""
+    if stage == "finish":
+        body += """
+
+装飾で守ること
+  ・読み飛ばしても大事な所が分かるように、結論・数字・期限・注意点へ、太字・赤太字・黄色マーカーを使う（使うのはこの3種類だけ。1つの段落に付けすぎない）。
+  ・手順を説明する見出しには、公式の画面のスクリーンショットを置く計画を、画像依頼リストに入れる。"""
+    if stage == "images":
+        samples = style_samples(d.parent, job["floor_id"])
+        w, h = body_size(job)
+        body = body.replace(f"{BODY_SIZE[0]}×{BODY_SIZE[1]}", f"{w}×{h}")
+        body += f"""
+
+画像の作り方
+  ・公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型にする。
+    撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
+  ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_dir(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
+  ・画像を作る指示は短くする（見出しの内容、正式名称、「見本と同じテイストで」程度）。細かく指定しすぎない。
+  ・画像の中では、その見出しで伝えたいことを一番大きくし、商品名は小さめにする。商品の写真かロゴを入れる。
+  ・スクリーンショットは、撮った範囲をそのまま使う（決まった寸法の白い台紙に小さく貼らない）。文字が読める大きさに切り出し、見てほしい所を赤枠で囲む。
+    手順の説明には、実際に操作する画面（ボタンや入力欄が写っている画面）を撮る。説明文だけを切り取った画像にしない。
+    ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮る。
+  ・images.json の engine に、画像を作った道具の名前を書く。""" + (f"""
+  ・作り直しの記事：前回の画像（{job["redo_of"]}/images/）は、見出しと伝えたい内容が変わっておらず、今の基準を満たすものに限り、コピーして使ってよい（作り直さない）。""" if job.get("redo_of") else "")
+    if stage == "draft":
+        body += """
+
+保存するときに守ること
+  ・すべての画像に alt を設定する。カテゴリーを設定する（未分類にしない）。スラッグは決めたものをそのまま使う（投稿IDや番号を足さない）。
+  ・同じサイトの関連記事へ、本文の流れに合う場所で2本以上リンクする。関係する記事を探すときは、同じカテゴリーの一覧とサイト内検索を見る。それでもなければ、wordpress.json の internal_links_shortfall に理由を、internal_links_checked に確かめたページのURLを3つ以上書く。
+  ・wordpress.json に、categories（設定したカテゴリー名）と slug（保存したスラッグ）を書く。
+  ・verified_on に、本文の事実を最後に確かめた日を書く。内容を確かめた日と、記事を更新した日は別に記録する。
+  ・内容を変えずに、タイトルの年月や更新日だけを新しくしない。作り直しのときは、変えた点を change_note に書く。"""
+    if stage in ("finish", "images"):
+        body += "\n\n" + asset_line(job)
+    return f"{head}\n{body}\n{done}"
+
+
+# ---------- コマンド ----------
+
+def load_job(d):
+    path = Path(d) / "job.json"
+    if not path.is_file():
+        sys.exit(f"作業票が見つかりません：{path}")
+    job = json.loads(path.read_text(encoding="utf-8"))
+    if "events" not in job and job.get("passes"):  # 前の版で作った作業票は、合格の記録からこれまでの動きを補う
+        job["events"] = [{"at": p["at"], "kind": "pass", "stage": p["stage"], "run_id": p.get("run_id")} for p in job["passes"]]
+    return job
+
+
+def research_line(job):
+    p = next((p for p in reversed(job["passes"]) if p["stage"] == "research" and not p.get("superseded")), None)
+    if p is None:
+        return "リサーチ未合格"
+    s = p["summary"]
+    line = f"検索{s['serp']}／競合{s['competitors']}／公式{s['official']}／YouTube 一覧{s['youtube'][0]}・深読み{s['youtube'][1]}／知恵袋 一覧{s['chiebukuro'][0]}・深読み{s['chiebukuro'][1]}／事実{s['facts']}"
+    short = [f for f in p.get("flags", []) if "目標" in f or "なし" in f]
+    return line + ("｜不足：" + "、".join(short) if short else "｜不足なし")
+
+
+def status_line(job):
+    if job["state"] == "held":
+        where = f"保留（{job.get('hold_reason', '')[:30]}）"
+    elif job["stage"] == "done":
+        where = "完了（下書きまで）" if job["state"] == "done_draft" else "完了"
+    else:
+        where = f"工程{STAGES.index(job['stage']) + 1}/{len(STAGES)} {LABELS[job['stage']]}"
+    return f"{job['job_id']}｜{job['keyword']}｜{where}｜{research_line(job)}｜{supervisor_note(job)}"
+
+
+def cmd_start(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1((a.floor + "\n" + a.keyword.strip()).encode()).hexdigest()[:8]
+    redo_of = ""
+    for other in sorted(base.glob("*/job.json")):
+        j = json.loads(other.read_text(encoding="utf-8"))
+        if j.get("floor_id") == a.floor and j.get("keyword") == a.keyword.strip():
+            if a.redo and j["stage"] == "done":
+                redo_of = str(other.parent)
+                continue
+            print(f"同じフロア・同じキーワードの作業票が既にあります：{other.parent}\n新しく作らず、こちらを続けてください。\n")
+            print(brief(j, other.parent))
+            return 0
+    floor = re.sub(r"[^A-Za-z0-9_-]", "-", a.floor)[:24]
+    d = base / (f"{datetime.now(timezone.utc):%Y%m%d}-{floor}-{key}" + (f"-r{datetime.now(timezone.utc):%H%M%S}" if redo_of else ""))
+    d.mkdir()
+    job = {"schema_version": 1, "job_id": d.name, "floor_id": a.floor, "site_url": a.site or "", "keyword": a.keyword.strip(),
+           "review_level": a.review_level, "supervision": "on" if a.supervise == "on" or a.review_level == "full" else "off",
+           "publish_mode": a.publish_mode, "assets": a.assets, "stage": "research", "state": "working",
+           "created_at": now(), "updated_at": now(), "attempts": {s: 0 for s in STAGES}, "passes": []}
+    size = re.fullmatch(r"(\d{3,4})x(\d{3,4})", a.body_size or "")
+    if size:
+        job["body_size"] = [int(size.group(1)), int(size.group(2))]
+    if redo_of:
+        job["redo_of"] = redo_of
+    seed(job, d, "research")
+    log(job, "start", "research")
+    reuse = ""
+    if redo_of and a.reuse_research:
+        names = ("research.json", "research_db.md", "conclusion.md")
+        for name in names:
+            if (Path(redo_of) / name).is_file():
+                (d / name).write_bytes((Path(redo_of) / name).read_bytes())
+        found, flags, summary, files = check_research(job, d)
+        if found:
+            for name in names:
+                (d / name).unlink(missing_ok=True)
+            seed(job, d, "research")
+            reuse = f"前回のリサーチは今の基準を満たしていないため、引き継げません（{found[0][:90]}）。リサーチからやり直します。"
+        else:
+            old = json.loads((Path(redo_of) / "job.json").read_text(encoding="utf-8"))
+            before = next((p for p in reversed(old.get("passes", [])) if p["stage"] == "research" and not p.get("superseded")), {})
+            entry = {"stage": "research", "at": now(), "run_id": before.get("run_id") or "reuse", "agent_id": before.get("agent_id", ""), "summary": summary,
+                     "flags": flags + ["前回のリサーチを引き継ぎ"], "files": {n: sha(d / n) for n in files if (d / n).is_file()}, "inputs": {}}
+            if before.get("supervisor"):
+                entry["supervisor"] = before["supervisor"]
+            job["passes"].append(entry)
+            job["stage"] = "write"
+            log(job, "pass", "research", run_id=entry["run_id"], flags=entry["flags"], line=research_line(job))
+            seed(job, d, "write")
+            reuse = "前回のリサーチを引き継ぎ、執筆からやり直します。公式の案内が前回から変わっていないかだけ、書く前に確かめてください。"
+    write_json(d / "job.json", job)
+    print(f"作業票の版：{BUILD}　｜　上司の確認：{'あり' if supervised(job) else 'なし'}")
+    if reuse:
+        print(reuse)
+    if redo_of:
+        print(f"作り直し：前回の作業票は {redo_of}。" + ("" if job["stage"] == "write" else "リサーチからやり直し、") + f"下書き保存では前回と同じ投稿（wordpress.json の post_id）を下書きに戻して更新します。新しい投稿を作りません。URL（スラッグ）は変えません。検品に合格して公開し直すまで、記事は非公開になります。")
+    print(brief(job, d))
+    print("\n" + write_board(base, a.board_dir))
+    return 0
+
+
+def cmd_next(a):
+    d = Path(a.job).expanduser().resolve()
+    print(brief(load_job(d), d))
+    return 0
+
+
+def cmd_submit(a):
+    code = submit(a)
+    print("\n" + write_board(Path(a.job).expanduser().resolve().parent))
+    return code
+
+
+def submit(a):
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    if job["stage"] == "done" or job["state"] == "held":
+        print(brief(job, d))
+        return 0 if job["stage"] == "done" else 1
+    run_id = a.run_id.strip()
+    if not run_id:
+        sys.exit("--run-id に、この実行を区別できるIDを指定してください")
+    stage = job["stage"]
+    job["attempts"][stage] += 1
+    errors = []
+    # 合格済みの成果物が後から変わっていないかを確かめる
+    for p in job["passes"]:
+        if p.get("superseded") or p["stage"] not in PRODUCTION or p["stage"] == stage:
+            continue
+        changed = [n for n, digest in p["files"].items() if not (d / n).is_file() or sha(d / n) != digest]
+        if changed:
+            again, _, _, files = CHECKS[p["stage"]](job, d)
+            if again:
+                errors.append(f"合格済みの工程「{LABELS[p['stage']]}」の成果物（{'、'.join(changed)}）が変わり、基準を満たさなくなっています：{again[0]}")
+            else:
+                p["files"] = {n: sha(d / n) for n in files if (d / n).is_file()}
+                p["revalidated_at"] = now()
+    found, flags, summary, files = CHECKS[stage](job, d, run_id)
+    errors += found
+    source, output = INPUTS.get(stage, (None, None))
+    inputs = {source: sha(d / source)} if source and (d / source).is_file() else {}
+    old = next((p for p in reversed(job["passes"]) if p["stage"] == stage and p.get("superseded")), None)
+    if old and inputs and old.get("inputs") and old["inputs"] != inputs and (d / output).is_file() and old["files"].get(output) == sha(d / output):
+        errors.append(f"前の工程の成果物（{source}）が変わっています。その変更を {output} に反映してから、もう一度 submit してください")
+    job["updated_at"] = now()
+    review = None
+    if not errors and supervised(job) and stage in SUPERVISED:
+        basis = {n: sha(d / n) for n in files if (d / n).is_file()}
+        last = next((r for r in reversed(job.get("returns", [])) if r["stage"] == stage), None)
+        if last and last.get("basis") == basis:
+            errors.append("上司の差し戻しのあと、成果物が変わっていません。指摘を直してから、もう一度 submit してください：" + "／".join(last["reasons"]))
+        else:
+            state, found, review = check_supervisor(job, d, stage, run_id, a.worker_id, basis)
+            if state == "pending":
+                job["attempts"][stage] -= 1
+                last_event = (job.get("events") or [{}])[-1]
+                if not (last_event.get("kind") == "review_wait" and last_event.get("stage") == stage):
+                    log(job, "review_wait", stage, run_id=run_id, worker_run_id=a.worker_id.strip(), line=f"上司が確かめる対象 {review['items'] + review['questions']}項目")
+                write_json(d / "job.json", job)
+                line = research_line({"passes": [{"stage": "research", "summary": summary, "flags": flags}]}) if stage == "research" else ""
+                print(supervisor_request(job, d, stage, review, line))
+                return 2
+            if state == "return":
+                returns = job.setdefault("returns", [])
+                (d / "reviews" / f"{stage}.json").replace(d / "reviews" / f"{stage}-returned-{len(returns) + 1}.json")
+                returns.append({"stage": stage, "at": now(), "run_id": run_id, "worker_run_id": review["worker_run_id"], "reasons": review["reasons"], "basis": basis})
+                log(job, "review_return", stage, run_id=run_id, worker_run_id=review["worker_run_id"], reasons=review["reasons"])
+                write_json(d / "job.json", job)
+                print(f"↩ 上司の差し戻し：工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]} をやり直します。上司は、次の指摘を言い換えずに担当へ渡します。")
+                for r in review["reasons"]:
+                    print("  - " + r)
+                print("直ったら、同じ submit をもう一度実行します（確かめる対象は選び直されます）。")
+                if job["attempts"][stage] >= 3:
+                    print(f"\n同じ工程で{job['attempts'][stage]}回やり直しています。直せない場合は、基準をゆるめずに hold で保留にし、理由を書いて次の記事へ進んでください（止まらない）。")
+                return 1
+            errors += found
+            if not errors and review["mode"] == "self":
+                flags.append(f"上司の確認が、担当と同じ実行です（理由：{review['self_reason'][:40]}）")
+    if errors:
+        log(job, "fail", stage, run_id=run_id, worker_run_id=a.worker_id.strip(), reasons=[e[:300] for e in errors[:8]])
+        write_json(d / "job.json", job)
+        print(f"✗ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}：不合格（{len(errors)}件）。次の工程へは進めません。")
+        for e in errors:
+            print("  - " + e)
+        if supervised(job) and stage in PRODUCTION and review is None:
+            print("上司は、この不足の一覧を言い換えずに担当へ渡します。")
+        if job["attempts"][stage] >= 3:
+            print(f"\n同じ工程で{job['attempts'][stage]}回不合格です。直せない場合は、基準をゆるめずに hold で保留にし、理由を書いて次の記事へ進んでください（止まらない）。")
+        return 1
+    entry = {"stage": stage, "at": now(), "run_id": run_id, "agent_id": a.agent_id or "", "summary": summary, "flags": flags,
+             "files": {n: sha(d / n) for n in files if (d / n).is_file()}, "inputs": inputs}
+    if stage == "inspect":
+        entry["article_sha256"] = sha(d / "article_final.html")
+    if review is not None:
+        entry["supervisor"] = {k: v for k, v in review.items() if k != "plan"}
+    job["passes"].append(entry)
+    if stage == "inspect" and summary.get("verdict") == "return":
+        back = summary["return_to"]
+        for p in job["passes"]:
+            if p["stage"] in STAGES[STAGES.index(back):] and p is not entry:
+                p["superseded"] = True
+        entry["superseded"] = True
+        job["stage"] = back
+        log(job, "inspect_return", "inspect", run_id=run_id, back=back, reasons=summary["reasons"])
+        (d / "inspection.json").replace(d / f"inspection-returned-{len(job['passes'])}.json")
+        write_json(d / "job.json", job)
+        print(f"↩ 検品で差し戻し：工程「{LABELS[back]}」からやり直します。指摘：" + "／".join(summary["reasons"]) + "\n")
+        print(brief(job, d))
+        return 0
+    log(job, "pass", stage, run_id=run_id, worker_run_id=(review or {}).get("worker_run_id") or a.worker_id.strip(), flags=flags,
+        line=research_line(job) if stage == "research" else "",
+        supervisor=f"上司の確認 {review['items'] + review['questions']}項目（{'担当と別の実行' if review['mode'] == 'separate' else '担当と同じ実行'}）" if review else "")
+    if stage == "write":
+        try:
+            extra = [text_of(k) for k in json.loads((d / "meta.json").read_text(encoding="utf-8")).get("spinoffs", []) if text_of(k)]
+            plan = load_plan(d.parent)
+            site = plan["sites"].get(job["floor_id"])
+            new = [k for k in dict.fromkeys(extra) if site is not None and k not in site.get("keywords", []) and k != job["keyword"]]
+            if new:
+                site.setdefault("keywords", []).extend(new)
+                write_json(d.parent / "plan.json", plan)
+                print("  別の記事にするキーワードを、ノルマ表に足しました：" + "、".join(new))
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+    last = STAGES.index(stage) == len(STAGES) - 1 or (stage == "inspect" and job.get("publish_mode") == "draft_only")
+    if last:
+        log(job, "done", stage)
+        job["stage"], job["state"] = "done", "done" if stage == "publish" else "done_draft"
+    else:
+        job["stage"] = STAGES[STAGES.index(stage) + 1]
+        seed(job, d, job["stage"])
+    write_json(d / "job.json", job)
+    print(f"✓ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}：合格")
+    if stage == "research":
+        print("  " + research_line(job) + "\n  この1行を、1日のまとめと台帳に書きます。")
+    if review is not None:
+        print(f"  上司の確認：{review['items'] + review['questions']}項目（" + ("担当と別の実行" if review["mode"] == "separate" else "担当と同じ実行") + "）")
+    for fl in flags:
+        print("  ・注意：" + fl)
+    print()
+    print("この記事は完了です。次の記事の作業票を start で作ってください。\n" + status_line(job) if last else brief(job, d))
+    return 0
+
+
+def cmd_status(a):
+    if a.open:
+        me, found = f"python3 {Path(__file__).resolve()}", []
+        for p in sorted(Path(a.jobs_dir).expanduser().resolve().glob("*/job.json")):
+            j = json.loads(p.read_text(encoding="utf-8"))
+            if j["stage"] != "done" and j["state"] != "held":
+                found.append((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, p.parent))
+        found.sort(key=lambda x: (x[0], x[1]))
+        if not found:
+            print("途中の作業票はありません。次の記事の作業票を start で作ってください。")
+            return 0
+        print(f"途中の作業票：{len(found)}件。新しい記事を始める前に、上から順に進めます（やり直し中 → 上司の確認待ち → 提出待ち）。")
+        for _, _, j, d in found:
+            print(status_line(j))
+            print(f"  → 続き：{me} next --job {d}")
+        return 0
+    if a.job:
+        jobs = [load_job(Path(a.job).expanduser())]
+    else:
+        jobs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(Path(a.jobs_dir).expanduser().glob("*/job.json"))]
+        if a.since:
+            jobs = [j for j in jobs if j["updated_at"][:10] >= a.since]
+    if a.json:
+        print(json.dumps([{"job_id": j["job_id"], "floor_id": j["floor_id"], "keyword": j["keyword"], "stage": j["stage"], "state": j["state"],
+                           "research": research_line(j), "supervisor": supervisor_note(j), "updated_at": j["updated_at"]} for j in jobs], ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(status_line(j) for j in jobs) or "作業票はありません")
+    return 0
+
+
+def cmd_hold(a):
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    if len(a.reason.strip()) < 8:
+        sys.exit("--reason に、保留にする理由と次に確かめることを書いてください")
+    job.update(state="held", hold_reason=a.reason.strip(), held_at=now(), updated_at=now())
+    log(job, "hold", reasons=[a.reason.strip()])
+    write_json(d / "job.json", job)
+    print("保留にしました。この記事は公開せず、次の記事へ進みます。\n" + status_line(job))
+    print("\n" + write_board(d.parent))
+    return 0
+
+
+def cmd_resume(a):
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    job.update(state="working", updated_at=now())
+    log(job, "resume")
+    write_json(d / "job.json", job)
+    print(brief(job, d))
+    print("\n" + write_board(d.parent))
+    return 0
+
+
+def cmd_plan(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    if a.hints_file:
+        try:
+            new, old = json.loads(Path(a.hints_file).expanduser().read_text(encoding="utf-8")), {}
+            if (base / "hints.json").is_file():
+                old = json.loads((base / "hints.json").read_text(encoding="utf-8"))
+            old.update({k: v for k, v in new.items() if isinstance(v, dict)})
+            write_json(base / "hints.json", old)
+            print(f"LSI・PAAを登録しました（{len(new)}キーワード。合計{len(old)}キーワード）。作業票を作るときに、リサーチのひな形へ入ります。")
+        except (OSError, ValueError, AttributeError) as exc:
+            print(f"LSI・PAAのファイルを読めません（キーワードごとに lsi・paa・source を書いたJSON）：{exc}")
+    plan, changed = load_plan(base), False
+    if a.parallel:
+        plan["parallel"], changed = max(1, a.parallel), True
+    for src in a.voice_add or []:
+        src = Path(src).expanduser()
+        if src.is_file() and src.stat().st_size >= 600:
+            (base / "voice").mkdir(parents=True, exist_ok=True)
+            (base / "voice" / src.name).write_bytes(src.read_bytes())
+        else:
+            print(f"文体見本に登録できません（読みやすいと感じた記事の本文を保存した、テキストかHTMLのファイルを指定してください）：{src}")
+    for url in a.voice_url or []:
+        if is_url(url) and url not in plan.setdefault("voice_urls", []):
+            plan["voice_urls"].append(url)
+            changed = True
+    if a.floor:
+        site = plan["sites"].setdefault(a.floor, {"site": "", "daily": 1, "publish_mode": "auto", "assets": "official_ok", "keywords": []})
+        for src in a.style_add or []:
+            src = Path(src).expanduser()
+            if src.is_file() and src.suffix.lower() in IMAGE_EXT and image_size(src):
+                style_dir(base, a.floor).mkdir(parents=True, exist_ok=True)
+                (style_dir(base, a.floor) / src.name).write_bytes(src.read_bytes())
+            else:
+                print(f"見本に登録できません（PNG・JPEG・WebPの画像ファイルを指定してください）：{src}")
+        for key, value in (("site", a.site), ("daily", a.daily), ("publish_mode", a.publish_mode), ("assets", a.assets), ("body_size", a.body_size)):
+            if value not in (None, ""):
+                site[key] = value
+        new = list(a.add or [])
+        if a.add_file:
+            new += Path(a.add_file).expanduser().read_text(encoding="utf-8").splitlines()
+        site["keywords"] += [k for k in dict.fromkeys(x.strip() for x in new) if k and k not in site["keywords"]]
+        changed = True
+    if changed:
+        write_json(base / "plan.json", plan)
+    _, counts, _ = day_counts(base, plan)
+    print(f"ノルマ表（同時に進める記事は{plan['parallel']}件まで｜文体見本{len(voice_samples(base))}件）")
+    if not plan["sites"]:
+        print("  まだサイトがありません。plan --floor <サイト名> --site <URL> --daily <1日の記事数> --add \"<キーワード>\" で登録します。")
+    for floor in plan["sites"]:
+        c = counts[floor]
+        print(f"  {floor}｜1日{c['daily']}記事｜{'下書きまで' if c['publish_mode'] == 'draft_only' else '公開まで'}｜公式素材を{'使わない' if c['assets'] == 'no_official' else '使う（本人が許可済み）'}"
+              f"｜キーワード残り{len(c['waiting'])}件｜デザイン見本{len(style_samples(base, floor))}枚｜{c['site']}")
+    print("\n" + write_board(base))
+    return 0
+
+
+def cmd_today(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    plan = load_plan(base)
+    me, limit = f"python3 {Path(__file__).resolve()}", max(1, a.parallel or plan["parallel"])
+    today, counts, jobs = day_counts(base, plan)
+    planned = [c for c in counts.values() if c["planned"]]
+    active = sorted(((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, d) for j, d in jobs if j["stage"] != "done" and j["state"] != "held"),
+                    key=lambda x: (x[0], x[1]))
+    print(f"今日（{today[5:7]}/{today[8:]}）のノルマ：{len(planned)}サイト・合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
+          f"・進行中{len(active)}・これから{sum(c['room'] for c in planned)}｜同時に進めるのは{limit}件まで")
+    if active:
+        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 提出待ち の順。記事ごとに別の担当を立てて並行で進めてよい）")
+        for _, _, j, d in active:
+            print("  " + status_line(j))
+            print(f"    → 続き：{me} next --job {d}")
+    slots, picks = max(0, limit - len(active)), []
+    while slots and any(c["room"] and c["waiting"] for c in planned):
+        for c in planned:
+            if slots and c["room"] and c["waiting"]:
+                picks.append((c, c["waiting"].pop(0)))
+                c["room"] -= 1
+                slots -= 1
+    if picks:
+        print(f"\n2. 新しく始める記事（{len(picks)}件）")
+        for c, kw in picks:
+            site = f" --site {c['site']}" if c["site"] else ""
+            print(f"  {c['floor']}：{me} start --jobs-dir {base} --floor \"{c['floor']}\"{site} --keyword \"{kw}\" --publish-mode {c['publish_mode']} --assets {c['assets']}" + (f" --body-size {c['body_size']}" if c["body_size"] else ""))
+    elif any(c["room"] and c["waiting"] for c in planned):
+        print("\n2. 同時に進める上限に達しています。途中の作業票が完了・保留になったら、もう一度 today を実行します。")
+    short = [c for c in planned if c["room"] and not c["waiting"]]
+    for c in short:
+        print(f"\n注意：{c['floor']} はキーワードが足りません（今日あと{c['room']}記事分）。台帳や記事リストから補えるなら plan --floor \"{c['floor']}\" --add で足す。補えなければ、本人に聞かずに1日のまとめへ書く。")
+    for c in planned:
+        if c["daily"] and c["done_today"] >= c["daily"]:
+            print(f"\n達成：{c['floor']} 今日 {c['done_today']}/{c['daily']}")
+    if not planned:
+        print("\nノルマ表がありません。plan でサイトと1日の記事数を登録してください。")
+    elif not active and not picks and not any(c["room"] and c["waiting"] for c in planned):
+        print("\n今日のノルマはすべて達成しました。" if not short else "\n今日進められる記事はここまでです（キーワード待ち）。")
+    else:
+        print("\n表示された作業が終わったら、もう一度 today を実行します。「今日のノルマはすべて達成しました」と表示されるまで繰り返します。合格を報告しただけで止まりません。")
+    return 0
+
+
+def cmd_board(a):
+    print(write_board(Path(a.jobs_dir).expanduser().resolve(), a.out_dir))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", required=True)
+    s.add_argument("--keyword", required=True)
+    s.add_argument("--site", default="")
+    s.add_argument("--review-level", choices=["standard", "full"], default="standard")
+    s.add_argument("--body-size", default="", help="本文の画像の寸法（例：1200x675）。省くと1080x1350")
+    s.add_argument("--redo", action="store_true", help="完了した記事を、同じキーワードで作り直す（同じ投稿を更新する）")
+    s.add_argument("--reuse-research", action="store_true", help="--redo と一緒に使う。前回のリサーチを引き継ぎ、執筆からやり直す（文章や画像だけを直したいとき）")
+    s.add_argument("--assets", choices=["official_ok", "no_official"], default="official_ok", help="公式の商品名・商品写真・ロゴをそのまま使うか。標準は本人が許可済み（official_ok）")
+    s.add_argument("--board-dir", default="", help="進行ボード（progress.html）を置く場所。本人が画面を開ける配信先のフォルダ。1回指定すると覚える")
+    s.add_argument("--supervise", choices=["on", "off"], default="on", help="上司の確認。off は本人が指定したときだけ使う（まとめに「上司確認なし」と表示される）")
+    s.add_argument("--publish-mode", choices=["auto", "draft_only"], default="auto")
+    s.set_defaults(fn=cmd_start)
+    for name, fn in (("next", cmd_next), ("resume", cmd_resume)):
+        s = sub.add_parser(name)
+        s.add_argument("--job", required=True)
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("submit")
+    s.add_argument("--job", required=True)
+    s.add_argument("--run-id", required=True)
+    s.add_argument("--agent-id", default="")
+    s.add_argument("--worker-id", default="", help="成果物を作った担当の実行ID（上司が submit するときに付ける）")
+    s.set_defaults(fn=cmd_submit)
+    s = sub.add_parser("status")
+    s.add_argument("--job")
+    s.add_argument("--jobs-dir")
+    s.add_argument("--since", help="YYYY-MM-DD 以降に動いた作業票だけ")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--open", action="store_true", help="途中の作業票（完了・保留以外）だけを、進める順に、続きのコマンドつきで出す")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("plan")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", default="", help="サイト名（フロア）。省くと表示だけ")
+    s.add_argument("--site", default="")
+    s.add_argument("--daily", type=int, default=None, help="1日に作る記事数")
+    s.add_argument("--publish-mode", choices=["auto", "draft_only"], default=None)
+    s.add_argument("--assets", choices=["official_ok", "no_official"], default=None)
+    s.add_argument("--add", action="append", help="キーワードを足す（何回でも指定できる）")
+    s.add_argument("--hints-file", default="", help="キーワードごとのLSI・PAAを書いたJSON（{\"キーワード\": {\"lsi\": [], \"paa\": [], \"source\": \"ラッコキーワード\"}}）")
+    s.add_argument("--voice-add", action="append", help="本人が読みやすいと選んだ記事の本文（テキストかHTMLのファイル）を、文体見本として登録する（全サイト共通）")
+    s.add_argument("--voice-url", action="append", help="文体見本にする記事のURL（全サイト共通）")
+    s.add_argument("--style-add", action="append", help="本人が選んだデザイン見本の画像ファイルを登録する（何回でも指定できる）")
+    s.add_argument("--body-size", default=None, help="本文の画像の寸法（例：1200x675）")
+    s.add_argument("--add-file", default="", help="キーワードを1行に1つ書いたファイル")
+    s.add_argument("--parallel", type=int, default=0, help="同時に進める記事の上限（標準5）")
+    s.set_defaults(fn=cmd_plan)
+    s = sub.add_parser("today")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--parallel", type=int, default=0)
+    s.set_defaults(fn=cmd_today)
+    s = sub.add_parser("board")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--out-dir", default="", help="進行ボードを置く場所（本人が画面を開ける配信先のフォルダ）。1回指定すると覚える")
+    s.set_defaults(fn=cmd_board)
+    s = sub.add_parser("hold")
+    s.add_argument("--job", required=True)
+    s.add_argument("--reason", required=True)
+    s.set_defaults(fn=cmd_hold)
+    a = p.parse_args(argv)
+    if a.cmd == "status" and not (a.job or a.jobs_dir):
+        p.error("status には --job か --jobs-dir が必要です")
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

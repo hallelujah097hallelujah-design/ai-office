@@ -1,0 +1,1129 @@
+import contextlib
+import hashlib
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import article_job as aj
+
+ARTICLE = """<!-- wp:paragraph -->
+<p>ケノンは公式ショップで買うのが一番お得です。</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph -->
+<p>公式ショップは保証が3年付き、価格は69,800円です。</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph -->
+<p>※2026年12月11日時点の情報です。</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading -->
+<h2 class="wp-block-heading">ケノンの価格</h2>
+<!-- /wp:heading -->
+MARK1
+<!-- wp:paragraph -->
+<p>ケノンの価格は公式ショップで69,800円です。</p>
+<!-- /wp:paragraph -->
+<!-- wp:heading -->
+<h2 class="wp-block-heading">まとめ</h2>
+<!-- /wp:heading -->
+MARK2
+<!-- wp:paragraph -->
+<p>ケノンは公式ショップで買うと保証が3年付きます。</p>
+<!-- /wp:paragraph -->
+<!-- wp:loos/faq -->
+<dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt><dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンはどこで買うのが安いですか</dt><dd class="faq_a"><p>ケノンは公式ショップが安いです。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div></dl>
+<!-- /wp:loos/faq -->
+"""
+DRAFT = ARTICLE.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->").replace("MARK2", "<!-- 画像候補：図解｜ケノンの保証 -->")
+FINISHED = (ARTICLE.replace("MARK1", "<!-- 画像：GPT依頼 No.2｜挿絵｜ケノンの価格 -->").replace("MARK2", "<!-- 画像：GPT依頼 No.3｜挿絵｜ケノンの保証 -->")
+            .replace("価格は69,800円です", "価格は<strong>69,800円</strong>です").replace("一番お得です", "<strong>一番お得</strong>です").replace("保証が3年付きます", "<strong>保証が3年</strong>付きます"))
+IMG = '<!-- wp:image -->\n<figure class="wp-block-image"><img src="https://example.com/wp-content/uploads/{0}.png" alt="ケノンの{0}"/></figure>\n<!-- /wp:image -->'
+FINAL = ARTICLE.replace("MARK1", IMG.format("価格")).replace("MARK2", IMG.format("保証"))
+REQUESTS = "# 画像依頼リスト：ケノン\n\n## No.1 アイキャッチ（1200×630）\n- 依頼文：ケノンのアイキャッチ\n- 素材：https://example.com/official\n\n## No.2 挿絵（1080×1350）\n- 依頼文：ケノンの価格\n- 素材：https://example.com/official\n\n## No.3 挿絵（1080×1350）\n- 依頼文：ケノンの保証\n- 素材：https://example.com/official\n"
+
+
+def noisy_png(width, height):
+    """中身の詰まった画像（実際の画面を撮ったスクリーンショットの代わり）。"""
+    raw = b"".join(b"\x00" + os.urandom(width) for _ in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b"")
+
+
+def png(width, height, seed):
+    raw = b"".join(b"\x00" + bytes([(seed + y) % 251]) * width for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b"")
+
+
+def research(youtube=45, chiebukuro=42):
+    yt = [{"url": f"https://www.youtube.com/watch?v=vid{i:08d}", "title": f"動画{i}"} for i in range(youtube)]
+    cb = [{"url": f"https://detail.chiebukuro.yahoo.co.jp/qa/question_detail/q{10000000000 + i}", "title": f"質問{i}"} for i in range(chiebukuro)]
+    return {
+        "is_template": False, "keyword": "ケノン 口コミ", "intent": "ケノンを買うか迷う人が、口コミから買ってよいかを判断できる", "type": "pinpoint",
+        "reader_questions": [{"q": q, "worst": i >= 3} for i, q in enumerate(QUESTIONS)],
+        "lsi": LSI, "paa": PAA, "hint_source": "ラッコキーワード", "conditions": [{"text": t, "must": i == 0} for i, t in enumerate(CONDS)],
+        "originals": [{"text": f"上位記事にない情報{i}", "source_url": "https://example.com/official"} for i in range(1, 4)],
+        "official_names": ["ケノン"], "duplicate_check": {"checked": True, "existing_url": None},
+        "serp": {"checked_at": "2026-12-11T09:00:00+09:00", "method": "ブラウザでGoogle検索", "results": [{"rank": i + 1, "url": f"https://media{i}.example.com/kenon", "title": f"記事{i}"} for i in range(10)]},
+        "competitors_read": [{"url": f"https://media{i}.example.com/kenon", "chars": 5000 + i, "points": ["価格", "保証"]} for i in range(5)],
+        "official": [{"url": "https://example.com/official", "checked_at": "2026-12-11", "facts": ["価格は69,800円"]}],
+        "youtube": {"listed": yt, "deep": [{"url": y["url"], "transcript": True, "comments": 20, "findings": ["届くまで3日"]} for y in yt[:5]]},
+        "chiebukuro": {"listed": cb, "deep": [{"url": c["url"], "question": True, "answers": 2, "findings": ["保証の連絡先"]} for c in cb[:5]]},
+        "voice_policy": {"decision": "required", "reason": "口コミのキーワードのため"},
+        "facts": [{"id": f"F{i}", "text": f"事実{i}", "source_url": "https://example.com/official", "checked_at": "2026-12-11", "class": "official"} for i in range(1, 6)]
+               + [{"id": "F6", "text": "届くまで3日だった", "source_url": yt[0]["url"] if yt else "https://example.com/x", "checked_at": "2026-12-11", "class": "experience", "grade": "A", "posted_at": "2026-11-20"}],
+    }
+
+
+QUESTIONS = ["ケノンはどこで買うのが安いか", "ケノンの保証は何年か", "ケノンは本当に効果があるか", "ケノンが壊れたらどうなるか", "ケノンの偽物を買わない方法"]
+LSI = ["ケノン 価格", "ケノン 保証", "ケノン 公式ショップ", "ケノン 69,800円", "ケノン 3年", "ケノン お得", "ケノン まとめ", "ケノン 買う"]
+CONDS = ["公式の保証を受けたい", "できるだけ安く買いたい", "すぐに届けてほしい"]
+COND_Q = ["【条件・必須】" + CONDS[0], "【条件・希望】" + CONDS[1], "【条件・希望】" + CONDS[2]]
+PAA = ["ケノンの保証は何年ですか", "ケノンはどこで買うのが安いですか", "ケノンは本当にお得ですか"]
+META = {"is_template": False, "title": "ケノンの口コミは本当？買う前に確認したい保証と価格", "title_candidates": ["a", "b", "c"], "title_reason": "答えが入っているため", "slug": "kenon-kuchikomi", "category": "美容家電",
+        "description": "ケノンの口コミを調べ、公式ショップの価格69,800円と3年保証、買う前に確認したい点をまとめました。どこで買うのが一番お得かも分かります。",
+        "lead_answers": ["公式ショップ", "一番お得"], "lsi_skip": {},
+        "originals_used": [{"text": "上位記事にない情報1", "quote": "ケノンは公式ショップで買うのが一番お得です。"}, {"text": "上位記事にない情報2", "quote": "ケノンの価格は公式ショップで69,800円です。"}],
+        "strong_claims": [], "spinoffs": [], "coverage": [{"q": q, "heading": "ケノンの価格", "quote": "ケノンの価格は公式ショップで69,800円です。"} for q in QUESTIONS + PAA + aj.required_topics("ケノン 口コミ") + COND_Q]}
+WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "status": "draft", "featured_media": 55, "categories": ["美容家電"], "slug": "kenon-kuchikomi",
+      "internal_links_shortfall": "関連する記事がまだないサイト",
+      "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 2}}
+SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ"}]
+
+
+def SEARCHES(n):
+    return [{"query": "ケノン", "found": n}, {"query": "ケノン 口コミ", "found": min(n, 7)}, {"query": "ケノン 解約", "found": 0}]
+
+
+DB = "# リサーチDB：ケノン 口コミ\n## 1. 読者\n## 2. 競合の状況\n## 3. 事実表\n## 4. 選択肢の比較メモ\n## 5. 実体験から分かったこと\n## 6. 内部リンク候補・重複記事\n## 7. 未確認・要人間確認\n" + "本文の材料。" * 300
+CONCLUSION = "# 結論シート：ケノン 口コミ\n## 記事の主張（1文）\nケノンは公式ショップがよい。\n## 読者タイプ別のおすすめ\n- CTAを置く流れ：結論の直後\n" + "判断の根拠。" * 80
+
+
+class Job:
+    def __init__(self, test, **start):
+        self.tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(self.tmp.cleanup)
+        args = ["start", "--jobs-dir", self.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com"]
+        start.setdefault("supervise", "off")
+        self.sup = start["supervise"] == "on" or start.get("review_level") == "full"
+        for k, v in start.items():
+            args += ["--" + k.replace("_", "-"), v]
+        self.code, self.out = run(args)
+        self.dir = next(p for p in Path(self.tmp.name).iterdir() if p.is_dir())
+
+    def put(self, name, data):
+        path = self.dir / name
+        path.parent.mkdir(exist_ok=True)
+        if isinstance(data, bytes):
+            path.write_bytes(data)
+        else:
+            path.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def submit(self, run_id="maker-1", worker=None):
+        return run(["submit", "--job", str(self.dir), "--run-id", run_id] + (["--worker-id", worker] if worker else []))
+
+    def review(self, stage, run_id="boss-1", **over):
+        """上司が、作業票の選んだ対象を自分で確かめて記入する。"""
+        rev = json.loads((self.dir / "reviews" / f"{stage}.json").read_text(encoding="utf-8"))
+        quotes = {"write": "公式ショップは保証が3年付き、価格は69,800円です。", "finish": "依頼文：ケノンの価格"}
+        for i in rev["items"]:
+            if "quote" in i:
+                i.update(quote=quotes[stage], match=True)
+            else:
+                i.update(opened=True, seen="上司が開いて見えた内容 " + i["id"], match=True)
+        for q in rev["questions"]:
+            q["answer"] = True
+            q.update({"quote": "ケノンは公式ショップで買うのが一番お得です。"} if "quote" in q else {"note": "本文を読んで確かめた"})
+        if "peer" in rev:
+            rev["peer"] = {"run_id": "peer-1", "verdict": "pass", "note": "件数と根拠を照合した"}
+        rev.update(is_template=False, supervisor_run_id=run_id, verdict="pass")
+        rev.update(over)
+        self.put(f"reviews/{stage}.json", rev)
+        return rev
+
+    @property
+    def job(self):
+        return json.loads((self.dir / "job.json").read_text(encoding="utf-8"))
+
+    def do_research(self, **kw):
+        self.put("research.json", research(**kw))
+        self.put("research_db.md", DB)
+        self.put("conclusion.md", CONCLUSION)
+
+    def do_write(self):
+        self.put("article.html", DRAFT)
+        self.put("meta.json", META)
+        self.put("facts_check.json", {"is_template": False, "rows": [{"claim": f"記述{i}", "fact_id": f"F{i}", "match": True} for i in range(1, 6)]})
+
+    def do_finish(self):
+        self.put("article_finished.html", FINISHED)
+        self.put("image_requests.md", REQUESTS)
+
+    def do_images(self):
+        self.put("images/hero.png", png(1200, 630, 1))
+        self.put("images/h2-01.png", png(1080, 1350, 2))
+        self.put("images/h2-02.png", png(1080, 1350, 3))
+        self.put("images/shot-01.png", noisy_png(640, 360))
+        self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": {"file": "images/hero.png", "alt": "ケノンの口コミ"},
+                                 "body": [{"h2": "ケノンの価格", "file": "images/h2-01.png", "alt": "ケノンの価格"}, {"h2": "まとめ", "file": "images/h2-02.png", "alt": "ケノンの保証"}]})
+
+    def do_draft(self):
+        self.put("article_final.html", FINAL)
+        self.put("wordpress.json", WP)
+
+    def do_inspect(self, run_id="checker-1", **over):
+        data = {"is_template": False, "run_id": run_id, "article_sha256": hashlib.sha256((self.dir / "article_final.html").read_bytes()).hexdigest(),
+                "checks": {k: {"result": "pass", "note": "実際に開いて確かめた"} for k in aj.INSPECTION_CHECKS}, "verdict": "pass"}
+        data.update(over)
+        self.put("inspection.json", data)
+
+    def do_publish(self):
+        self.put("publish.json", {"is_template": False, "post_id": 123, "status": "publish", "url": "https://example.com/kenon-kuchikomi/", "verified": True, "verified_at": "2026-12-11T11:00:00+09:00"})
+
+    def through(self, stage):
+        for name in aj.STAGES:
+            if name == stage:
+                return
+            getattr(self, "do_" + name)()
+            who = ("checker-1", None) if name == "inspect" else ("boss-1", "maker-1") if self.sup else ("maker-1", None)
+            code, out = self.submit(*who)
+            if code == 2:
+                self.review(name)
+                code, out = self.submit(*who)
+            assert code == 0, out
+
+
+def run(args):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = aj.main(args)
+    return code, buf.getvalue()
+
+
+class ArticleJobTests(unittest.TestCase):
+    def test_start_shows_research_brief_and_template_cannot_pass(self):
+        j = Job(self)
+        self.assertIn("工程1/7 リサーチ", j.out)
+        self.assertIn("この工程が合格するまで、本文を書かない", j.out)
+        self.assertIn("yamaken-seo-research/references/research_guide.md", j.out)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("ひな形のまま", out)
+        self.assertEqual(j.job["stage"], "research")
+
+    def test_writing_cannot_start_before_research_passes(self):
+        j = Job(self)
+        j.do_write()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertEqual(j.job["stage"], "research")
+        self.assertEqual(j.job["passes"], [])
+
+    def test_thin_research_is_rejected_with_specific_counts(self):
+        j = Job(self)
+        j.do_research(youtube=3, chiebukuro=0)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("YouTubeが一覧3件・深読み3件", out)
+        self.assertIn("Yahoo!知恵袋が一覧0件・深読み0件", out)
+        self.assertIn("方法を2つ以上", out)
+
+    def test_shortfall_with_reason_proceeds_and_is_reported(self):
+        j = Job(self)
+        data = research(youtube=12, chiebukuro=0)
+        data["youtube"]["shortfall"] = {"reason": "該当する動画が12本しかなかった", "tried": ["YouTubeの検索結果をブラウザで開いた"], "searches": SEARCHES(12)}
+        data["chiebukuro"]["shortfall"] = {"reason": "確認画面が出て一覧を開けなかった", "tried": ["ブラウザで開いた", "Web検索で質問を探した"],
+                                           "searches": [{"query": q, "found": None, "blocked": "確認画面が出て結果を開けなかった"} for q in ("ケノン", "ケノン 口コミ", "ケノン 保証")]}
+        j.put("research.json", data)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("YouTube 一覧12・深読み5", out)
+        self.assertIn("不足：YouTube 一覧12件", out)
+        self.assertEqual(j.job["stage"], "write")
+        self.assertIn("工程2/7 構成・執筆", out)
+
+    def test_research_rejects_placeholder_urls_duplicates_and_existing_article(self):
+        j = Job(self)
+        data = research()
+        data["youtube"]["listed"] = [{"url": "https://www.youtube.com/watch?v=samevideo01", "title": "x"}] * 45
+        data["chiebukuro"]["listed"] = [{"url": "https://example.com/not-chiebukuro", "title": "x"}] * 42
+        data["duplicate_check"]["existing_url"] = "https://example.com/old/"
+        j.put("research.json", data)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("YouTubeが一覧1件", out)
+        self.assertIn("Yahoo!知恵袋のURLとして読めない行が42件", out)
+        self.assertIn("同じ検索意図の記事が既にあります", out)
+
+    def test_full_run_reaches_done_and_status_reports_research_counts(self):
+        j = Job(self)
+        j.through(None)
+        self.assertEqual((j.job["stage"], j.job["state"]), ("done", "done"))
+        code, out = run(["status", "--jobs-dir", j.tmp.name])
+        self.assertIn("完了｜検索10／競合5／公式1／YouTube 一覧45・深読み5／知恵袋 一覧42・深読み5／事実6｜不足なし", out)
+        self.assertTrue((j.dir / "checks/check_article.json").is_file())
+        self.assertTrue((j.dir / "checks/check_decoration.json").is_file())
+
+    def test_write_runs_original_checker_and_blocks_grade_b_facts(self):
+        j = Job(self)
+        j.do_research()
+        data = research()
+        data["facts"].append({"id": "F7", "text": "未確認の話", "source_url": "https://example.com/official", "checked_at": "2026-12-11", "class": "experience", "grade": "B"})
+        j.put("research.json", data)
+        self.assertEqual(j.submit()[0], 0)
+        j.do_write()
+        j.put("article.html", DRAFT.replace("まとめ", "おわりに"))
+        j.put("facts_check.json", {"is_template": False, "rows": [{"claim": f"記述{i}", "fact_id": f"F{i}", "match": True} for i in range(1, 8)]})
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("本文チェック：最後のH2に「まとめ」が入っていません", out)
+        self.assertIn("信頼度Bの事実（F7）", out)
+
+    def test_finish_rejects_leftover_marks(self):
+        j = Job(self)
+        j.through("finish")
+        j.put("article_finished.html", DRAFT)
+        j.put("image_requests.md", REQUESTS)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("装飾チェック：②の目印が", out)
+
+    def test_images_need_every_h2_right_size_and_distinct_files(self):
+        j = Job(self)
+        j.through("images")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        data["body"] = data["body"][:1]
+        j.put("images.json", data)
+        self.assertIn("画像のないH2が1個あります：まとめ", j.submit()[1])
+        j.do_images()
+        j.put("images/h2-02.png", png(1080, 1080, 3))
+        self.assertIn("寸法が1080×1080です", j.submit()[1])
+        j.do_images()
+        j.put("images/h2-02.png", png(1080, 1350, 2))
+        self.assertIn("と同じ画像です", j.submit()[1])
+        j.do_images()
+        self.assertEqual(j.submit()[0], 0)
+
+    def test_draft_rejects_placeholders_and_early_publish(self):
+        j = Job(self)
+        j.through("draft")
+        j.do_draft()
+        j.put("article_final.html", FINAL + '<a href="AFF_LINK" rel="noopener sponsored">申し込む</a>')
+        wp = json.loads((j.dir / "wordpress.json").read_text(encoding="utf-8"))
+        wp["status"] = "publish"
+        j.put("wordpress.json", wp)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("仮の広告リンク（AFF_LINK）", out)
+        self.assertIn("この工程では下書き（draft）で保存します", out)
+
+    def test_inspection_needs_a_different_run_and_the_inspected_version(self):
+        j = Job(self)
+        j.through("inspect")
+        j.do_inspect(run_id="maker-1")
+        self.assertIn("制作（担当・上司）と同じ実行では検品できません", j.submit("maker-1")[1])
+        j.do_inspect(article_sha256="0" * 64)
+        self.assertIn("article_sha256 が、いまの article_final.html と一致しません", j.submit("checker-1")[1])
+        j.do_inspect(checks={"facts": {"result": "pass", "note": "照合した。問題なし"}})
+        self.assertIn("検品項目", j.submit("checker-1")[1])
+        j.do_inspect()
+        self.assertEqual(j.submit("checker-1")[0], 0)
+        self.assertEqual(j.job["stage"], "publish")
+
+    def test_publish_is_blocked_when_article_changed_after_inspection(self):
+        j = Job(self)
+        j.through("publish")
+        j.put("article_final.html", FINAL.replace("69,800円", "59,800円"))
+        j.do_publish()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("検品に合格した後で article_final.html が変わっています", out)
+
+    def test_publish_must_use_the_same_post(self):
+        j = Job(self)
+        j.through("publish")
+        j.do_publish()
+        data = json.loads((j.dir / "publish.json").read_text(encoding="utf-8"))
+        data["post_id"] = 999
+        j.put("publish.json", data)
+        self.assertIn("新しく投稿し直さず", j.submit()[1])
+
+    def test_return_sends_job_back_and_requires_downstream_updates(self):
+        j = Job(self)
+        j.through("inspect")
+        j.do_inspect(verdict="return", return_to="write", return_reasons=["価格が公式と違う"])
+        code, out = j.submit("checker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("検品で差し戻し", out)
+        self.assertEqual(j.job["stage"], "write")
+        self.assertTrue(all(p.get("superseded") for p in j.job["passes"] if p["stage"] != "research"))
+        j.put("article.html", DRAFT.replace("3年付き、", "3年付きで、"))
+        self.assertEqual(j.submit()[0], 0)
+        code, out = j.submit()  # finish: article.html が変わったのに article_finished.html が前回のまま
+        self.assertEqual(code, 1)
+        self.assertIn("前の工程の成果物（article.html）が変わっています", out)
+        j.put("article_finished.html", FINISHED.replace("3年付き、", "3年付きで、"))
+        self.assertEqual(j.submit()[0], 0)
+
+    def test_draft_only_mode_ends_after_inspection(self):
+        j = Job(self, publish_mode="draft_only")
+        j.through("publish")
+        self.assertEqual((j.job["stage"], j.job["state"]), ("done", "done_draft"))
+        self.assertIn("完了（下書きまで）", run(["status", "--job", str(j.dir)])[1])
+
+    def test_supervisor_gets_the_brief_to_hand_over_and_must_check_after_machine_pass(self):
+        j = Job(self, supervise="on")
+        for text in ("【上司がすること】", "―― 担当への指示（ここから）――", "submit は上司が実行する", "--worker-id <担当の実行ID>"):
+            self.assertIn(text, j.out)
+        j.do_research()
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2)
+        for text in ("機械の検査は合格。上司の確認待ちです", "検索10／競合5／公式1", "［公式・販売店］https://example.com/official", "担当の記録：価格は69,800円", "［YouTube］", "［Yahoo!知恵袋］", "［事実表］", "reviews/research.json"):
+            self.assertIn(text, out)
+        self.assertEqual((j.job["stage"], j.job["attempts"]["research"]), ("research", 0))
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)  # 記入するまで進めない
+        rev = j.review("research")
+        self.assertEqual([i["kind"] for i in rev["items"]], ["公式・販売店", "競合記事", "YouTube", "Yahoo!知恵袋", "事実表", "事実表"])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("上司の確認：6項目（担当と別の実行）", out)
+        self.assertIn("工程2/7 構成・執筆", out)
+        self.assertIn("｜上司確認1/4", run(["status", "--job", str(j.dir)])[1])
+        self.assertEqual(j.job["passes"][0]["supervisor"]["worker_run_id"], "maker-1")
+
+    def test_thin_listing_needs_broad_searches_and_cannot_hide_what_was_found(self):
+        j = Job(self)
+        data = research(youtube=0, chiebukuro=1)
+        why = {"reason": "解約の動画は見つからなかった", "tried": ["YouTubeで検索した", "Googleの動画検索でも探した"]}
+        data["youtube"]["shortfall"] = dict(why)
+        data["chiebukuro"]["shortfall"] = dict(why, searches=SEARCHES(1))
+        data["facts"][-1]["source_url"] = "https://example.com/official"
+        j.put("research.json", data)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("YouTube：キーワードそのままの検索だけで終わりにしないでください", out)
+        self.assertNotIn("Yahoo!知恵袋：キーワードそのまま", out)
+        data["youtube"]["shortfall"]["searches"] = [{"query": "ケノン 解約", "found": 0}, {"query": "ケノン 解約 方法", "found": 0}, {"query": "ケノン 解約できない", "found": 0}]
+        j.put("research.json", data)
+        self.assertIn("うち1つは正式名称だけ", j.submit()[1])
+        data["youtube"]["shortfall"]["searches"] = SEARCHES(15)
+        j.put("research.json", data)
+        self.assertIn("「ケノン」で関係のある結果が15件あったと記録しているのに、一覧は0件です", j.submit()[1])
+        data["youtube"]["shortfall"]["searches"] = SEARCHES(0)
+        j.put("research.json", data)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("YouTube 一覧0件・深読み0件", out)
+
+    def test_supervisor_repeats_the_search_when_a_shortfall_is_claimed(self):
+        j = Job(self, supervise="on")
+        self.assertIn("作業票の版：", j.out)
+        self.assertIn("上司の確認：あり", j.out)
+        data = research(youtube=0, chiebukuro=42)
+        data["youtube"]["shortfall"] = {"reason": "解約の動画は見つからなかった", "tried": ["YouTubeで検索した", "Googleの動画検索でも探した"], "searches": SEARCHES(0)}
+        data["facts"][-1]["source_url"] = "https://example.com/official"
+        j.put("research.json", data)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        self.assertIn("［不足の確認（YouTube）］https://www.youtube.com/results?search_query=%E3%82%B1%E3%83%8E%E3%83%B3", out)
+        self.assertIn("担当の記録：「ケノン」で検索：関係のある結果 0件／一覧 0件", out)
+        rev = j.review("research")
+        check = next(i for i in rev["items"] if i["kind"].startswith("不足の確認"))
+        others = [i for i in rev["items"] if i is not check]
+        self.assertIn("found に、上司が同じ語で検索して見えた", j.submit("boss-1", "maker-1")[1])
+        j.review("research", items=others + [dict(check, found=18)])
+        self.assertIn("上司が見た件数（18件）が担当の一覧（0件）より多いのに、match が true です", j.submit("boss-1", "maker-1")[1])
+        j.review("research", items=others + [dict(check, found=18, match=False)])
+        self.assertIn("合っていない項目があるのに verdict が pass です", j.submit("boss-1", "maker-1")[1])
+        j.review("research", items=others + [dict(check, found=18, match=False)], verdict="return", return_reasons=["「ケノン」でYouTubeを検索すると関係のある動画が18件ある。一覧に入れて深読みすること"])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertIn("↩ 上司の差し戻し", out)
+        j.put("research.json", research())
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        j.review("research")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+
+    def test_every_move_is_logged_and_the_progress_board_is_rebuilt(self):
+        j = Job(self, supervise="on")
+        board = Path(j.tmp.name) / "progress.html"
+        self.assertIn("進行ボード：", j.out)
+        self.assertIn("提出待ち｜工程1/7 リサーチ", board.read_text(encoding="utf-8"))
+        j.do_research(youtube=3)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("進行ボード：", out)
+        page = board.read_text(encoding="utf-8")
+        for text in ("やり直し中｜工程1/7 リサーチ", "やり直し：リサーチ 不合格1回", "リサーチ：不合格（", "YouTubeが一覧3件・深読み3件", "上司 boss-1／担当 maker-1"):
+            self.assertIn(text, page)
+        j.do_research()
+        j.submit("boss-1", "maker-1")
+        j.submit("boss-1", "maker-1")  # 記入前にもう一度実行しても、同じ記録を重ねない
+        self.assertIn("上司の確認待ち｜工程1/7 リサーチ", board.read_text(encoding="utf-8"))
+        j.review("research", verdict="return", return_reasons=["S3のYouTubeは別の商品の動画だった"])
+        j.submit("boss-1", "maker-1")
+        page = board.read_text(encoding="utf-8")
+        self.assertIn("やり直し：リサーチ 不合格1回・差し戻し1回", page)
+        self.assertIn("S3のYouTubeは別の商品の動画だった", page)
+        data = research()
+        data["youtube"]["deep"][0]["findings"] = ["届くまで4日"]
+        j.put("research.json", data)
+        j.submit("boss-1", "maker-1")
+        j.review("research")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        self.assertEqual([e["kind"] for e in j.job["events"]], ["start", "fail", "review_wait", "review_return", "review_wait", "pass"])
+        page = board.read_text(encoding="utf-8")
+        for text in ("提出待ち｜工程2/7 構成・執筆", "リサーチ：合格", "上司が確かめた内容（12項目）", "リサーチ：上司の判定は差し戻し（6項目）", "リサーチ：上司の判定は合格（6項目）", '<a href="https://example.com/official" rel="noopener">', "上司が見た内容：上司が開いて見えた内容 S1", '<span class="ok">合う</span>', "30分以上動きのない記事があります", "data-open>最後の動き", "上司の確認 6項目（担当と別の実行）", "検索10／競合5／公式1", "上司確認1/4（差し戻し1）"):
+            self.assertIn(text, page)
+        state = json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8"))
+        self.assertEqual((state["totals"]["sites"], state["totals"]["articles"], state["totals"]["working"]), (1, 1, 1))
+        self.assertEqual([x["state"] for x in state["floors"][0]["articles"][0]["steps"]][:3], ["pass", "now", "todo"])
+
+    def test_board_covers_all_sites_escapes_text_and_copies_to_the_published_folder(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs, out = Path(tmp.name) / "jobs", Path(tmp.name) / "site"
+        run(["start", "--jobs-dir", str(jobs), "--floor", "サブスクの窓口", "--site", "https://a.example.com", "--keyword", "<script>alert(1)</script> 解約", "--board-dir", str(out)])
+        run(["start", "--jobs-dir", str(jobs), "--floor", "みんシム", "--site", "javascript:alert(1)", "--keyword", "ahamo 評判"])
+        held = next(p for p in jobs.iterdir() if p.is_dir() and "ahamo" in (p / "job.json").read_text(encoding="utf-8"))
+        code, text = run(["hold", "--job", str(held), "--reason", "公式ページが開けず確認できない"])
+        self.assertIn(str(out / "progress.html"), text)
+        page = (out / "progress.html").read_text(encoding="utf-8")
+        self.assertEqual(page, (jobs / "progress.html").read_text(encoding="utf-8"))
+        for text in ("2サイト・2記事", "サブスクの窓口（1）", "みんシム（1）", "&lt;script&gt;alert(1)&lt;/script&gt; 解約", "保留の理由：公式ページが開けず確認できない", "https://a.example.com"):
+            self.assertIn(text, page)
+        self.assertNotIn("<script>alert", page)
+        self.assertEqual(page.count("<script"), 1)
+        self.assertNotIn("javascript:", page)
+        (out / "progress.html").unlink()
+        code, text = run(["board", "--jobs-dir", str(jobs)])
+        self.assertEqual(code, 0)
+        self.assertTrue((out / "progress.html").is_file())
+
+    def test_open_jobs_are_listed_first_with_the_command_to_continue(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.assertIn("途中の作業票はありません", run(["status", "--jobs-dir", tmp.name, "--open"])[1])
+        for kw in ("記事A", "記事B", "記事C"):
+            run(["start", "--jobs-dir", tmp.name, "--floor", "floor-1", "--keyword", kw, "--supervise", "off"])
+        dirs = {json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"]: p for p in Path(tmp.name).iterdir() if p.is_dir()}
+        run(["submit", "--job", str(dirs["記事B"]), "--run-id", "maker-1"])  # ひな形のままなので不合格 → やり直し中
+        run(["hold", "--job", str(dirs["記事C"]), "--reason", "公式ページが開けず確認できない"])
+        code, out = run(["status", "--jobs-dir", tmp.name, "--open"])
+        self.assertIn("途中の作業票：2件", out)
+        self.assertLess(out.index("記事B"), out.index("記事A"))
+        self.assertNotIn("記事C", out)
+        self.assertIn(f"next --job {dirs['記事B']}", out)
+
+    def test_job_made_by_an_older_version_keeps_its_history_when_continued(self):
+        j = Job(self)
+        j.through("finish")
+        job = j.job
+        del job["events"]
+        j.put("job.json", job)
+        j.do_finish()
+        self.assertEqual(j.submit()[0], 0)
+        self.assertEqual([(e["stage"], e["kind"]) for e in j.job["events"]], [("research", "pass"), ("write", "pass"), ("finish", "pass")])
+
+    def test_official_assets_are_pre_approved_unless_the_site_turns_them_off(self):
+        j = Job(self)
+        self.assertEqual(j.job["assets"], "official_ok")
+        j.through("finish")
+        out = run(["next", "--job", str(j.dir)])[1]
+        for text in ("公式素材：本人が使用を許可済み", "改変せずそのまま使う", "止めない・保留にしない・本人に質問しない"):
+            self.assertIn(text, out)
+        self.assertNotIn("公式素材：", j.out)  # リサーチの指示には出さない
+        k = Job(self, assets="no_official")
+        k.through("finish")
+        self.assertIn("公式素材：このサイトでは使わない設定", run(["next", "--job", str(k.dir)])[1])
+
+    def test_daily_plan_hands_out_work_across_sites_within_the_parallel_limit(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs = tmp.name
+        self.assertIn("ノルマ表がありません", run(["today", "--jobs-dir", jobs])[1])
+        run(["plan", "--jobs-dir", jobs, "--floor", "サイトA", "--site", "https://a.example.com", "--daily", "3", "--add", "A1", "--add", "A2", "--add", "A3", "--add", "A4"])
+        run(["plan", "--jobs-dir", jobs, "--floor", "サイトB", "--site", "https://b.example.com", "--daily", "2", "--publish-mode", "draft_only", "--add", "B1"])
+        code, out = run(["plan", "--jobs-dir", jobs, "--floor", "サイトC", "--daily", "1", "--assets", "no_official", "--add", "C1", "--add", "C1", "--parallel", "4"])
+        for text in ("同時に進める記事は4件まで", "サイトA｜1日3記事｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事｜下書きまで", "サイトC｜1日1記事｜公開まで｜公式素材を使わない｜キーワード残り1件"):
+            self.assertIn(text, out)
+        code, out = run(["today", "--jobs-dir", jobs])
+        self.assertIn("3サイト・合計6記事｜完了0・進行中0・これから6｜同時に進めるのは4件まで", out)
+        self.assertIn("2. 新しく始める記事（4件）", out)
+        starts = [line for line in out.splitlines() if " start --jobs-dir " in line]
+        self.assertEqual([line.split("：")[0].strip() for line in starts], ["サイトA", "サイトB", "サイトC", "サイトA"])
+        self.assertIn('--floor "サイトB" --site https://b.example.com --keyword "B1" --publish-mode draft_only --assets official_ok', out)
+        self.assertIn("注意：サイトB はキーワードが足りません（今日あと1記事分）", out)
+        for floor, kw, extra in (("サイトA", "A1", []), ("サイトB", "B1", ["--publish-mode", "draft_only"]), ("サイトC", "C1", ["--assets", "no_official"]), ("サイトA", "A2", [])):
+            run(["start", "--jobs-dir", jobs, "--floor", floor, "--keyword", kw, "--supervise", "off"] + extra)
+        code, out = run(["today", "--jobs-dir", jobs])
+        self.assertIn("完了0・進行中4・これから2", out)
+        self.assertIn("1. 途中の作業票を先に進める（4件", out)
+        self.assertIn("2. 同時に進める上限に達しています", out)
+        held = next(p for p in Path(jobs).iterdir() if p.is_dir() and json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"] == "C1")
+        run(["hold", "--job", str(held), "--reason", "公式ページが開けず確認できない"])
+        code, out = run(["today", "--jobs-dir", jobs])  # 保留はノルマに数えず、空いた枠で次の記事を始める
+        self.assertIn('--floor "サイトA" --site https://a.example.com --keyword "A3"', out)
+        page = (Path(jobs) / "progress.html").read_text(encoding="utf-8")
+        for text in ("今日のノルマ 0/6記事", '<table class="ov">', "今日 0/3・進行中2・保留0・完了0・キーワード残り2", "保留の記事が1件あります"):
+            self.assertIn(text, page)
+
+    def test_finished_articles_from_earlier_days_are_folded_into_one_line_each(self):
+        j = Job(self)
+        j.through(None)
+        job = j.job
+        job["updated_at"] = "2026-01-05T03:00:00+00:00"
+        j.put("job.json", job)
+        run(["board", "--jobs-dir", j.tmp.name])
+        page = (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+        self.assertIn("これまでに完了した記事（1件。新しい順に1件を表示）", page)
+        self.assertIn("01/05 12:00　ケノン 口コミ　公開済み", page)
+        self.assertNotIn("これまでの動き", page)
+        state = json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8"))
+        self.assertEqual((state["totals"]["articles"], state["totals"]["done"], state["floors"][0]["articles"]), (1, 1, []))
+
+    def test_review_findings_are_enforced_lead_answers_reader_questions_and_no_review_links(self):
+        j = Job(self)
+        data = research()
+        data["reader_questions"] = data["reader_questions"][:4]
+        j.put("research.json", data)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        self.assertIn("reader_questions に、このキーワードで検索する人の疑問を5つ以上", j.submit()[1])
+        j.do_research()
+        self.assertEqual(j.submit()[0], 0)
+        self.assertIn("導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを", run(["next", "--job", str(j.dir)])[1])
+        j.do_write()
+        cases = (
+            (dict(META, lead_answers=["公式ショップ"]), None, "導入文に答えがありません"),
+            (dict(META, lead_answers=["公式ショップ", "0120-000-000"]), None, "導入文にない語：0120-000-000"),
+            (dict(META, coverage=META["coverage"][:3] + [{"q": QUESTIONS[3], "heading": "本文にない見出し"}, {"q": QUESTIONS[4], "skip_reason": "別の記事で扱うため"}] + META["coverage"][5:]), None, "読者の疑問に答える見出しがありません（1件）"),
+            (dict(META, coverage=[c for c in META["coverage"] if c["q"] != PAA[0] and "悪い口コミ" not in c["q"]]), None, "読者の疑問に答える見出しがありません（2件）"),
+            (dict(META, title="ケノンの口コミ"), None, "タイトルは20〜45字で、キーワードの語（ケノン・口コミ）をすべて入れてください（いま7字）"),
+            (dict(META, description="短い"), None, "description（検索結果に出る説明文）を、60〜130字で"),
+            (dict(META, originals_used=[{"text": "x", "quote": "本文にない作り話の一文です"}]), None, "上位記事にない情報（research.json の originals）が、本文で使われていません"),
+            (META, DRAFT.replace("wp:loos/faq", "wp:paragraph").replace("swell-block-faq", "x"), "「よくある質問」を、テーマのFAQブロック"),
+            (META, DRAFT.replace('<div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div>', ""), "よくある質問が3問未満です"),
+            (dict(META, coverage=[dict(c, quote="本文にない作り話の一文です") if c["q"] == QUESTIONS[0] else c for c in META["coverage"]]), None, "見出しを当てはめるだけでは通りません"),
+            (META, DRAFT + '<p><a href="https://shop.example.com/review/574550.html">購入した人の例</a></p>', "レビューへのリンクが本文にあります"),
+            (META, DRAFT.replace("69,800円です。</p>\n<!-- /wp:paragraph -->\n<!-- wp:heading -->", "69,800円です。購入確認済みの例もあります。</p>\n<!-- /wp:paragraph -->\n<!-- wp:heading -->", 1), "出どころが分かる形で本文に書いています"),
+            (dict(META, category="未分類"), None, "未分類のままにしない"),
+            (META, DRAFT + '<p><a href="https://review.rakuten.co.jp/item/1/1/">購入者のレビュー</a></p>', "レビューへのリンクが本文にあります"),
+        )
+        for meta, article, message in cases:
+            j.put("meta.json", meta)
+            j.put("article.html", article or DRAFT)
+            code, out = j.submit()
+            self.assertEqual(code, 1, message)
+            self.assertIn(message, out)
+        j.do_write()
+        self.assertEqual(j.submit()[0], 0)
+
+    def test_images_need_official_screenshots_site_style_and_site_size(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sample = Path(tmp.name) / "見本1.png"
+        sample.write_bytes(png(1200, 675, 7))
+        j = Job(self, body_size="1200x675")
+        j.through("images")
+        self.assertIn("すべてのH2に1枚ずつ（1200×675）", run(["next", "--job", str(j.dir)])[1])
+        j.do_images()
+        self.assertIn("寸法が1080×1350です。1200×675で作ってください", j.submit()[1])
+        j.put("images/h2-01.png", png(1200, 675, 2))
+        j.put("images/h2-02.png", png(1200, 675, 3))
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(data, screenshots=[], engine=""))
+        out = j.submit()[1]
+        self.assertIn("公式ページのスクリーンショットがありません", out)
+        j.put("images/blank.png", png(1200, 675, 9))
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], file="images/blank.png")]))
+        self.assertIn("スクリーンショット images/blank.png は、ほとんどが余白です", j.submit()[1])
+        j.put("images/crop.png", noisy_png(546, 80))
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], file="images/crop.png")]))
+        self.assertIn("スクリーンショット images/crop.png は小さすぎます（546×80）", j.submit()[1])
+        self.assertNotIn("作り直しの記事：前回の画像", run(["next", "--job", str(j.dir)])[1])
+        self.assertIn("engine に、画像を作った道具の名前", out)
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--style-add", str(sample), "--style-add", str(Path(tmp.name) / "ない.png")])
+        self.assertIn("デザイン見本1枚", run(["plan", "--jobs-dir", j.tmp.name])[1])
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("デザイン見本を参照画像として渡し、同じテイストで作る", brief)
+        self.assertIn("見本1.png", brief)
+        j.put("images.json", data)
+        self.assertIn("見本を参照画像として渡して同じテイストで作り、style_refs に", j.submit()[1])
+        j.put("images.json", dict(data, style_refs=["見本1.png"], screenshots=[], screenshot_shortfall={"reason": "公式ページが画像の保存を拒否した", "tried": ["Dotのブラウザーで撮影", "別のページで撮影"]}))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("公式ページのスクリーンショットなし", out)
+
+    def test_draft_needs_alt_category_planned_slug_and_internal_links(self):
+        j = Job(self)
+        j.through("draft")
+        j.do_draft()
+        self.assertIn("保存するときに守ること", run(["next", "--job", str(j.dir)])[1])
+        link = '<p><a href="https://example.com/{}/">関連記事</a></p>'
+        cases = (
+            (FINAL.replace('alt="ケノンの価格"', 'alt=""'), WP, "alt（画像の説明）のない画像が1枚あります"),
+            (FINAL, dict(WP, categories=["未分類"]), "未分類のまま保存しません"),
+            (FINAL, dict(WP, slug="kenon-kuchikomi-44454"), "決めたスラッグ（kenon-kuchikomi）と違います"),
+            (FINAL + link.format("a"), dict(WP, internal_links_shortfall=""), "関連記事への内部リンクが1本です"),
+            (FINAL, dict(WP, internal_links_checked=["https://example.com/category/beauty/", "https://other.example.org/a/", "https://other.example.org/b/"]),
+             "internal_links_checked に、確かめた同じサイトのページ（カテゴリーの一覧、サイト内検索の結果など）のURLを3つ以上"),
+        )
+        for article, wp, message in cases:
+            j.put("article_final.html", article)
+            j.put("wordpress.json", wp)
+            code, out = j.submit()
+            self.assertEqual(code, 1, message)
+            self.assertIn(message, out)
+        j.put("article_final.html", FINAL + link.format("a") + link.format("b"))
+        j.put("wordpress.json", dict(WP, internal_links_shortfall=""))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("注意：関連記事", out)
+
+    def test_finished_article_can_be_redone_on_the_same_post(self):
+        j = Job(self)
+        j.through(None)
+        code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--supervise", "off"])
+        self.assertIn("作り直し：前回の作業票は", out)
+        self.assertIn("同じ投稿（wordpress.json の post_id）を下書きに戻して更新します", out)
+        dirs = [p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file()]
+        self.assertEqual(len(dirs), 2)
+        new = next(json.loads((p / "job.json").read_text(encoding="utf-8")) for p in dirs if p != j.dir)
+        self.assertEqual((new["stage"], new["redo_of"]), ("research", str(j.dir)))
+
+    def test_lsi_paa_originals_and_topic_set_are_collected_and_checked_against_the_article(self):
+        hints = Path(tempfile.mkdtemp()) / "hints.json"
+        hints.write_text(json.dumps({"ケノン 口コミ": {"lsi": ["ケノン 価格"], "paa": ["ケノンの保証は何年ですか"], "source": "ラッコキーワード"}}, ensure_ascii=False), encoding="utf-8")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.assertIn("LSI・PAAを登録しました（1キーワード", run(["plan", "--jobs-dir", tmp.name, "--hints-file", str(hints)])[1])
+        code, out = run(["start", "--jobs-dir", tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--supervise", "off"])
+        for text in ("7. LSI・PAA：", "8. 上位記事にない情報（originals）"):
+            self.assertIn(text, out)
+        d = next(p for p in Path(tmp.name).iterdir() if p.is_dir())
+        seeded = json.loads((d / "research.json").read_text(encoding="utf-8"))
+        self.assertEqual((seeded["lsi"], seeded["paa"], seeded["hint_source"]), (["ケノン 価格"], ["ケノンの保証は何年ですか"], "ラッコキーワード"))
+        j = Job(self)
+        data = research()
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        j.put("research.json", dict(data, lsi=LSI[:3], originals=[]))
+        out = j.submit()[1]
+        self.assertIn("LSIが3件・PAAが3件です", out)
+        self.assertIn("originals が0件です", out)
+        why = {"reason": "検索結果に関連語の表示がなかった", "tried": ["Googleの検索結果を開いた", "サジェストを確かめた"]}
+        j.put("research.json", dict(data, lsi=LSI[:3], hints_shortfall=why, originals=[], originals_shortfall=why))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("LSI 3件・PAA 3件（目標 LSI 8件・PAA 3件）", out)
+        self.assertIn("上位記事にない情報 0件（目標3件）", out)
+        k = Job(self, supervise="on")
+        k.through("write")
+        seeded = json.loads((k.dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(seeded["coverage"]), 5 + 3 + 5 + 3)
+        self.assertIn("【必須】悪い口コミから分かること", [c["q"] for c in seeded["coverage"]])
+        k.do_write()
+        k.put("research.json", dict(research(), lsi=LSI + ["ケノン 返品"]))
+        self.assertIn("本文で触れていない語が1個あります", k.submit("boss-1", "maker-1")[1])
+        k.put("meta.json", dict(META, lsi_skip={"ケノン 返品": "返品は別の記事で扱う"}))
+        code, out = k.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out.count("［PAAへの答え］質問「"), 2)
+        self.assertIn("質問 original：検索上位の記事の言い換えだけになっていないか", out)
+
+    def test_finish_needs_decoration_and_steps_need_a_screenshot_in_the_body(self):
+        j = Job(self)
+        j.through("finish")
+        self.assertIn("装飾で守ること", run(["next", "--job", str(j.dir)])[1])
+        j.do_finish()
+        j.put("article_finished.html", FINISHED.replace("<strong>", "").replace("</strong>", ""))
+        self.assertIn("文字の装飾がほとんどありません", j.submit()[1])
+        steps = FINISHED.replace("ケノンの価格</h2>", "ケノンを買う手順</h2>")
+        j.put("article_finished.html", steps)
+        j.put("image_requests.md", REQUESTS)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        data["body"][0]["h2"] = "ケノンを買う手順"
+        j.put("images.json", data)
+        self.assertIn("手順を説明する見出しに、公式の画面のスクリーンショットがありません", j.submit()[1])
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="ケノンを買う手順")]))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+
+    def test_rater_guideline_points_conditions_strong_claims_freshness_and_spinoffs(self):
+        j = Job(self)
+        data = research()
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        j.put("research.json", dict(data, conditions=[{"text": t, "must": False} for t in CONDS]))
+        self.assertIn("conditions に、このキーワードで検索する人がつける条件を3つ以上", j.submit()[1])
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "1"])
+        j.do_research()
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("9. 検索する人の条件（conditions）", j.out)
+        j.do_write()
+        skip = lambda q: [dict(c, heading="", skip_reason="別の記事で扱うため") if c["q"] == q else c for c in META["coverage"]]
+        j.put("meta.json", dict(META, coverage=skip(COND_Q[0])))
+        self.assertIn("読者の疑問に答える見出しがありません（1件）", j.submit()[1])  # 必須の条件は省けない
+        j.put("meta.json", dict(META, coverage=skip(COND_Q[1]), spinoffs=["ケノン 最安値", "ケノン 口コミ"]))
+        j.put("article.html", DRAFT.replace("一番お得です。", "一番お得です。誰でも絶対に満足できます。"))
+        out = j.submit()[1]
+        self.assertIn("根拠の記録がない強い言い方があります：誰でも、絶対", out)
+        j.put("meta.json", dict(META, coverage=skip(COND_Q[1]), spinoffs=["ケノン 最安値", "ケノン 口コミ"],
+                                strong_claims=[{"phrase": "誰でも", "fact_id": "F1"}, {"phrase": "絶対", "reason": "満足度調査の結果を示す文脈のため"}]))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("別の記事にするキーワードを、ノルマ表に足しました：ケノン 最安値", out)
+        self.assertEqual(json.loads((Path(j.tmp.name) / "plan.json").read_text(encoding="utf-8"))["sites"]["floor-1"]["keywords"], ["ケノン 最安値"])
+        j.put("research.json", dict(research(), type="roundup"))
+        k = Job(self)
+        k.through("draft")
+        k.do_draft()
+        k.put("wordpress.json", dict(WP, verified_on=""))
+        self.assertIn("verified_on に、本文の事実を最後に確かめた日", k.submit()[1])
+        k.do_draft()
+        self.assertEqual(k.submit()[0], 0)
+
+    def test_redo_needs_a_note_of_what_changed(self):
+        j = Job(self)
+        j.through(None)
+        run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--supervise", "off"])
+        r = object.__new__(Job)
+        r.tmp, r.sup = j.tmp, False
+        r.dir = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and p != j.dir and (p / "job.json").is_file())
+        r.through("draft")
+        r.do_draft()
+        self.assertIn("内容のどこを変えたかを wordpress.json の change_note に", r.submit()[1])
+        r.put("wordpress.json", dict(WP, change_note="導入文に答えを入れ、手順のスクリーンショットを足した"))
+        self.assertEqual(r.submit()[0], 0)
+
+    def test_supervised_and_published_job_shows_done_on_the_board(self):
+        j = Job(self, supervise="on")
+        j.through(None)
+        page = (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+        for text in ('<span class="chip done">公開済み</span>', "https://example.com/kenon-kuchikomi/", "やり直し：なし", "上司確認4/4", "検品（別の実行）：合格", "完了"):
+            self.assertIn(text, page)
+
+    def test_supervisor_cannot_rubber_stamp(self):
+        j = Job(self, supervise="on")
+        j.do_research()
+        j.submit("boss-1", "maker-1")
+        rev = j.review("research")
+        claim = rev["items"][0]["claim"]
+        cases = (
+            ({"supervisor_run_id": "someone"}, "supervisor_run_id が、--run-id と一致しません"),
+            ({"verdict": "ok"}, "verdict は pass（合格）か return（差し戻し）"),
+            ({"items": [dict(rev["items"][0], seen=claim)] + rev["items"][1:]}, "担当の記録の写しは不可"),
+            ({"items": [dict(rev["items"][0], opened=None)] + rev["items"][1:]}, "opened に、上司が自分で開けたか"),
+            ({"items": [dict(rev["items"][0], opened=False)] + rev["items"][1:]}, "合っていない項目があるのに verdict が pass です"),
+            ({"items": [dict(rev["items"][0], match=False)] + rev["items"][1:]}, "合っていない項目があるのに verdict が pass です"),
+            ({"items": [dict(rev["items"][0], url="https://example.com/easy")] + rev["items"][1:]}, "確かめる対象が書き換えられています"),
+            ({"items": rev["items"][1:]}, "確かめる対象が書き換えられています"),
+        )
+        for over, message in cases:
+            j.review("research", **over)
+            code, out = j.submit("boss-1", "maker-1")
+            self.assertEqual(code, 1, over)
+            self.assertIn(message, out)
+        self.assertEqual(j.job["stage"], "research")
+
+    def test_supervisor_return_goes_back_to_worker_and_needs_a_real_fix(self):
+        j = Job(self, supervise="on")
+        j.do_research()
+        j.submit("boss-1", "maker-1")
+        j.review("research", verdict="return")
+        self.assertIn("return_reasons に具体的な指摘を書いてください", j.submit("boss-1", "maker-1")[1])
+        j.review("research", verdict="return", return_reasons=["S3のYouTubeは開くと別の商品の動画だった"])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("↩ 上司の差し戻し", out)
+        self.assertIn("S3のYouTubeは開くと別の商品の動画だった", out)
+        self.assertTrue((j.dir / "reviews/research-returned-1.json").is_file())
+        self.assertIn("成果物が変わっていません", j.submit("boss-1", "maker-1")[1])
+        data = research()
+        data["youtube"]["deep"][0]["findings"] = ["届くまで4日"]
+        j.put("research.json", data)
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        j.review("research")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        self.assertIn("上司確認1/4（差し戻し1）", run(["status", "--job", str(j.dir)])[1])
+
+    def test_same_run_supervision_needs_a_reason_and_is_reported(self):
+        j = Job(self, supervise="on")
+        j.do_research()
+        j.submit("solo-1")
+        j.review("research", run_id="solo-1")
+        self.assertIn("担当と上司が同じ実行です", j.submit("solo-1")[1])
+        j.review("research", run_id="solo-1", self_reason="この環境では別の実行を起動できない")
+        code, out = j.submit("solo-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("上司の確認が、担当と同じ実行です", out)
+        self.assertIn("上司確認1/4（同じ実行1）", run(["status", "--job", str(j.dir)])[1])
+
+    def test_supervisor_quotes_must_exist_in_the_article_and_plan(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2)
+        self.assertIn("［本文と事実表］事実 F", out)
+        self.assertIn("質問 lead：導入文", out)
+        rev = j.review("write")
+        j.review("write", items=[dict(rev["items"][0], quote="本文にない作り話の一文です")] + rev["items"][1:])
+        self.assertIn("article.html の一文をそのまま写してください", j.submit("boss-1", "maker-1")[1])
+        j.review("write", questions=[dict(rev["questions"][0], quote="ケノンの価格は公式ショップで69,800円です。")] + rev["questions"][1:])
+        self.assertIn("導入文（最初のH2より前）の結論の一文をそのまま写してください", j.submit("boss-1", "maker-1")[1])
+        j.review("write", questions=[dict(rev["questions"][0], answer=False)] + rev["questions"][1:])
+        self.assertIn("質問 lead", j.submit("boss-1", "maker-1")[1])
+        j.review("write")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        j.do_finish()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        rev = j.review("finish")
+        j.review("finish", items=[dict(rev["items"][0], quote="計画にない一文を書いた")] + rev["items"][1:])
+        self.assertIn("image_requests.md の一文をそのまま写してください", j.submit("boss-1", "maker-1")[1])
+
+    def test_supervised_job_runs_to_done_and_inspector_differs_from_worker_and_supervisor(self):
+        j = Job(self, supervise="on")
+        j.through("inspect")
+        self.assertEqual([p["supervisor"]["items"] for p in j.job["passes"][:4]], [6, 5, 2, 3])
+        for same in ("boss-1", "maker-1"):
+            j.do_inspect(run_id=same)
+            self.assertIn("制作（担当・上司）と同じ実行では検品できません", j.submit(same)[1])
+        j.do_inspect()
+        self.assertEqual(j.submit("checker-1")[0], 0)
+        j.do_publish()
+        self.assertEqual(j.submit("boss-1")[0], 0)
+        self.assertIn("完了｜", run(["status", "--job", str(j.dir)])[1])
+        self.assertIn("｜上司確認4/4", run(["status", "--job", str(j.dir)])[1])
+
+    def test_supervision_off_is_reported_in_status(self):
+        j = Job(self)
+        self.assertNotIn("【上司がすること】", j.out)
+        self.assertIn("｜上司確認なし", run(["status", "--job", str(j.dir)])[1])
+
+    def test_full_review_level_also_requires_a_separate_peer(self):
+        j = Job(self, review_level="full", supervise="off")
+        self.assertEqual(j.job["supervision"], "on")
+        j.do_research()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        j.review("research", peer={"run_id": "", "verdict": "", "note": ""})
+        self.assertIn("社員B（peer）の run_id、verdict（pass）、note（確かめた内容）が必要です", j.submit("boss-1", "maker-1")[1])
+        j.review("research", peer={"run_id": "maker-1", "verdict": "pass", "note": "件数と根拠を照合した"})
+        self.assertIn("社員Bの実行が、担当または上司と同じです", j.submit("boss-1", "maker-1")[1])
+        j.review("research")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+
+    def test_same_keyword_does_not_create_a_second_job_and_hold_resume_work(self):
+        j = Job(self)
+        code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ"])
+        self.assertIn("同じフロア・同じキーワードの作業票が既にあります", out)
+        self.assertEqual(len([p for p in Path(j.tmp.name).iterdir() if p.is_dir()]), 1)
+        run(["hold", "--job", str(j.dir), "--reason", "公式ページが開けない。次回もう一度確かめる"])
+        self.assertEqual(j.submit()[0], 1)
+        self.assertIn("保留", run(["status", "--job", str(j.dir)])[1])
+        self.assertIn("工程1/7", run(["resume", "--job", str(j.dir)])[1])
+
+    def test_choppy_prose_fails_and_connected_prose_passes(self):
+        def page(paragraphs):
+            return "".join(f"<!-- wp:paragraph -->\n<p>{t}</p>\n<!-- /wp:paragraph -->\n" for t in paragraphs)
+        choppy = [f"ケノンの定期コースを{i}回目で止めたい人は、次回の発送日の前までに窓口へ連絡しましょう。" for i in range(10)]
+        errors, stats = aj.prose_check(page(choppy), ["ケノン"])
+        self.assertEqual((stats["single"], stats["push"], stats["name_first"], stats["same_start"]), (1.0, 1.0, 1.0, 0.9))
+        for text in ("文章がぶつ切りです：1文だけの段落が100%（基準 45%以下）", "指示で終わる文が多すぎます", "段落の頭が商品名・サービス名ばかりです", "同じ書き出しの段落が続いています"):
+            self.assertTrue(any(text in e for e in errors), errors)
+        flowing = ["ケノンの解約の連絡先は、どこで注文したかで変わります。公式ショップなら電話かマイページ、モールなら注文履歴からの手続きです。"]
+        flowing += [f"{start}、注文確認メールの差出人を見れば分かります。件名に店の名前が入っているので、迷うことはありません。"
+                    for start in ("どこで買ったか思い出せないときは", "電話がつながらない時間帯でも", "家族が代わりに注文していた場合も", "引っ越しで住所が変わっていても",
+                                  "メールを消してしまったときは別ですが", "クレジットカードの明細からでも", "何年も前の注文であっても")]
+        # 見出しの直下の段落は、正式名称で始めてよい
+        headed = "".join(f"<h2>見出し{i}</h2>" + page([f"ケノンの話題{i}は、どこで注文したかで答えが変わります。公式ショップなら電話かマイページから手続きできます。"]) for i in range(4))
+        self.assertEqual(aj.prose_check(headed + page(flowing), ["ケノン"])[0], [])
+        self.assertEqual(aj.prose_check(page(flowing), ["ケノン"])[0], [])
+        # 段落が少ない記事は対象外。まとめ記事は、商品名で始まる段落を数えない
+        self.assertEqual(aj.prose_check(page(choppy[:7]), ["ケノン"]), ([], {}))
+        self.assertFalse(any("商品名" in e for e in aj.prose_check(page(choppy), ["ケノン"], "roundup")[0]))
+        # 作業票の執筆の検査で止まり、直すと通る
+        j = Job(self)
+        j.through("write")
+        j.do_write()
+        j.put("article.html", DRAFT + page(choppy))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("文章がぶつ切りです", out)
+        j.put("article.html", DRAFT + page(flowing))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertLessEqual(j.job["passes"][-1]["summary"]["prose"]["single"], 0.45)
+
+    def test_voice_samples_are_shown_to_the_writer_and_the_boss(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sample = Path(tmp.name) / "sample.txt"
+        sample.write_text("選び方の軸は2つです。" * 80, encoding="utf-8")
+        j = Job(self, supervise="on")
+        out = run(["plan", "--jobs-dir", j.tmp.name, "--voice-add", str(sample), "--voice-add", str(Path(tmp.name) / "none.txt"),
+                   "--voice-url", "https://example.com/column/good-article/"])[1]
+        self.assertIn("文体見本に登録できません", out)
+        self.assertIn("文体見本2件", out)
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("文章の書き方（機械が書いたような、ぶつ切りの文章にしない", "1文だけの段落は45%以下", "文体見本（本人が読みやすいと選んだ文章）", "https://example.com/column/good-article/", "sample.txt"):
+            self.assertIn(text, brief)
+        j.do_write()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
+        prose = next(q for q in rev["questions"] if q["id"] == "prose")
+        self.assertIn("文体見本と読み比べる", prose["q"])
+        self.assertIn("https://example.com/column/good-article/", prose["q"])
+
+    def test_redo_can_reuse_the_previous_research_and_restart_from_writing(self):
+        j = Job(self)
+        j.through(None)
+        args = ["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--reuse-research", "--supervise", "off"]
+        code, out = run(args)
+        self.assertIn("前回のリサーチを引き継ぎ、執筆からやり直します", out)
+        self.assertIn("工程2/7", out)
+        self.assertNotIn("リサーチからやり直し、", out)
+        new = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file() and p != j.dir)
+        job = json.loads((new / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual((job["stage"], job["passes"][0]["stage"]), ("write", "research"))
+        self.assertIn("前回のリサーチを引き継ぎ", job["passes"][0]["flags"])
+        self.assertEqual((new / "research.json").read_bytes(), (j.dir / "research.json").read_bytes())
+        self.assertIn("前回のリサーチを引き継ぎ", run(["status", "--job", str(new)])[1] + (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8"))
+        j.dir = new
+        for name in ("write", "finish"):
+            getattr(j, "do_" + name)()
+            self.assertEqual(j.submit()[0], 0)
+        self.assertIn("作り直しの記事：前回の画像", run(["next", "--job", str(new)])[1])
+
+    def test_redo_does_not_reuse_research_that_no_longer_meets_the_bar(self):
+        j = Job(self)
+        j.through(None)
+        data = json.loads((j.dir / "research.json").read_text(encoding="utf-8"))
+        data["reader_questions"] = []
+        (j.dir / "research.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--redo", "--reuse-research", "--supervise", "off"])
+        self.assertIn("引き継げません", out)
+        self.assertIn("工程1/7", out)
+        new = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file() and p != j.dir)
+        self.assertTrue(json.loads((new / "research.json").read_text(encoding="utf-8")).get("is_template"))
+
+    def test_article_decides_for_the_reader_instead_of_telling_them_to_ask(self):
+        def page(paragraphs):
+            return "".join(f"<!-- wp:paragraph -->\n<p>{t}</p>\n<!-- /wp:paragraph -->\n" for t in paragraphs)
+        base = [f"{start}、注文確認メールの差出人を見れば分かります。件名に店の名前が入っているので、迷うことはありません。"
+                for start in ("どこで買ったか思い出せないときは", "電話がつながらない時間帯でも", "家族が代わりに注文していた場合も", "引っ越しで住所が変わっていても",
+                              "メールを消してしまったときは別ですが", "クレジットカードの明細からでも", "何年も前の注文であっても", "ギフトで受け取った場合でも")]
+        ask = ["発送済みの注文があるときは、止めたい予定日を販売元に伝えます。この回は届くのかを窓口に聞きましょう。",
+               "返せない商品があるときは、差額がかかります。自分の注文でいくらになるかは電話で聞いてください。",
+               "受取回数の決まりがあるコースもあります。解約できる回は販売元に相談しましょう。"]
+        errors, stats = aj.prose_check(page(base + ask), ["ケノン"])
+        self.assertEqual(stats["defer"], 0.14)
+        self.assertTrue(any("読者に任せる文が多すぎます：「聞きましょう」「相談しましょう」「問い合わせてください」が3文" in e for e in errors), errors)
+        self.assertEqual(aj.prose_check(page(base + ask[:2]), ["ケノン"])[0], [])
+        hedge = ["フォームを送っただけで解約が完了するかは、公式の案内では確認できません。締切が近いときは電話を先にします。",
+                 "どの回から止まるかは、出荷の状況によって変わります。公式の手続き案内だけでは判断できません。"]
+        errors, stats = aj.prose_check(page(base + hedge), ["ケノン"])
+        self.assertEqual(stats["hedge"], 2)
+        self.assertTrue(any("調べきれなかったことを本文に書いています（2か所）" in e for e in errors), errors)
+        memo = ["手続きと費用は公式の案内に基づいています。購入者の直接体験は、本記事の根拠に含めていません。"]
+        self.assertTrue(any("調べきれなかったこと" in e for e in aj.prose_check(page(base + memo), ["ケノン"])[0]))
+        # 調べた結果としての「確認できませんでした」は使える。1か所だけの「確認できません」も通す
+        found = ["ドラッグストアの店頭では、取り扱いを確認できませんでした。通販なら公式ショップで買えます。"] * 2
+        self.assertEqual(aj.prose_check(page(base[:6] + found[:1] + base[6:] + hedge[:1]), ["ケノン"])[0], [])
+        topics = aj.required_topics("イクダム 解約")
+        for text in ("電話以外の方法（メール・問い合わせフォーム・LINE・マイページ）で解約できるか", "次の発送・更新までの間隔と、初回のあと何日以内に連絡が必要か"):
+            self.assertIn("【必須】" + text, topics)
+        j = Job(self)
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("公式に書いてあることは、記事で言い切る", "「確認できません」「判断できません」「本記事の根拠に含めていません」と書かない", "検索した人の疑問に答えない細かい事例は削る"):
+            self.assertIn(text, brief)
+
+    def test_images_follow_the_site_and_the_boss_tries_the_official_page_when_there_is_no_screenshot(self):
+        j = Job(self, supervise="on")
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる", brief)
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        for refs in ([], ["https://other.example.org/article/"], ["見本1.png"]):
+            j.put("images.json", dict(data, style_refs=refs))
+            code, out = j.submit("boss-1", "maker-1")
+            self.assertEqual(code, 1)
+            self.assertIn("参考にした記事か画像のURLを style_refs に書きます", out)
+        j.put("images.json", dict(data, style_refs=[], style_shortfall={"reason": "画像つきの記事がまだ1本もないサイト", "tried": ["記事一覧を開いて確かめた"]}))
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
+        self.assertEqual([i["kind"] for i in rev["items"] if i.get("noshot")], [])
+        self.assertIn("logo", [q["id"] for q in rev["questions"]])
+        self.assertIn("同じサイトの記事の画像を開いて見比べ", next(q["q"] for q in rev["questions"] if q["id"] == "taste"))
+        # スクリーンショットなしで出すと、上司が公式ページを自分で撮れるか試す
+        j.put("images.json", dict(data, screenshots=[], screenshot_shortfall={"reason": "公式ページが画像の保存を拒否した", "tried": ["Dotのブラウザーで撮影", "別のページで撮影"]}))
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
+        item = next(i for i in rev["items"] if i.get("noshot"))
+        self.assertEqual((item["kind"], item["url"]), ("スクリーンショットなしの確認", "https://example.com/official"))
+        rev = j.review("images")
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertIn("captured（上司が自分でその画面を撮れたか）", out)
+        for i in rev["items"]:
+            if i.get("noshot"):
+                i.update(captured=True, seen="公式の解約案内ページを開いて画面を撮れた")
+        j.put("reviews/images.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertIn("上司は公式ページの画面を撮れた（スクリーンショットなしでは進めない）", out)
+        self.assertEqual(j.job["stage"], "images")
+        for i in rev["items"]:
+            if i.get("noshot"):
+                i.update(captured=False, seen="撮影の操作をしたが「画面を取得できません」と表示された")
+        j.put("reviews/images.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["stage"], "draft")
+
+    def test_three_failures_point_to_hold_instead_of_lowering_the_bar(self):
+        j = Job(self)
+        for _ in range(3):
+            code, out = j.submit()
+        self.assertIn("基準をゆるめずに hold で保留", out)
+
+    def test_image_size_reads_png_jpeg_and_webp_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "a.png").write_bytes(png(1200, 630, 1))
+            (p / "b.jpg").write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 9 + b"\xff\xc0\x00\x11\x08" + struct.pack(">HH", 1350, 1080) + b"\x03" + b"\x00" * 9)
+            (p / "c.webp").write_bytes(b"RIFF" + b"\x00" * 4 + b"WEBPVP8X" + b"\x0a\x00\x00\x00" + b"\x00" * 4 + (1199).to_bytes(3, "little") + (629).to_bytes(3, "little"))
+            self.assertEqual(tuple(aj.image_size(p / "a.png")), (1200, 630))
+            self.assertEqual(tuple(aj.image_size(p / "b.jpg")), (1080, 1350))
+            self.assertEqual(tuple(aj.image_size(p / "c.webp")), (1200, 630))
+
+
+if __name__ == "__main__":
+    unittest.main()
