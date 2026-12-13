@@ -220,6 +220,8 @@ class TemplateTests(unittest.TestCase):
                              ("rules/article-production.md", "1文だけの段落は45%以下、「〜しましょう」「〜してください」で終わる文は10%以下"),
                              ("rules/article-production.md", "`--reuse-research` を足すと、前回のリサーチを引き継いで執筆から始まる"),
                              ("rules/scope-and-priority.md", "文体見本を登録して"),
+                             ("rules/article-production.md", "どの見出しも、直下200字以内にその見出しの結論を書き"),
+                             ("sources/article-skills/yamaken-seo-writing/references/structure.md", "**見出しの直下200字以内に、その見出しの結論を書く**"),
                              ("rules/article-production.md", "本文は状況ごとに「何をすればよいか・いつまでか・いくらかかるか」を言い切る（理由を書いても省けない）"),
                              ("rules/article-production.md", "上位の記事に共通してあるもの、下位の記事に欠けているもの、そこから分かる評価の傾向を `serp_diff` に書く"),
                              ("rules/article-production.md", "`other_voices` に5件以上書く"),

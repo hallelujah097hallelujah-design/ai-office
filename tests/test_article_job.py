@@ -25,7 +25,7 @@ ARTICLE = """<!-- wp:paragraph -->
 <p>※2026年12月11日時点の情報です。</p>
 <!-- /wp:paragraph -->
 <!-- wp:heading -->
-<h2 class="wp-block-heading">ケノンの価格</h2>
+<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>
 <!-- /wp:heading -->
 MARK1
 <!-- wp:paragraph -->
@@ -105,7 +105,7 @@ META = {"is_template": False, "title": "ケノンの口コミは本当？買う�
         "description": "ケノンの口コミを調べ、公式ショップの価格69,800円と3年保証、買う前に確認したい点をまとめました。どこで買うのが一番お得かも分かります。",
         "lead_answers": ["公式ショップ", "一番お得"], "lsi_skip": {},
         "originals_used": [{"text": "上位記事にない情報1", "quote": "ケノンは公式ショップで買うのが一番お得です。"}, {"text": "上位記事にない情報2", "quote": "ケノンの価格は公式ショップで69,800円です。"}],
-        "strong_claims": [], "spinoffs": [], "coverage": [{"q": q, "heading": "ケノンの価格", "quote": "ケノンの価格は公式ショップで69,800円です。"} for q in QUESTIONS + PAA + aj.required_topics("ケノン 口コミ") + COND_Q + SIT_Q]}
+        "strong_claims": [], "spinoffs": [], "coverage": [{"q": q, "heading": "ケノンの価格は公式ショップで69,800円", "quote": "ケノンの価格は公式ショップで69,800円です。"} for q in QUESTIONS + PAA + aj.required_topics("ケノン 口コミ") + COND_Q + SIT_Q]}
 WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "status": "draft", "featured_media": 55, "categories": ["美容家電"], "slug": "kenon-kuchikomi",
       "internal_links_shortfall": "関連する記事がまだないサイト",
       "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 2}}
@@ -186,7 +186,7 @@ class Job:
         self.put("images/h2-02.png", png(1080, 1350, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
         self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": {"file": "images/hero.png", "alt": "ケノンの口コミ"},
-                                 "body": [{"h2": "ケノンの価格", "file": "images/h2-01.png", "alt": "ケノンの価格"}, {"h2": "まとめ", "file": "images/h2-02.png", "alt": "ケノンの保証"}]})
+                                 "body": [{"h2": "ケノンの価格は公式ショップで69,800円", "file": "images/h2-01.png", "alt": "ケノンの価格"}, {"h2": "まとめ", "file": "images/h2-02.png", "alt": "ケノンの保証"}]})
 
     def do_draft(self):
         self.put("article_final.html", FINAL)
@@ -769,7 +769,7 @@ class ArticleJobTests(unittest.TestCase):
         j.do_finish()
         j.put("article_finished.html", FINISHED.replace("<strong>", "").replace("</strong>", ""))
         self.assertIn("文字の装飾がほとんどありません", j.submit()[1])
-        steps = FINISHED.replace("ケノンの価格</h2>", "ケノンを買う手順</h2>")
+        steps = FINISHED.replace("ケノンの価格は公式ショップで69,800円</h2>", "ケノンを買う手順</h2>")
         j.put("article_finished.html", steps)
         j.put("image_requests.md", REQUESTS)
         code, out = j.submit()
@@ -1121,8 +1121,9 @@ class ArticleJobTests(unittest.TestCase):
 
     def test_headings_use_h2_for_big_questions_and_h3_for_their_parts(self):
         def h2(text, h3s=(), chars=60):
-            body = f"<h2>{text}</h2><p>ケノンの{text}は、次のとおりです。{'あ' * chars}。</p>"
-            return body + "".join(f"<h3>{x}</h3><p>ケノンの{x}は、次のとおりです。条件は公式の案内どおりです。</p>" for x in h3s)
+            title = text if text in ("まとめ", "よくある質問") else f"{text}は公式ショップの案内どおり"
+            body = f"<h2>{title}</h2><p>ケノンの{text}は公式ショップの案内で確かめられます。{'あ' * chars}。</p>"
+            return body + "".join(f"<h3>{x}は公式ショップの案内どおり</h3><p>ケノンの{x}は公式ショップの案内で確かめられます。条件は変わりません。</p>" for x in h3s)
         flat = "".join(h2(f"話題{i}") for i in range(6)) + h2("まとめ")
         errors, flags, stats = aj.structure_check(flat)
         self.assertEqual(stats, {"h2": 7, "h3": 0})
@@ -1134,7 +1135,7 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(aj.structure_check("".join(h2(f"話題{i}") for i in range(4)) + h2("まとめ"))[0], [])
         grouped = h2("解約方法", ["電話番号", "伝えること"]) + h2("確認すること", ["締切", "回数", "返送"]) + h2("解約できないとき", ["つながらない", "発送済み"]) + h2("まとめ")
         self.assertEqual(aj.structure_check(grouped)[0::2], ([], {"h2": 4, "h3": 7}))
-        self.assertTrue(any("H3が1つだけのH2が1個あります（解約方法）" in e for e in aj.structure_check(h2("解約方法", ["電話番号"]) + h2("まとめ"))[0]))
+        self.assertTrue(any("H3が1つだけのH2が1個あります（解約方法は公式ショップの案内どおり）" in e for e in aj.structure_check(h2("解約方法", ["電話番号"]) + h2("まとめ"))[0]))
         self.assertTrue(any("本文が800字を超えるのにH3で区切っていないH2が1個" in e for e in aj.structure_check(h2("解約方法", chars=820) + h2("まとめ"))[0]))
         self.assertEqual(aj.structure_check(h2("解約方法", ["電話番号", "伝えること"], chars=820) + h2("まとめ"))[0], [])
         deep = grouped + "<h4>細かい見出し</h4><p>本文</p>"
@@ -1245,6 +1246,44 @@ class ArticleJobTests(unittest.TestCase):
         self.assertIn("まだ分からないこと（いつ届くかが分からない）が残っています", out)
         j.do_inspect(walkthrough=walk)
         self.assertEqual(j.submit("checker-1")[0], 0)
+
+    def test_headings_carry_the_conclusion_and_the_text_right_below_states_it(self):
+        def sec(tag, heading, under):
+            return f"<{tag}>{heading}</{tag}><p>{under}</p>"
+        asking = (sec("h2", "ケノンの解約はいつまで？", "ケノンの解約は、次回お届け予定日の10日前までに電話します。") + sec("h2", "ケノンの解約方法", "ケノンの解約は電話で申し込みます。受付は平日です。")
+                  + sec("h3", "電話で何を伝える？ 用意するものと手続きの順番", "ケノンの電話では、注文番号と次回お届け予定日を伝えます。"))
+        errors = aj.heading_answers(asking)
+        self.assertEqual(len(errors), 1)
+        for text in ("結論の入っていない見出しが3個あります", "ケノンの解約はいつまで？", "ケノンの解約方法", "目次だけを読んでも、検索した人が答えを得られるようにします"):
+            self.assertIn(text, errors[0])
+        good = (sec("h2", "ケノンの解約は電話のみ。次回お届け予定日の10日前まで", "ケノンの解約は電話だけで受け付けています。締切は次回お届け予定日の10日前です。")
+                + sec("h3", "締切を過ぎるとキャンセル料3,000円", "ケノンの締切を過ぎると、キャンセル料3,000円がかかります。次回分は止まりません。")
+                + sec("h3", "解約はいつまで？次回お届け予定日の10日前まで", "ケノンの解約は、次回お届け予定日の10日前までに電話します。")
+                + "<h2>よくある質問</h2><dl><dt>ケノンは何年使えますか</dt><dd><p>ケノンは公式ショップの保証が3年です。</p></dd></dl>" + sec("h2", "まとめ", "ケノンの解約は10日前までに電話します。"))
+        self.assertEqual(aj.heading_answers(good), [])
+        cases = ((sec("h2", "ケノンの締切を過ぎるとキャンセル料3,000円", "ここではケノンの締切を過ぎたときの費用を解説します。キャンセル料がかかります。"), "直下が前置きや質問で始まっている"),
+                 (sec("h2", "ケノンの締切を過ぎるとキャンセル料3,000円", "ケノンの締切を過ぎると、キャンセル料がかかります。次回分は止まりません。"), "見出しの数字（3000）が直下200字以内にない"),
+                 ("<h2>ケノンの解約は電話のみ</h2><h3>電話番号は公式ショップの案内どおり</h3><p>ケノンの電話番号は公式ショップの案内に載っています。</p>", "「ケノンの解約は電話のみ」：直下に本文がない"),
+                 (sec("h2", "ケノンの解約は電話のみ", "ケノンの解約について、手続きの全体を" + "あ" * 200 + "。"), "直下200字以内に、言い切った一文がない"))
+        for html, message in cases:
+            errors = aj.heading_answers(html)
+            self.assertTrue(any(message in e for e in errors), (message, errors))
+        # 作業票の執筆の検査で止まる。上司には目次だけで答えが分かるかを確かめさせる
+        j = Job(self, supervise="on")
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("見出しに結論を入れる：H2とH3は、質問や話題のままにせず、答えを入れる", "見出しの直下200字以内に、その見出しの結論を書く", "タイトル・導入文・見出し・見出しの直下・画像"):
+            self.assertIn(text, brief)
+        j.do_write()
+        j.put("article.html", DRAFT.replace("ケノンの価格は公式ショップで69,800円</h2>", "ケノンの価格はいくら？</h2>"))
+        j.put("meta.json", dict(META, coverage=[dict(c, heading="ケノンの価格はいくら？") for c in META["coverage"]]))
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("結論の入っていない見出しが1個あります（ケノンの価格はいくら？）", out)
+        j.do_write()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
+        self.assertIn("目次（H2とH3の一覧）だけを読んで", next(q["q"] for q in rev["questions"] if q["id"] == "toc"))
 
     def test_three_failures_point_to_hold_instead_of_lowering_the_bar(self):
         j = Job(self)

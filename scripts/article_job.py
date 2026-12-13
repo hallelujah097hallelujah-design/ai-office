@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-13c"
+BUILD = "2026-12-13d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -155,6 +155,54 @@ def prose_check(html, names, kind=""):
         errors.append(f"調べきれなかったことを本文に書いています（{len(hedge)}か所）。「確認できません」「判断できません」で終えず、公式に書かれていないなら「公式には書かれていません」と言い切り、"
                       f"読者が次に取る行動を書いてください。調査の限界や根拠の範囲は、本文ではなく作業票の不足欄に書きます。例：{show(hedge)}")
     return errors, stats
+
+
+# 見出しの文に答えが入っているかを見る手がかり（数字、「〜は〜」「〜なら〜」、区切りの記号、言い切りの語）
+ANSWER = re.compile(r"[0-9０-９]|は|なら|まで|のみ|だけ|不要|不可|無料|必要|できる|できない|できません|[:：｜→]")
+ASKING = re.compile(r"[？?]$|とは$|(です|ます|の|る|い|た|ない|だ)か$|(どうする|どうなる|なに|何|どこ|いつ|いくら|なぜ|どれ|どっち|どちら)$")
+# 見出しの直下の1文目に置かない書き出し（結論ではなく、前置きや質問）
+OPENING = re.compile(r"[？?]。?$|でしょうか。$|(解説|紹介|説明|整理)(して(いき|み)?|し)ます。$|(見て|確認して|チェックして)(いき|み)ましょう。$|(次|以下)の(とおり|通り)です。$|について(です|お伝えします|まとめました)。$")
+WIDE = str.maketrans("０１２３４５６７８９，．", "0123456789,.")
+
+
+def heading_answers(html):
+    """見出し（H2・H3）に結論が入っているか、直下200字以内に結論が書かれているかを確かめる。
+
+    目次だけを読んでも答えが分かり、見出しの直下を読めば理由まで分かる記事にするため。
+    """
+    heads = [(int(m.group(1)), strip_tags(m.group(2)), m.start(), m.end()) for m in re.finditer(r"<h([2-4])\b[^>]*>(.*?)</h\1>", html, flags=re.S | re.I)]
+    empty, thin = [], []
+    for i, (level, text, _, end) in enumerate(heads):
+        if level > 3:
+            continue
+        if re.fullmatch(r"(よくある質問|FAQ|Q&A|Q＆A)", text, flags=re.I):
+            continue  # よくある質問の入れ物。中身はFAQブロックで作る
+        bare = text == "まとめ"
+        part = re.split(r"[？?]", text)[-1] if re.search(r"[？?].{6,}$", text) else text  # 「質問？答え」の形は、答えの部分を見る
+        if not bare and (ASKING.search(text) or not ANSWER.search(part)):
+            empty.append(text)
+        stop = heads[i + 1][2] if i + 1 < len(heads) else len(html)
+        under = strip_tags(re.sub(r"<figcaption\b.*?</figcaption>", "", html[end:stop], flags=re.S | re.I))[:200]
+        first = under.split("。")[0] + "。" if "。" in under else ""
+        numbers = [n.replace(",", "") for n in re.findall(r"\d[\d,.]*\d|\d", text.translate(WIDE))]
+        plain = under.translate(WIDE).replace(",", "")
+        if len(under) < 12:
+            thin.append(f"「{text[:18]}」：直下に本文がない（見出しのすぐ下に、結論の文を置く）")
+        elif not first:
+            thin.append(f"「{text[:18]}」：直下200字以内に、言い切った一文がない")
+        elif OPENING.search(first):
+            thin.append(f"「{text[:18]}」：直下が前置きや質問で始まっている（{first[-14:]}）")
+        elif any(n not in plain for n in numbers):
+            thin.append(f"「{text[:18]}」：見出しの数字（{'、'.join(n for n in numbers if n not in plain)[:20]}）が直下200字以内にない")
+    errors = []
+    if empty:
+        errors.append(f"結論の入っていない見出しが{len(empty)}個あります（{'／'.join(t[:22] for t in empty[:4])}）。H2とH3は、質問や話題のままにせず、答えを入れてください"
+                      "（例：「解約はいつまで？」→「解約は次回お届け予定日の10日前まで」、「解約方法」→「解約方法は電話のみ。受付は平日10〜18時」）。"
+                      "目次だけを読んでも、検索した人が答えを得られるようにします。よくある質問は、見出しではなくFAQブロックで作ります")
+    if thin:
+        errors.append(f"見出しの直下200字以内に結論がない箇所が{len(thin)}個あります（{'／'.join(thin[:4])}）。見出しのすぐ下は、結論→理由→具体例や条件→結論・次の行動の順で書き、"
+                      "見出しに入れた数字は直下でも書いてください。「ここでは〜を解説します」「〜を見ていきましょう」で始めません")
+    return errors
 
 
 def structure_check(html, meta=None):
@@ -1029,7 +1077,7 @@ def check_write(job, d, run_id=None):
                 kind = ""
             errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
             found, noted, _ = structure_check(html, meta)
-            errors += found
+            errors += found + heading_answers(html)
             flags += noted
             starts = [m.start() for m in re.finditer(r"<h2\b", html, flags=re.I)]
             if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
@@ -1421,6 +1469,8 @@ def review_plan(job, d, stage, basis):
             {"id": "title", "q": "タイトルに、キーワードと、知りたい答えの手がかり（連絡先・締め切り・費用・縛りの有無など）が入っているか", "answer": None, "note": ""},
             {"id": "structure", "q": "H2が検索した人の大きな質問（柱）になっていて、場合分け・手順のまとまり・小さな疑問がその下のH3に入っているか。"
                                      "条件の違いや小さな疑問をH2で横に並べていないか。H3を作るためだけのH3や、H4以降の見出しがないか", "answer": None, "note": ""},
+            {"id": "toc", "q": "目次（H2とH3の一覧）だけを読んで、検索した人の疑問の答えが分かるか。質問のまま・話題だけの見出しが残っていないか。"
+                               "各見出しの直下200字以内に、その見出しの結論が、結論→理由→具体例→結論の順で書かれているか", "answer": None, "note": ""},
             {"id": "headings", "q": "見出しが、検索する人の言葉で内容を表しているか（商標名を無理に頭へ付けた不自然な文や、命令のような文になっていないか）", "answer": None, "note": ""},
             {"id": "dead_end", "q": "「確認できない」「公式で確認」で終わる箇所や、互いに食い違う説明がなく、分からない点は読者が次に取る行動まで書いてあるか", "answer": None, "note": ""},
             {"id": "intent", "q": f"検索意図「{text_of(load('research.json').get('intent'))}」に、本文が答えているか", "answer": None, "note": ""}]
@@ -1831,6 +1881,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
     導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
   ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。
+  ・見出しに結論を入れる：H2とH3は、質問や話題のままにせず、答えを入れる（「解約はいつまで？」→「解約は次回お届け予定日の10日前まで」、「解約方法」→「解約方法は電話のみ。受付は平日10〜18時」）。
+    目次だけを読んでも、検索した人が答えを得られるようにする。よくある質問は、見出しではなくFAQブロックで作る。
+  ・見出しの直下200字以内に、その見出しの結論を書く。順番は、結論→理由→具体例や条件→結論・次の行動。「ここでは〜を解説します」「〜を見ていきましょう」で始めない。見出しに入れた数字は、直下でも書く。
+    検索エンジンが重く見るのは、タイトル・導入文・見出し・見出しの直下・画像。ここに結論がない記事は、本文の奥に答えがあっても伝わらない。
   ・見出しの階層：H2は、検索した人の大きな質問だけにする（解約の記事なら、解約の方法／解約前に確認すること／注意点／解約できないとき、など）。
     H2の答えが、場合分け（購入先・支払い方法・状況ごと）、手順のまとまり、関連する小さな疑問に分かれるときは、その下のH3にする。条件の違いや小さな疑問を、H2で横に並べない。
     H3は2つ以上に分けるときだけ使う（1つなら本文に書く）。答えが1つで短いH2には、H3を作らない。H4以降は作らない（細かい区切りは太字・番号リスト・表）。見出しの数は決めない。
@@ -1871,6 +1925,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_dir(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
   ・画像を作る指示は短くする（見出しの内容、正式名称、「見本と同じテイストで」程度）。細かく指定しすぎない。
   ・画像の中では、その見出しで伝えたいことを一番大きくし、商品名は小さめにする。商品の写真かロゴを入れる。
+  ・alt（画像の説明）には、その画像で伝える結論を文で書く（「〇〇の解約は次回お届け予定日の10日前まで」など）。見出しの語を並べただけにしない。
   ・スクリーンショットは、撮った範囲をそのまま使う（決まった寸法の白い台紙に小さく貼らない）。文字が読める大きさに切り出し、見てほしい所を赤枠で囲む。
     手順の説明には、実際に操作する画面（ボタンや入力欄が写っている画面）を撮る。説明文だけを切り取った画像にしない。
     ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮る。
