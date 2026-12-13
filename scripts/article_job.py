@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-13b"
+BUILD = "2026-12-13c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -216,6 +216,9 @@ def coverage_asks(job, d):
     for c in research_rows(d, "conditions"):
         if text_of(c.get("text")):
             out[("【条件・必須】" if c.get("must") is True else "【条件・希望】") + text_of(c["text"])] = c.get("must") is not True
+    for x in research_rows(d, "situations"):
+        if text_of(x.get("who")):
+            out["【状況】" + text_of(x["who"]) + "：" + text_of(x.get("wants"))] = False
     return out
 
 
@@ -261,7 +264,7 @@ INSPECTION_CHECKS = {"facts": "価格・期限・条件・固有名詞・リン�
                      "display": "下書きのスマホ表示とPC表示（表・ボタン・画像）が崩れていない",
                      "links": "リンク切れ・仮リンク・作業メモ・画像依頼の目印が残っていない",
                      "permission": "公開の委任（フロアのpermissions）が対象・操作・条件を満たす",
-                     "next_check": "次回の鮮度確認と、期間限定情報の期限対応が台帳にある"}
+                     "next_check": "次回の鮮度確認、期間限定情報の期限対応、公開3〜4週間後の検索語の確認（記事が答えていない条件の追記）が台帳にある"}
 
 
 def now():
@@ -918,6 +921,36 @@ def check_research(job, d, run_id=None):
     if len(asked) < 5 or sum(1 for x in asked if x.get("worst") is True) < 2:
         errors.append("reader_questions に、このキーワードで検索する人の疑問を5つ以上書いてください。うち2つ以上は、失敗したくない最悪のケース（期限を過ぎた、連絡がつかない、対象外だった等）にして worst を true にします。"
                       "注文先ごとの場合分けではなく、一番多い読者が知りたい順に並べます")
+    sits = [x for x in rows(r.get("situations")) if len(text_of(x.get("who"))) >= 6 and len(text_of(x.get("wants"))) >= 6]
+    summary["situations"] = len(sits)
+    if len(sits) < 3:
+        errors.append("situations に、検索する人の状況を3つ以上書いてください（who：どんな場面・立場の人か。wants：その人が一番知りたいこと）。"
+                      "同じキーワードでも、人によって答えが変わります（例：締切まで3日しかない人、初回だけでやめたい人、モールで買った人）。記事は、状況ごとに答えを言い切ります")
+    diff = r.get("serp_diff") if isinstance(r.get("serp_diff"), dict) else {}
+    top = [x for x in diff.get("top_have", []) if len(text_of(x)) >= 4] if isinstance(diff.get("top_have"), list) else []
+    low = [x for x in diff.get("lower_lack", []) if len(text_of(x)) >= 4] if isinstance(diff.get("lower_lack"), list) else []
+    if len(top) < 2 or not low or len(text_of(diff.get("takeaway"))) < 10:
+        errors.append("serp_diff に、検索結果の1〜2ページ目を見比べた結果を書いてください。top_have（上位の記事に共通してあるもの）を2つ以上、"
+                      "lower_lack（下位の記事に欠けているもの）を1つ以上、takeaway（この検索で評価されている記事の傾向）を1文で")
+
+    def count_listed(key):
+        sec = r.get(key) if isinstance(r.get(key), dict) else {}
+        return len({text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(sec.get("listed")) if is_url(x.get("url"))})
+    thin = [label for key, label in (("youtube", "YouTube"), ("chiebukuro", "Yahoo!知恵袋")) if count_listed(key) < MIN["listed"]]
+    if thin or len(originals) < 3:
+        voices = {text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(r.get("other_voices")) if is_url(x.get("url")) and text_of(x.get("source"))
+                  and len(text_of(x.get("finding"))) >= 8 and not re.search(r"youtube\.com|youtu\.be|chiebukuro\.yahoo", text_of(x.get("url")))}
+        why = r.get("other_voices_shortfall") if isinstance(r.get("other_voices_shortfall"), dict) else {}
+        tried = [x for x in rows(why.get("searches")) if text_of(x.get("query")) and isinstance(x.get("found"), int) and not isinstance(x.get("found"), bool)]
+        need = "・".join(thin + (["上位記事にない情報"] if len(originals) < 3 else []))
+        if len(voices) >= 5:
+            flags.append(f"{need}の不足を、ほかの場所の声{len(voices)}件で補った")
+        elif shortfall_ok(why, True) and len({norm(text_of(x['query'])) for x in tried}) >= 3:
+            flags.append(f"ほかの場所の声 {len(voices)}件（目標5件。検索した語{len(tried)}個）")
+        else:
+            errors.append(f"{need}が目標に届いていません。理由を書いて終わりにせず、ほかの場所（X、個人ブログの体験談、口コミサイト、競合記事が載せている利用者の声）を探し、"
+                          f"other_voices に5件以上（url・source・finding）書いてください（今は{len(voices)}件）。それでも見つからないときは、other_voices_shortfall に理由（reason）、"
+                          "試した方法を2つ以上（tried）、検索した語と見つかった件数を3つ以上（searches）書けば進めます")
     return errors, flags, summary, files
 
 
@@ -998,6 +1031,10 @@ def check_write(job, d, run_id=None):
             found, noted, _ = structure_check(html, meta)
             errors += found
             flags += noted
+            starts = [m.start() for m in re.finditer(r"<h2\b", html, flags=re.I)]
+            if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
+                errors.append("状況別の早見表がありません。導入文か最初のH2の中に、読者の状況ごとに「やること・期限・費用」がひと目で分かる表を置いてください"
+                              "（自分はどれに当てはまるかを、読者がすぐ見つけられるようにするため）")
             if REVIEW_WORDS.search(text):
                 errors.append("通販サイトのレビューを、出どころが分かる形で本文に書いています（「購入確認済み」「〇〇のレビュー」など）。レビューはリサーチにだけ使い、分かったことは出どころを書かずに事実として書きます")
             used = [x for x in rows(meta.get("originals_used")) if len(norm(text_of(x.get("quote")))) >= 8 and norm(text_of(x.get("quote"))) in text]
@@ -1250,6 +1287,17 @@ def check_inspect(job, d, run_id):
         c = checks.get(key) if isinstance(checks.get(key), dict) else {}
         if c.get("result") not in ("pass", "fixed") or len(text_of(c.get("note"))) < 8:
             errors.append(f"検品項目「{label}」（{key}）：result を pass か fixed にし、note に確かめた内容を書いてください。満たさない場合は verdict を return にします")
+    text = strip_tags(final.read_text(encoding="utf-8", errors="replace")) if final.is_file() else ""
+    walked = {text_of(w.get("who")): w for w in rows(ins.get("walkthrough"))}
+    for x in research_rows(d, "situations"):
+        who = text_of(x.get("who"))
+        w, quote = walked.get(who, {}), norm(text_of(walked.get(who, {}).get("quote")))
+        if not who:
+            continue
+        if len(quote) < 8 or quote not in text:
+            errors.append(f"読者の状況「{who[:24]}」：その人になったつもりで記事を読み、次の行動が分かる一文を、walkthrough の quote に article_final.html からそのまま写してください")
+        elif text_of(w.get("unclear")):
+            errors.append(f"読者の状況「{who[:24]}」：まだ分からないこと（{text_of(w['unclear'])[:40]}）が残っています。verdict を return にして、執筆へ差し戻してください")
     if verdict != "pass":
         errors.append("verdict は pass（合格）か return（差し戻し）にしてください")
     return errors, flags, {"verdict": "pass", "fixed": [k for k, c in checks.items() if isinstance(c, dict) and c.get("result") == "fixed"]}, files
@@ -1563,6 +1611,9 @@ def seed(job, d, stage):
             "conditions": [{"text": "", "must": True}, {"text": "", "must": False}],
             "lsi": hint.get("lsi", []), "paa": hint.get("paa", []), "hint_source": text_of(hint.get("source")), "hints_shortfall": {"reason": "", "tried": []},
             "originals": [{"text": "", "source_url": ""}], "originals_shortfall": {"reason": "", "tried": []},
+            "situations": [{"who": "", "wants": ""}],
+            "serp_diff": {"top_have": [], "lower_lack": [], "takeaway": ""},
+            "other_voices": [{"url": "", "source": "", "finding": ""}], "other_voices_shortfall": {"reason": "", "tried": [], "searches": [{"query": "", "found": 0}]},
             "duplicate_check": {"checked": False, "existing_url": None, "note": ""},
             "serp": {"checked_at": "", "method": "", "results": [], "shortfall": None},
             "competitors_read": [], "competitors_shortfall": None, "official": [], "official_note": "",
@@ -1572,6 +1623,9 @@ def seed(job, d, stage):
             "_書き方": {
                 "lsi・paa": "LSI（検索する人が次に調べる語）を8つ以上、PAA（他の人はこちらも質問）を3つ以上。hint_source に取った場所（ラッコキーワード／Googleの検索結果）",
                 "originals": "公式にも、読んだ検索上位の記事にも載っていない情報を3つ以上。出どころのURLつき",
+                "situations": "検索する人の状況を3つ以上。who に、どんな場面・立場の人か（例：締切まで3日しかない人、初回だけでやめたい人、モールで買った人）。wants に、その人が一番知りたいこと。本文は、状況ごとに答えを言い切る",
+                "serp_diff": "検索結果の1〜2ページ目を見比べる。top_have に上位の記事に共通してあるものを2つ以上、lower_lack に下位の記事に欠けているものを1つ以上、takeaway にそこから分かる「この検索で評価されている記事の傾向」",
+                "other_voices": "YouTubeかYahoo!知恵袋の一覧が目標に届かないとき、または originals が3件に届かないときに書く。ほかの場所（X、個人ブログの体験談、口コミサイト、競合記事が載せている利用者の声）で見つけた声を5件以上。url・source（媒体）・finding（分かったこと）",
                 "conditions": "検索する人がつける条件を3つ以上。絶対に外せない条件は must を true、できればの条件は false",
                 "reader_questions": "このキーワードで検索する人の疑問を、知りたい順に5つ以上。うち2つ以上は最悪のケース（worst を true）。本文の見出しは、この疑問から作る",
                 "type": "pinpoint か roundup",
@@ -1612,6 +1666,8 @@ def seed(job, d, stage):
     elif stage == "inspect":
         put("inspection.json", {"is_template": True, "run_id": "", "agent_id": "", "article_sha256": "",
                                 "checks": {k: {"result": "", "note": "", "_確かめること": v} for k, v in INSPECTION_CHECKS.items()},
+                                "walkthrough": [{"who": text_of(x.get("who")), "wants": text_of(x.get("wants")), "quote": "", "unclear": ""} for x in research_rows(d, "situations")],
+                                "_walkthroughの書き方": "読者の状況（who）ごとに、その人になったつもりで記事を読む。次に何をすればよいかが分かる本文の一文を quote にそのまま写す。分からないことが残れば unclear に書き、verdict を return にする",
                                 "verdict": "", "return_to": None, "return_reasons": []})
     elif stage == "publish":
         put("publish.json", {"is_template": True, "post_id": None, "status": "", "scheduled_for": "", "url": "", "verified": False, "verified_at": ""})
@@ -1668,7 +1724,12 @@ def brief(job, d):
      AI検索では「〇〇で、△△以内で、できれば□□」のように条件を重ねて聞かれる。必須の条件に答えられる記事にするための材料。
   10. 読者の疑問：このキーワードで検索する人の疑問を、知りたい順に5つ以上（reader_questions）。うち2つ以上は、失敗したくない最悪のケース。
      本文の見出しはこの疑問から作るので、「注文先によって違う」のような場合分けではなく、一番多い読者の疑問を先に書く。
+  11. 検索する人の状況（situations）：どんな場面・立場の人が検索しているかを3つ以上（例：締切が近い人、初回だけでやめたい人、モールで買った人）。その人が一番知りたいことも書く。
+     同じキーワードでも、人によって答えが変わる。記事は状況ごとに答えを言い切り、早見表にする。
+  12. 上位と下位の差（serp_diff）：検索結果の1〜2ページ目を見比べ、上位の記事に共通してあるもの、下位の記事に欠けているもの、そこから分かる評価の傾向を書く。
   件数に届かない媒体は飛ばさない。shortfall に「理由」と「試した方法」を書けば先へ進める（止まらない）。
+  ただし、YouTube・Yahoo!知恵袋の一覧が目標に届かないとき、または上位記事にない情報が3件に届かないときは、理由を書いて終わりにしない。
+  X、個人ブログの体験談、口コミサイト、競合記事が載せている利用者の声を探し、other_voices に5件以上書く。
   YouTubeとYahoo!知恵袋は、キーワードそのままの検索で少なくても「なかった」にしない。正式名称だけ、正式名称＋口コミ・評判・定期・返金など、
   広い語を3つ以上で探し、見えたものを一覧に入れる。それでも40件に届かないときは、検索した語と件数を shortfall.searches に書く。
   上司が同じ語で検索して確かめる。
@@ -1767,6 +1828,9 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
     その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
+  ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
+    導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
+  ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。
   ・見出しの階層：H2は、検索した人の大きな質問だけにする（解約の記事なら、解約の方法／解約前に確認すること／注意点／解約できないとき、など）。
     H2の答えが、場合分け（購入先・支払い方法・状況ごと）、手順のまとまり、関連する小さな疑問に分かれるときは、その下のH3にする。条件の違いや小さな疑問を、H2で横に並べない。
     H3は2つ以上に分けるときだけ使う（1つなら本文に書く）。答えが1つで短いH2には、H3を作らない。H4以降は作らない（細かい区切りは太字・番号リスト・表）。見出しの数は決めない。

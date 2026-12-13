@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -30,6 +31,9 @@ MARK1
 <!-- wp:paragraph -->
 <p>ケノンの価格は公式ショップで69,800円です。</p>
 <!-- /wp:paragraph -->
+<!-- wp:table -->
+<figure class="wp-block-table"><table><thead><tr><th>状況</th><th>やること</th></tr></thead><tbody><tr><th scope="row">保証を重視する人</th><td>公式ショップで買う</td></tr></tbody></table></figure>
+<!-- /wp:table -->
 <!-- wp:heading -->
 <h2 class="wp-block-heading">まとめ</h2>
 <!-- /wp:heading -->
@@ -74,6 +78,8 @@ def research(youtube=45, chiebukuro=42):
         "reader_questions": [{"q": q, "worst": i >= 3} for i, q in enumerate(QUESTIONS)],
         "lsi": LSI, "paa": PAA, "hint_source": "ラッコキーワード", "conditions": [{"text": t, "must": i == 0} for i, t in enumerate(CONDS)],
         "originals": [{"text": f"上位記事にない情報{i}", "source_url": "https://example.com/official"} for i in range(1, 4)],
+        "situations": SITS, "serp_diff": {"top_have": ["価格と保証の表", "公式ショップとモールの違い"], "lower_lack": ["保証の条件"], "takeaway": "価格と保証を表で比べ、買う店を言い切る記事が上位にある"},
+        "other_voices": VOICES if youtube < 40 or chiebukuro < 40 else [],
         "official_names": ["ケノン"], "duplicate_check": {"checked": True, "existing_url": None},
         "serp": {"checked_at": "2026-12-11T09:00:00+09:00", "method": "ブラウザでGoogle検索", "results": [{"rank": i + 1, "url": f"https://media{i}.example.com/kenon", "title": f"記事{i}"} for i in range(10)]},
         "competitors_read": [{"url": f"https://media{i}.example.com/kenon", "chars": 5000 + i, "points": ["価格", "保証"]} for i in range(5)],
@@ -86,6 +92,10 @@ def research(youtube=45, chiebukuro=42):
     }
 
 
+SITS = [{"who": "保証を重視して買いたい人", "wants": "どこで買えば保証が付くか"}, {"who": "できるだけ安く買いたい人", "wants": "一番安い店はどこか"},
+        {"who": "すぐに使い始めたい人", "wants": "何日で届くか"}]
+SIT_Q = ["【状況】" + x["who"] + "：" + x["wants"] for x in SITS]
+VOICES = [{"url": f"https://blog{i}.example.net/kenon", "source": "個人ブログ", "finding": "届くまで3日ほどかかった"} for i in range(5)]
 QUESTIONS = ["ケノンはどこで買うのが安いか", "ケノンの保証は何年か", "ケノンは本当に効果があるか", "ケノンが壊れたらどうなるか", "ケノンの偽物を買わない方法"]
 LSI = ["ケノン 価格", "ケノン 保証", "ケノン 公式ショップ", "ケノン 69,800円", "ケノン 3年", "ケノン お得", "ケノン まとめ", "ケノン 買う"]
 CONDS = ["公式の保証を受けたい", "できるだけ安く買いたい", "すぐに届けてほしい"]
@@ -95,7 +105,7 @@ META = {"is_template": False, "title": "ケノンの口コミは本当？買う�
         "description": "ケノンの口コミを調べ、公式ショップの価格69,800円と3年保証、買う前に確認したい点をまとめました。どこで買うのが一番お得かも分かります。",
         "lead_answers": ["公式ショップ", "一番お得"], "lsi_skip": {},
         "originals_used": [{"text": "上位記事にない情報1", "quote": "ケノンは公式ショップで買うのが一番お得です。"}, {"text": "上位記事にない情報2", "quote": "ケノンの価格は公式ショップで69,800円です。"}],
-        "strong_claims": [], "spinoffs": [], "coverage": [{"q": q, "heading": "ケノンの価格", "quote": "ケノンの価格は公式ショップで69,800円です。"} for q in QUESTIONS + PAA + aj.required_topics("ケノン 口コミ") + COND_Q]}
+        "strong_claims": [], "spinoffs": [], "coverage": [{"q": q, "heading": "ケノンの価格", "quote": "ケノンの価格は公式ショップで69,800円です。"} for q in QUESTIONS + PAA + aj.required_topics("ケノン 口コミ") + COND_Q + SIT_Q]}
 WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "status": "draft", "featured_media": 55, "categories": ["美容家電"], "slug": "kenon-kuchikomi",
       "internal_links_shortfall": "関連する記事がまだないサイト",
       "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 2}}
@@ -184,7 +194,8 @@ class Job:
 
     def do_inspect(self, run_id="checker-1", **over):
         data = {"is_template": False, "run_id": run_id, "article_sha256": hashlib.sha256((self.dir / "article_final.html").read_bytes()).hexdigest(),
-                "checks": {k: {"result": "pass", "note": "実際に開いて確かめた"} for k in aj.INSPECTION_CHECKS}, "verdict": "pass"}
+                "checks": {k: {"result": "pass", "note": "実際に開いて確かめた"} for k in aj.INSPECTION_CHECKS}, "verdict": "pass",
+                "walkthrough": [{"who": x["who"], "quote": "ケノンの価格は公式ショップで69,800円です。", "unclear": ""} for x in SITS]}
         data.update(over)
         self.put("inspection.json", data)
 
@@ -625,7 +636,7 @@ class ArticleJobTests(unittest.TestCase):
             (META, DRAFT.replace('<div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div>', ""), "よくある質問が3問未満です"),
             (dict(META, coverage=[dict(c, quote="本文にない作り話の一文です") if c["q"] == QUESTIONS[0] else c for c in META["coverage"]]), None, "見出しを当てはめるだけでは通りません"),
             (META, DRAFT + '<p><a href="https://shop.example.com/review/574550.html">購入した人の例</a></p>', "レビューへのリンクが本文にあります"),
-            (META, DRAFT.replace("69,800円です。</p>\n<!-- /wp:paragraph -->\n<!-- wp:heading -->", "69,800円です。購入確認済みの例もあります。</p>\n<!-- /wp:paragraph -->\n<!-- wp:heading -->", 1), "出どころが分かる形で本文に書いています"),
+            (META, DRAFT.replace("価格は公式ショップで69,800円です。</p>", "価格は公式ショップで69,800円です。購入確認済みの例もあります。</p>", 1), "出どころが分かる形で本文に書いています"),
             (dict(META, category="未分類"), None, "未分類のままにしない"),
             (META, DRAFT + '<p><a href="https://review.rakuten.co.jp/item/1/1/">購入者のレビュー</a></p>', "レビューへのリンクが本文にあります"),
         )
@@ -732,7 +743,7 @@ class ArticleJobTests(unittest.TestCase):
         self.assertIn("LSIが3件・PAAが3件です", out)
         self.assertIn("originals が0件です", out)
         why = {"reason": "検索結果に関連語の表示がなかった", "tried": ["Googleの検索結果を開いた", "サジェストを確かめた"]}
-        j.put("research.json", dict(data, lsi=LSI[:3], hints_shortfall=why, originals=[], originals_shortfall=why))
+        j.put("research.json", dict(data, lsi=LSI[:3], hints_shortfall=why, originals=[], originals_shortfall=why, other_voices=VOICES))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("LSI 3件・PAA 3件（目標 LSI 8件・PAA 3件）", out)
@@ -740,7 +751,7 @@ class ArticleJobTests(unittest.TestCase):
         k = Job(self, supervise="on")
         k.through("write")
         seeded = json.loads((k.dir / "meta.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(seeded["coverage"]), 5 + 3 + 5 + 3)
+        self.assertEqual(len(seeded["coverage"]), 5 + 3 + 5 + 3 + 3)  # 疑問5・PAA3・必須の話題5・条件3・読者の状況3
         self.assertIn("【必須】悪い口コミから分かること", [c["q"] for c in seeded["coverage"]])
         k.do_write()
         k.put("research.json", dict(research(), lsi=LSI + ["ケノン 返品"]))
@@ -1147,6 +1158,93 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
         self.assertIn("structure", [q["id"] for q in rev["questions"]])
+
+    def test_research_records_reader_situations_and_what_top_results_have(self):
+        j = Job(self)
+        brief = j.out
+        for text in ("検索する人の状況（situations）", "上位と下位の差（serp_diff）", "other_voices に5件以上書く"):
+            self.assertIn(text, brief)
+        data = research()
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        j.put("research.json", dict(data, situations=SITS[:2], serp_diff={"top_have": ["価格の表"], "lower_lack": [], "takeaway": ""}))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("situations に、検索する人の状況を3つ以上書いてください", out)
+        self.assertIn("serp_diff に、検索結果の1〜2ページ目を見比べた結果を書いてください", out)
+        j.put("research.json", data)
+        self.assertEqual(j.submit()[0], 0)
+        self.assertEqual(j.job["passes"][0]["summary"]["situations"], 3)
+
+    def test_thin_voice_research_must_look_elsewhere_before_moving_on(self):
+        j = Job(self)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        why = {"reason": "解約の動画は見つからなかった", "tried": ["YouTubeで検索した", "Googleの動画検索でも探した"], "searches": SEARCHES(3)}
+        data = research(youtube=3)
+        data["youtube"]["shortfall"] = why
+        j.put("research.json", dict(data, other_voices=[]))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("YouTubeが目標に届いていません。理由を書いて終わりにせず", out)
+        self.assertIn("other_voices に5件以上", out)
+        # YouTube・知恵袋のURLは「ほかの場所」に数えない
+        j.put("research.json", dict(data, other_voices=[{"url": f"https://www.youtube.com/watch?v=x{i:010d}", "source": "YouTube", "finding": "電話は10分ほど待った"} for i in range(5)]))
+        self.assertIn("今は0件", j.submit()[1])
+        j.put("research.json", dict(data, other_voices=[], other_voices_shortfall={"reason": "新しい商品で、利用者の声がまだ出ていない", "tried": ["Xで検索した", "Googleでブログを探した"],
+                                                                                "searches": [{"query": "ケノン 体験談", "found": 0}, {"query": "ケノン ブログ", "found": 1}, {"query": "ケノン X", "found": 0}]}))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("ほかの場所の声 0件（目標5件。検索した語3個）", out)
+        # 上位記事にない情報が足りないときも同じ
+        j2 = Job(self)
+        j2.put("research_db.md", DB)
+        j2.put("conclusion.md", CONCLUSION)
+        short = {"reason": "公式にない情報が見つからなかった", "tried": ["知恵袋を読んだ"]}
+        j2.put("research.json", dict(research(), originals=[], originals_shortfall=short))
+        self.assertIn("上位記事にない情報が目標に届いていません", j2.submit()[1])
+        j2.put("research.json", dict(research(), originals=[], originals_shortfall=short, other_voices=VOICES))
+        code, out = j2.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("上位記事にない情報の不足を、ほかの場所の声5件で補った", out)
+
+    def test_article_answers_each_reader_situation_and_inspector_walks_through_them(self):
+        self.assertEqual([q for q in aj.coverage_asks({"keyword": "ケノン 口コミ"}, Path("/nonexistent")) if q.startswith("【状況】")], [])
+        j = Job(self)
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("読者の状況に答える：リサーチの situations", "状況別の早見表（状況｜やること｜期限・費用）", "検索上位が評価されている点（research.json の serp_diff）"):
+            self.assertIn(text, brief)
+        j.do_write()
+        j.put("meta.json", dict(META, coverage=[c for c in META["coverage"] if c["q"] != SIT_Q[0]]))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn(SIT_Q[0][:20], out)
+        j.put("meta.json", dict(META, coverage=[dict(c, skip_reason="この記事では扱わない", heading="", quote="") if c["q"] == SIT_Q[0] else c for c in META["coverage"]]))
+        self.assertEqual(j.submit()[0], 1)  # 読者の状況は、理由を書いても省けない
+        j.put("meta.json", META)
+        j.put("article.html", re.sub(r"<!-- wp:table -->.*?<!-- /wp:table -->\n", "", DRAFT, flags=re.S))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("状況別の早見表がありません", out)
+        j.put("article.html", DRAFT)
+        self.assertEqual(j.submit()[0], 0)
+        for name in ("finish", "images", "draft"):
+            getattr(j, "do_" + name)()
+            self.assertEqual(j.submit()[0], 0, name)
+        template = json.loads((j.dir / "inspection.json").read_text(encoding="utf-8"))
+        self.assertEqual([w["who"] for w in template["walkthrough"]], [s["who"] for s in SITS])
+        j.do_inspect(walkthrough=[])
+        code, out = j.submit("checker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("その人になったつもりで記事を読み、次の行動が分かる一文を", out)
+        walk = [{"who": s["who"], "quote": "ケノンの価格は公式ショップで69,800円です。", "unclear": ""} for s in SITS]
+        j.do_inspect(walkthrough=[dict(walk[0], unclear="いつ届くかが分からない")] + walk[1:])
+        code, out = j.submit("checker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("まだ分からないこと（いつ届くかが分からない）が残っています", out)
+        j.do_inspect(walkthrough=walk)
+        self.assertEqual(j.submit("checker-1")[0], 0)
 
     def test_three_failures_point_to_hold_instead_of_lowering_the_bar(self):
         j = Job(self)
