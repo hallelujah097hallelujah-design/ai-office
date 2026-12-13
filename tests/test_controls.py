@@ -220,6 +220,8 @@ class TemplateTests(unittest.TestCase):
                              ("rules/article-production.md", "1文だけの段落は45%以下、「〜しましょう」「〜してください」で終わる文は10%以下"),
                              ("rules/article-production.md", "`--reuse-research` を足すと、前回のリサーチを引き継いで執筆から始まる"),
                              ("rules/scope-and-priority.md", "文体見本を登録して"),
+                             ("rules/article-production.md", "確かめた公式ページのURLと一緒に `not_in_official` に記録する（記録がなければ執筆は不合格）"),
+                             ("rules/article-production.md", "長い正式名称は導入文で書けば足り、本文で4回を超えると執筆は不合格にする"),
                              ("rules/article-production.md", "どの見出しも、直下200字以内にその見出しの結論を書き"),
                              ("sources/article-skills/yamaken-seo-writing/references/structure.md", "**見出しの直下200字以内に、その見出しの結論を書く**"),
                              ("rules/article-production.md", "本文は状況ごとに「何をすればよいか・いつまでか・いくらかかるか」を言い切る（理由を書いても省けない）"),

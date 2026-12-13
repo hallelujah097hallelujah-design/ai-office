@@ -1285,6 +1285,69 @@ class ArticleJobTests(unittest.TestCase):
         rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
         self.assertIn("目次（H2とH3の一覧）だけを読んで", next(q["q"] for q in rev["questions"] if q["id"] == "toc"))
 
+    def test_long_official_name_is_not_repeated_and_not_in_official_claims_are_backed(self):
+        long_name = "ケノン 家庭用光美容器〈正規品〉"
+        para = "<p>ケノン家庭用光美容器〈正規品〉は公式ショップで買えます。</p>"
+        official = {"https://example.com/official"}
+        errors = aj.name_and_official_check(para * 5, [long_name], "ケノン 口コミ", {}, official)
+        self.assertTrue(any("長い正式名称「ケノン家庭用光美容器〈正規品〉」が本文に5回あります（4回まで）" in e and "呼び名「ケノン」" in e for e in errors), errors)
+        self.assertEqual(aj.name_and_official_check(para * 4, [long_name], "ケノン 口コミ", {}, official), [])
+        self.assertEqual(aj.name_and_official_check(para * 9, [long_name], "kenon 口コミ", {}, official), [])  # 呼び名が正式名称に含まれないときは数えない
+        claim = "<p>ケノンの保証の延長は公式に書かれていません。電話で申し込む方法は公式の案内にあります。</p>"
+        errors = aj.name_and_official_check(claim, ["ケノン"], "ケノン 口コミ", {}, official)
+        self.assertTrue(any("「公式に書かれていない」と書いた文のうち、確かめた記録のないものが1個あります" in e for e in errors), errors)
+        note = {"not_in_official": [{"quote": "ケノンの保証の延長は公式に書かれていません。", "checked": ["https://example.com/official"]}]}
+        self.assertEqual(aj.name_and_official_check(claim, ["ケノン"], "ケノン 口コミ", note, official), [])
+        two = official | {"https://example.com/terms"}
+        self.assertTrue(aj.name_and_official_check(claim, ["ケノン"], "ケノン 口コミ", note, two))  # 公式ページが2つ以上あれば、2つ確かめる
+        self.assertTrue(aj.name_and_official_check(claim, ["ケノン"], "ケノン 口コミ", {"not_in_official": [dict(note["not_in_official"][0], checked=["https://blog.example.net/x"])]}, official))
+        # 上司が同じ公式ページを開いて確かめる。書かれていたら差し戻す
+        j = Job(self, supervise="on")
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("「公式に書かれていません」「案内されていません」と書く前に、公式ページ", "検索する人の呼び名（キーワードの名前）でよい", "このキーワードの目的と違う質問"):
+            self.assertIn(text, brief)
+        j.do_write()
+        cut = DRAFT.rindex("<!-- wp:heading")
+        j.put("article.html", DRAFT[:cut] + "<!-- wp:paragraph -->\n" + claim + "\n<!-- /wp:paragraph -->\n" + DRAFT[cut:])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("確かめた記録のないものが1個あります", out)
+        j.put("meta.json", dict(META, **note))
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
+        item = next(i for i in rev["items"] if i.get("absent"))
+        self.assertEqual((item["kind"], item["url"]), ("公式にないことの確認", "https://example.com/official"))
+        rev = j.review("write")
+        self.assertIn("found（その内容が公式ページに書かれていたか。true／false）", j.submit("boss-1", "maker-1")[1])
+        for i in rev["items"]:
+            if i.get("absent"):
+                i.update(opened=True, found=True, seen="保証の延長は申し込みから30日以内、と書かれていた")
+        j.put("reviews/write.json", rev)
+        self.assertIn("公式ページに書かれていた（本文の「書かれていません」が誤り）", j.submit("boss-1", "maker-1")[1])
+        self.assertEqual(j.job["stage"], "write")
+        for i in rev["items"]:
+            if i.get("absent"):
+                i.update(found=False, seen="保証の説明は3年の保証だけで、延長の記述はなかった")
+        j.put("reviews/write.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+
+    def test_boss_repeats_the_search_when_voices_from_other_places_are_missing(self):
+        j = Job(self, supervise="on")
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        data = research(youtube=3)
+        data["youtube"]["shortfall"] = {"reason": "解約の動画は見つからなかった", "tried": ["YouTubeで検索した", "Googleの動画検索でも探した"], "searches": SEARCHES(3)}
+        j.put("research.json", dict(data, other_voices=[], other_voices_shortfall={"reason": "新しい商品で、利用者の声がまだ出ていない", "tried": ["Xで検索した", "Googleでブログを探した"],
+                                                                                "searches": [{"query": "ケノン 体験談", "found": 0}, {"query": "ケノン ブログ", "found": 1}, {"query": "ケノン X", "found": 0}]}))
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "research.json").read_text(encoding="utf-8"))
+        item = next(i for i in rev["items"] if i["kind"] == "不足の確認（ほかの場所の声）")
+        self.assertEqual((item["query"], item["listed"]), ("ケノン 体験談", 0))
+        self.assertTrue(item["url"].startswith("https://www.google.com/search?q="))
+
     def test_three_failures_point_to_hold_instead_of_lowering_the_bar(self):
         j = Job(self)
         for _ in range(3):

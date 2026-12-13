@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-13d"
+BUILD = "2026-12-13e"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -155,6 +155,34 @@ def prose_check(html, names, kind=""):
         errors.append(f"調べきれなかったことを本文に書いています（{len(hedge)}か所）。「確認できません」「判断できません」で終えず、公式に書かれていないなら「公式には書かれていません」と言い切り、"
                       f"読者が次に取る行動を書いてください。調査の限界や根拠の範囲は、本文ではなく作業票の不足欄に書きます。例：{show(hedge)}")
     return errors, stats
+
+
+NOT_WRITTEN = re.compile(r"公式[^。]{0,16}(書かれて|記載されて|案内されて|載って)いません|公式[^。]{0,16}(記載|案内)(が|は)ありません")
+
+
+def name_and_official_check(html, names, keyword, meta, official_urls):
+    """長い正式名称の繰り返しと、「公式に書かれていない」という断言の裏づけを確かめる。"""
+    errors = []
+    text = strip_tags(html)
+    alias = keyword.split()[0] if keyword.split() else ""
+    for name in dict.fromkeys(norm(text_of(n)) for n in names):
+        if alias and alias in name and len(name) >= len(alias) + 6 and text.count(name) > 4:
+            errors.append(f"長い正式名称「{name}」が本文に{text.count(name)}回あります（4回まで）。導入文と、最初に説明する所で書けば足ります。"
+                          f"見出しの直下は、検索する人の呼び名「{alias}」で書いてください。長い名前を毎回はさむと、結論が後ろへ押されて読みにくくなります")
+    claims = [x + "。" for x in text.split("。") if NOT_WRITTEN.search(x + "。")]
+    notes = [n for n in rows((meta or {}).get("not_in_official")) if len(norm(text_of(n.get("quote")))) >= 8]
+    need = min(2, len(official_urls))
+    loose = []
+    for c in claims:
+        hit = next((n for n in notes if norm(text_of(n["quote"])).rstrip("。") in c), None)
+        seen = {text_of(u).split("#")[0].rstrip("/") for u in (hit or {}).get("checked", []) if is_url(u)} & official_urls if hit and isinstance(hit.get("checked"), list) else set()
+        if not hit or len(seen) < need:
+            loose.append(c)
+    if loose:
+        errors.append(f"「公式に書かれていない」と書いた文のうち、確かめた記録のないものが{len(loose)}個あります（{'／'.join('「' + c[-30:] + '」' for c in loose[:3])}）。"
+                      f"書く前に公式ページを開いて探し、meta.json の not_in_official に、その文（quote）と、確かめた公式ページのURL（checked。リサーチの official にあるページを{need}つ以上）を書いてください。"
+                      "公式に書かれていることを「書かれていない」と書くと、誤った記事になります")
+    return errors
 
 
 # 見出しの文に答えが入っているかを見る手がかり（数字、「〜は〜」「〜なら〜」、区切りの記号、言い切りの語）
@@ -1078,6 +1106,8 @@ def check_write(job, d, run_id=None):
             errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
             found, noted, _ = structure_check(html, meta)
             errors += found + heading_answers(html)
+            official_urls = {text_of(o.get("url")).split("#")[0].rstrip("/") for o in research_rows(d, "official") if is_url(o.get("url"))}
+            errors += name_and_official_check(html, names, job["keyword"], meta, official_urls)
             flags += noted
             starts = [m.start() for m in re.finditer(r"<h2\b", html, flags=re.I)]
             if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
@@ -1109,7 +1139,7 @@ def check_write(job, d, run_id=None):
             desc = text_of(meta.get("description"))
             if not 60 <= len(desc) <= 130 or tokens[0] not in desc:
                 errors.append(f"meta.json の description（検索結果に出る説明文）を、60〜130字で、キーワードと答えを入れて書いてください（いま{len(desc)}字）")
-        run_check(SKILLS / "yamaken-seo-writing/scripts/check_article.py", ["--file", str(article), "--names", ",".join(names)],
+        run_check(SKILLS / "yamaken-seo-writing/scripts/check_article.py", ["--file", str(article), "--names", ",".join(names + job["keyword"].split()[:1])],
                   d / "checks" / "check_article.json", errors, "本文チェック")
     fc = read_json(d / "facts_check.json", errors, "事実の照合表")
     used = 0
@@ -1146,7 +1176,7 @@ def check_finish(job, d, run_id=None):
         errors.append("article_finished.html（装飾済みの本文）がありません")
     else:
         html = fin.read_text(encoding="utf-8", errors="replace")
-        args = ["--file", str(fin), "--names", ",".join(names)] + (["--requests", str(req)] if req.is_file() else [])
+        args = ["--file", str(fin), "--names", ",".join(names + job["keyword"].split()[:1])] + (["--requests", str(req)] if req.is_file() else [])
         run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
         if len(DECORATION.findall(html)) < 3:
             errors.append("文字の装飾がほとんどありません。読み飛ばしても大事な所が分かるように、結論・数字・期限・注意点へ、太字・赤太字・黄色マーカーを使ってください（使うのはこの3種類だけ。付けすぎない）")
@@ -1447,6 +1477,13 @@ def review_plan(job, d, stage, basis):
                 said = f"関係のある結果 {n}件" if isinstance(n, int) else f"開けなかった（{text_of(hit.get('blocked'))}）"
                 add(f"不足の確認（{label}）", url=SEARCH_URL[key] + quote(q), query=q, listed=listed, claim=f"「{q}」で検索：{said}／一覧 {listed}件",
                     opened=None, seen="", found=None, match=None)
+        why = r.get("other_voices_shortfall") if isinstance(r.get("other_voices_shortfall"), dict) else {}
+        tried = [x for x in rows(why.get("searches")) if text_of(x.get("query")) and isinstance(x.get("found"), int) and not isinstance(x.get("found"), bool)]
+        voices = {text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(r.get("other_voices")) if is_url(x.get("url")) and len(text_of(x.get("finding"))) >= 8}
+        if tried and len(voices) < 5:
+            q = text_of(tried[0]["query"])
+            add("不足の確認（ほかの場所の声）", url="https://www.google.com/search?q=" + quote(q), query=q, listed=len(voices),
+                claim=f"「{q}」で検索：関係のある声 {tried[0]['found']}件／ほかの場所の声 {len(voices)}件", opened=None, seen="", found=None, match=None)
     elif stage == "write":
         facts, _ = load_facts(d)
         pool = [row for row in rows(load("facts_check.json").get("rows")) if text_of(row.get("fact_id")) in facts]
@@ -1455,13 +1492,17 @@ def review_plan(job, d, stage, basis):
             add("本文と事実表", fact_id=fid, fact=text_of(facts[fid].get("text")), claim=text_of(row.get("claim")), quote="", match=None)
         for q in pick(job, stage + "paa", basis, research_list(d, "paa"), 2):
             add("PAAへの答え", question=q, quote="", match=None)
+        notes = [n for n in rows(load("meta.json").get("not_in_official")) if len(norm(text_of(n.get("quote")))) >= 8 and isinstance(n.get("checked"), list) and any(is_url(u) for u in n["checked"])]
+        for n in pick(job, stage + "absent", basis, notes, 2):
+            add("公式にないことの確認", url=next(text_of(u) for u in n["checked"] if is_url(u)), absent=True,
+                claim=f"本文：{text_of(n['quote'])[:60]}。上司がこの公式ページを開いて探す。書かれていたら found を true にして差し戻す", opened=None, found=None, seen="")
         questions = [
             {"id": "lead", "q": "導入文（最初のH2より前）に、検索した人が知りたい結論が書かれているか", "answer": None, "quote": ""},
             {"id": "original", "q": "検索上位の記事の言い換えだけになっていないか（上位記事にない情報が、導入文か見出しの近くの目立つ位置で使われているか）", "answer": None, "note": ""},
             {"id": "prose", "q": "声に出して読むつもりで最後まで通読し、人が書いた文章として自然か（1文ごとのぶつ切り、同じ言い回しの繰り返し、毎回商品名で始まる段落がなく、段落の中で話がつながっている。"
                                  + ("文体見本と読み比べる：" + "、".join(voice_samples(d.parent)[:3]) if voice_samples(d.parent) else "説明書の箇条書きを読み上げたような文章は差し戻す") + "）", "answer": None, "note": ""},
             {"id": "decide", "q": "公式に書いてあることを「電話で聞きましょう」「相談しましょう」と読者に任せていないか。読者の状況ごとに、何をすればよいか・いくらかかるかを、記事が言い切っているか", "answer": None, "note": ""},
-            {"id": "relevance", "q": "検索した人の疑問に答えない段落（調べた細かい事例の寄せ集め、調査の限界や根拠の説明）が残っていないか", "answer": None, "note": ""},
+            {"id": "relevance", "q": "検索した人の疑問に答えない段落（調べた細かい事例の寄せ集め、調査の限界や根拠の説明）や、検索の目的と違う「よくある質問」が残っていないか。長い正式名称を毎回はさんだ、くどい文になっていないか", "answer": None, "note": ""},
             {"id": "official", "q": "公式の案内（日付の例・締め切り・金額）を、記事の側で計算し直したり言い換えたりして、公式と違う内容にしていないか", "answer": None, "note": ""},
             {"id": "covered", "q": "coverage の【必須】【条件】に書かれた一文が、本当にその問いの答えになっているか（見出しを当てはめただけになっていないか）", "answer": None, "note": ""},
             {"id": "conditions", "q": "適用される条件・例外・対象外になる場合・向いていない人が書かれていて、読んだ人が自分に当てはまるかを判断できるか", "answer": None, "note": ""},
@@ -1540,6 +1581,12 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
         i, label = got.get(want["id"], {}), f"{want['id']}（{want['kind']}）"
         if any(i.get(k) != v for k, v in want.items() if k not in fixed):
             errors.append(f"{label}：確かめる対象が書き換えられています。表示された項目のまま記入してください")
+            continue
+        if want.get("absent"):
+            if not isinstance(i.get("opened"), bool) or not isinstance(i.get("found"), bool) or len(text_of(i.get("seen"))) < 8:
+                incomplete.append(f"{label}：opened（公式ページを開けたか）、found（その内容が公式ページに書かれていたか。true／false）、seen（ページで実際に見えた、関係する記述）を書いてください")
+            elif i["found"]:
+                bad.append(f"{label}：公式ページに書かれていた（本文の「書かれていません」が誤り）")
             continue
         if want.get("noshot"):
             if not isinstance(i.get("opened"), bool) or not isinstance(i.get("captured"), bool) or len(text_of(i.get("seen"))) < 8:
@@ -1694,13 +1741,14 @@ def seed(job, d, stage):
     elif stage == "write":
         put("meta.json", {"is_template": True, "title": "", "title_candidates": ["", "", ""], "title_reason": "", "slug": "", "category": "",
                           "lead_answers": ["", ""], "description": "", "lsi_skip": {}, "originals_used": [{"text": "", "quote": ""}],
-                          "strong_claims": [{"phrase": "", "fact_id": "", "reason": ""}], "spinoffs": [],
+                          "strong_claims": [{"phrase": "", "fact_id": "", "reason": ""}], "spinoffs": [], "not_in_official": [{"quote": "", "checked": []}],
                           "coverage": [{"q": q, "heading": "", "quote": "", "skip_reason": ""} for q in coverage_asks(job, d)],
                           "_書き方": {"lead_answers": "検索した人が一番知りたい答えの語（連絡先・受付時間・締め切り・費用・縛りの有無など）。導入文にそのまま入れる",
                                      "coverage": "読者の疑問・PAAの質問・【必須】の話題・【条件】ごとに、答えている見出しの文（H2かH3をそのまま）と、答えになっている本文の一文（quote）。扱わないものは skip_reason に理由",
                                      "lsi_skip": "本文で触れないLSIの語と、その理由", "originals_used": "上位記事にない情報と、それを書いた本文の一文",
                                      "description": "検索結果に出る説明文。60〜130字",
                                      "strong_claims": "本文で使った強い言い方（絶対・必ず・最安値など）ごとに、根拠になる事実のIDか、断定ではない理由",
+                                     "not_in_official": "本文に「公式に書かれていません」「案内されていません」と書いた文ごとに、その文（quote）と、開いて確かめた公式ページのURL（checked。2つ以上）。上司が同じページを開いて確かめる",
                                      "spinoffs": "この記事では扱いきれず、別の記事にしたほうがよい疑問のキーワード。ノルマ表に自動で足される"}})
         put("facts_check.json", {"is_template": True, "rows": [{"claim": "本文に書いた数字・条件・固有名詞・URL", "fact_id": "F1", "match": False}]})
     elif stage == "images":
@@ -1873,6 +1921,9 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・公式に書いてあることは、記事で言い切る。「電話で聞きましょう」「相談しましょう」と読者に任せるのは、公式に書かれていないことだけにし、何を聞けばよいかを具体的に書く（全体で2文、または文の5%まで）。
   ・調べきれなかったことを、本文に「確認できません」「判断できません」「本記事の根拠に含めていません」と書かない。公式に書かれていないなら「公式には書かれていません」と言い切り、読者が次に取る行動を書く。
   ・調べたことを全部は書かない。検索した人の疑問に答えない細かい事例は削る。
+  ・「公式に書かれていません」「案内されていません」と書く前に、公式ページ（リサーチの official）を開いて探す。書いた文は meta.json の not_in_official に、確かめたページのURLと一緒に記録する。上司が同じページを開いて確かめる。
+  ・見出しの直下の1文目には商品名を入れるが、検索する人の呼び名（キーワードの名前）でよい。〈医薬部外品〉などの付記がついた長い正式名称は、導入文で1回書けば足りる（本文で4回まで）。
+  ・PAA（他の人はこちらも質問）のうち、このキーワードの目的と違う質問（解約の記事での「効果は？」「口コミは？」など）は、よくある質問に入れない。coverage の skip_reason に「検索の目的と違う」と書き、別の記事のキーワード（spinoffs）に回す。
   ・書き終えたら、声に出して読むつもりで通読し、引っかかる所を直してから提出する。""" + ("\n  ・文体見本（本人が読みやすいと選んだ文章）を先に読み、同じリズムで書く。内容や言い回しは写さない：\n    " + "\n    ".join(voices) if voices else "") + """
 
 この記事で守ること

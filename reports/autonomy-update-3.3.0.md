@@ -34,7 +34,7 @@
 
 | 確認 | 結果 |
 |---|---|
-| `python3 -B -m unittest discover -s tests -p 'test_*.py'` | 121件すべて合格（既存48件、追加73件。うち作業票55件） |
+| `python3 -B -m unittest discover -s tests -p 'test_*.py'` | 123件すべて合格（既存48件、追加75件。うち作業票57件） |
 | `node --test tests/pixel-state.test.mjs` | 10件すべて合格。共通UIの7ファイルは変更していない |
 | `scripts/prepare_office.py install` / `verify` | 一致 |
 | `scripts/build_release.py --version 3.3.0` | 95ファイルの版一覧と生徒向けZIPを生成 |
