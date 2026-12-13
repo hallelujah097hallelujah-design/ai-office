@@ -1108,6 +1108,46 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(j.job["stage"], "draft")
 
+    def test_headings_use_h2_for_big_questions_and_h3_for_their_parts(self):
+        def h2(text, h3s=(), chars=60):
+            body = f"<h2>{text}</h2><p>ケノンの{text}は、次のとおりです。{'あ' * chars}。</p>"
+            return body + "".join(f"<h3>{x}</h3><p>ケノンの{x}は、次のとおりです。条件は公式の案内どおりです。</p>" for x in h3s)
+        flat = "".join(h2(f"話題{i}") for i in range(6)) + h2("まとめ")
+        errors, flags, stats = aj.structure_check(flat)
+        self.assertEqual(stats, {"h2": 7, "h3": 0})
+        self.assertTrue(any("H3が1つもなく、H2が6個（まとめ・よくある質問を除く）並んでいます" in e for e in errors), errors)
+        # よくある質問の中だけにH3があっても、本文が横並びなら通らない
+        faq = "".join(h2(f"話題{i}") for i in range(5)) + h2("よくある質問", ["質問1", "質問2"]) + h2("まとめ")
+        self.assertTrue(any("H3が1つもなく、H2が5個" in e for e in aj.structure_check(faq)[0]))
+        # 短い記事（H2が4個まで）は、H3なしでも通る
+        self.assertEqual(aj.structure_check("".join(h2(f"話題{i}") for i in range(4)) + h2("まとめ"))[0], [])
+        grouped = h2("解約方法", ["電話番号", "伝えること"]) + h2("確認すること", ["締切", "回数", "返送"]) + h2("解約できないとき", ["つながらない", "発送済み"]) + h2("まとめ")
+        self.assertEqual(aj.structure_check(grouped)[0::2], ([], {"h2": 4, "h3": 7}))
+        self.assertTrue(any("H3が1つだけのH2が1個あります（解約方法）" in e for e in aj.structure_check(h2("解約方法", ["電話番号"]) + h2("まとめ"))[0]))
+        self.assertTrue(any("本文が800字を超えるのにH3で区切っていないH2が1個" in e for e in aj.structure_check(h2("解約方法", chars=820) + h2("まとめ"))[0]))
+        self.assertEqual(aj.structure_check(h2("解約方法", ["電話番号", "伝えること"], chars=820) + h2("まとめ"))[0], [])
+        deep = grouped + "<h4>細かい見出し</h4><p>本文</p>"
+        self.assertTrue(any("H4以降の見出しが1個あります（細かい見出し）" in e for e in aj.structure_check(deep)[0]))
+        errors, flags, _ = aj.structure_check(deep, {"h4_reason": "公式の規約の条番号をそのまま示すため"})
+        self.assertEqual((errors, len(flags)), ([], 1))
+        # 作業票の執筆の検査で止まり、H3にまとめると通る
+        j = Job(self, supervise="on")
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("見出しの階層：H2は、検索した人の大きな質問だけにする", "H4以降は作らない", "H2かH3の見出しにして答える"):
+            self.assertIn(text, brief)
+        j.do_write()
+        cut = DRAFT.rindex("<!-- wp:heading") if "<!-- wp:heading" in DRAFT else DRAFT.rindex("<h2")  # 最後のH2（まとめ）の前に足す
+        j.put("article.html", DRAFT[:cut] + "".join(h2(f"話題{i}") for i in range(5)) + DRAFT[cut:])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("H3が1つもなく、H2が", out)
+        j.put("article.html", DRAFT[:cut] + h2("解約できないとき", ["つながらない", "発送済み"]) + DRAFT[cut:])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
+        self.assertIn("structure", [q["id"] for q in rev["questions"]])
+
     def test_three_failures_point_to_hold_instead_of_lowering_the_bar(self):
         j = Job(self)
         for _ in range(3):

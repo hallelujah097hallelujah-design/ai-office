@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-13a"
+BUILD = "2026-12-13b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -155,6 +155,42 @@ def prose_check(html, names, kind=""):
         errors.append(f"調べきれなかったことを本文に書いています（{len(hedge)}か所）。「確認できません」「判断できません」で終えず、公式に書かれていないなら「公式には書かれていません」と言い切り、"
                       f"読者が次に取る行動を書いてください。調査の限界や根拠の範囲は、本文ではなく作業票の不足欄に書きます。例：{show(hedge)}")
     return errors, stats
+
+
+def structure_check(html, meta=None):
+    """見出しの階層を確かめる。H2は検索した人の大きな質問、H3はその答えを分けたもの。H4以降は基本作らない。
+
+    見出しの数は決めない。見るのは、階層が使われているかどうかだけ。
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    heads = [(int(m.group(1)), strip_tags(m.group(2)), m.start(), m.end()) for m in re.finditer(r"<h([2-6])\b[^>]*>(.*?)</h\1>", html, flags=re.S | re.I)]
+    errors, flags = [], []
+    deep = [text for level, text, _, _ in heads if level >= 4]
+    if deep:
+        if len(text_of(meta.get("h4_reason"))) >= 8:
+            flags.append(f"H4以降の見出し {len(deep)}個（理由：{text_of(meta['h4_reason'])[:40]}）")
+        else:
+            errors.append(f"H4以降の見出しが{len(deep)}個あります（{'、'.join(t[:16] for t in deep[:3])}）。見出しはH2とH3だけにし、それより細かい区切りは太字・番号リスト・表で示してください。"
+                          "どうしても必要なときだけ、meta.json の h4_reason に理由を書けば進めます")
+    sections = []  # (H2の文, その下のH3の数, その下の段落の字数)
+    h2s = [h for h in heads if h[0] == 2]
+    for i, (_, text, _, end) in enumerate(h2s):
+        stop = h2s[i + 1][2] if i + 1 < len(h2s) else len(html)
+        inner = html[end:stop]
+        paragraphs = re.sub(r"<table\b.*?</table>|<ul\b.*?</ul>|<ol\b.*?</ol>|<dl\b.*?</dl>", "", inner, flags=re.S | re.I)
+        chars = sum(len(strip_tags(p)) for p in re.findall(r"<p\b[^>]*>(.*?)</p>", paragraphs, flags=re.S | re.I))
+        sections.append((text, len(re.findall(r"<h3\b", inner, flags=re.I)), chars))
+    lonely = [text for text, h3, _ in sections if h3 == 1]
+    if lonely:
+        errors.append(f"H3が1つだけのH2が{len(lonely)}個あります（{'、'.join(t[:18] for t in lonely[:3])}）。H3は、H2の答えを2つ以上に分けるときに使います。分けないなら、H3をやめて本文に書いてください")
+    main = [x for x in sections if not re.search(r"まとめ|よくある質問|FAQ|Q&A|Q＆A", x[0], flags=re.I)]  # まとめと、よくある質問は数えない
+    if len(main) >= 5 and not any(h3 for _, h3, _ in main):
+        errors.append(f"H3が1つもなく、H2が{len(main)}個（まとめ・よくある質問を除く）並んでいます。H2は検索した人の大きな質問だけにし、場合分け（購入先・支払い方法・状況ごと）、手順のまとまり、"
+                      "小さな疑問は、関係するH2の下のH3にまとめてください。条件の違いや小さな疑問を、H2で横に並べません")
+    long = [(text, chars) for text, h3, chars in sections if h3 == 0 and chars > 800]
+    if long:
+        errors.append(f"本文が800字を超えるのにH3で区切っていないH2が{len(long)}個あります（{'、'.join(f'{t[:16]}：{c}字' for t, c in long[:3])}）。話題の切れ目でH3を2つ以上入れてください")
+    return errors, flags, {"h2": len(h2s), "h3": sum(h3 for _, h3, _ in sections)}
 
 
 def voice_samples(base):
@@ -959,6 +995,9 @@ def check_write(job, d, run_id=None):
             except (OSError, ValueError):
                 kind = ""
             errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
+            found, noted, _ = structure_check(html, meta)
+            errors += found
+            flags += noted
             if REVIEW_WORDS.search(text):
                 errors.append("通販サイトのレビューを、出どころが分かる形で本文に書いています（「購入確認済み」「〇〇のレビュー」など）。レビューはリサーチにだけ使い、分かったことは出どころを書かずに事実として書きます")
             used = [x for x in rows(meta.get("originals_used")) if len(norm(text_of(x.get("quote")))) >= 8 and norm(text_of(x.get("quote"))) in text]
@@ -1007,6 +1046,7 @@ def check_write(job, d, run_id=None):
     prose = prose_check(html, names + job["keyword"].split()[:1])[1]
     if prose:
         summary["prose"] = prose
+    summary["h3"] = structure_check(html)[2]["h3"]
     return errors, flags, summary, files
 
 
@@ -1331,6 +1371,8 @@ def review_plan(job, d, stage, basis):
             {"id": "conditions", "q": "適用される条件・例外・対象外になる場合・向いていない人が書かれていて、読んだ人が自分に当てはまるかを判断できるか", "answer": None, "note": ""},
             {"id": "next_search", "q": "この記事を読んだ人が、まだ別に検索しないと分からないことが残っていないか（残っていれば差し戻す）", "answer": None, "note": ""},
             {"id": "title", "q": "タイトルに、キーワードと、知りたい答えの手がかり（連絡先・締め切り・費用・縛りの有無など）が入っているか", "answer": None, "note": ""},
+            {"id": "structure", "q": "H2が検索した人の大きな質問（柱）になっていて、場合分け・手順のまとまり・小さな疑問がその下のH3に入っているか。"
+                                     "条件の違いや小さな疑問をH2で横に並べていないか。H3を作るためだけのH3や、H4以降の見出しがないか", "answer": None, "note": ""},
             {"id": "headings", "q": "見出しが、検索する人の言葉で内容を表しているか（商標名を無理に頭へ付けた不自然な文や、命令のような文になっていないか）", "answer": None, "note": ""},
             {"id": "dead_end", "q": "「確認できない」「公式で確認」で終わる箇所や、互いに食い違う説明がなく、分からない点は読者が次に取る行動まで書いてあるか", "answer": None, "note": ""},
             {"id": "intent", "q": f"検索意図「{text_of(load('research.json').get('intent'))}」に、本文が答えているか", "answer": None, "note": ""}]
@@ -1725,7 +1767,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
     その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
-  ・見出しは、リサーチの reader_questions（読者の疑問）から作る。疑問ごとに、答えている見出しを meta.json の coverage に書く。
+  ・見出しの階層：H2は、検索した人の大きな質問だけにする（解約の記事なら、解約の方法／解約前に確認すること／注意点／解約できないとき、など）。
+    H2の答えが、場合分け（購入先・支払い方法・状況ごと）、手順のまとまり、関連する小さな疑問に分かれるときは、その下のH3にする。条件の違いや小さな疑問を、H2で横に並べない。
+    H3は2つ以上に分けるときだけ使う（1つなら本文に書く）。答えが1つで短いH2には、H3を作らない。H4以降は作らない（細かい区切りは太字・番号リスト・表）。見出しの数は決めない。
+  ・見出しは、リサーチの reader_questions（読者の疑問）から作る。大きな疑問はH2、その中の小さな疑問はH3にする。疑問ごとに、答えている見出しを meta.json の coverage に書く。
     最悪のケース（期限を過ぎた、連絡がつかない、引き止められた等）と、その解決策を必ず入れる。
   ・見出しは検索する人の言葉で書く。商標名を無理に頭へ付けない（商標名は、見出しの直下の文で使う）。
   ・「確認できませんでした」「公式サイトで確認してください」で終わらせない。分からない点は、読者が次に取る行動まで書く。
@@ -1734,7 +1779,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     PAAの質問は「よくある質問」として、テーマのFAQブロックで3問以上入れる（導入文と同じ内容の1問だけにしない）。
   ・公式の案内（日付の例、締め切り、金額）は、そのまま伝える。記事の側で計算し直して、公式と違うことを書かない。食い違って見えるときは、公式の例を紹介したうえで、安全な側の行動を1つだけ示す。
   ・解約や申し込みの記事では、電話や問い合わせで伝えること・用意するもの（会員情報など）と、聞かれること（理由を聞かれるか、引き止めがあるか）を書く。
-  ・meta.json の coverage にある【必須】の話題（このキーワードの種類で、検索する人が必ず知りたがること）を、見出しにして答える。
+  ・meta.json の coverage にある【必須】の話題（このキーワードの種類で、検索する人が必ず知りたがること）を、H2かH3の見出しにして答える（小さな話題は、関係するH2の下のH3にまとめる）。
   ・上位記事にない情報（originals）を、導入文か見出しの近くの目立つ位置で使い、originals_used に書く。上位記事の言い換えだけの記事にしない。
   ・手順は、番号つきの手順と、公式の画面のスクリーンショットで案内する前提で書く（文章だけにしない）。表や箇条書きで、ひと目で分かる形にする。
   ・タイトルは20〜45字でキーワードの語をすべて入れる。description（検索結果に出る説明文）を60〜130字で書く。

@@ -159,18 +159,21 @@
       "type": "uploaded_skill",
       "archive": "yamaken-seo-writing-v1.2.0.zip",
       "path": "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
-      "sha256": "31b6854c5c7113dfec8d17c2dd861e667ba496c09da035d7c328b961fc902aab",
+      "sha256": "76d07ec528c957808c5b918baf0be626cc2916f6c7ffc1afb1c8d5bea4d9b71d",
       "preservation": "modified",
       "original_sha256": "c6ee3448e97ee915ab5f9deae9487ee58f8b18e7395923be32d389d1bb91afeb",
       "modified_at": "2026-12-13",
-      "note": "本人の指示（文章をぶつ切りにしない、読者の代わりに判断する）に合わせて書き足した。元の文面は archive の版にある"
+      "note": "本人の指示（文章をぶつ切りにしない、読者の代わりに判断する、見出しの階層）に合わせて書き足した。元の文面は archive の版にある"
     },
     {
       "type": "uploaded_skill",
       "archive": "yamaken-seo-writing-v1.2.0.zip",
       "path": "sources/article-skills/yamaken-seo-writing/references/structure.md",
-      "sha256": "a27ac49094a4e2158031a258dbd992764c72c7eb9cd9b30b1fafe6bcbd67bb4b",
-      "preservation": "byte-identical"
+      "sha256": "333aec032cfbe345a6c9e76f7c99855e6f26d40e77cc5b057b90978fdff90658",
+      "preservation": "modified",
+      "original_sha256": "a27ac49094a4e2158031a258dbd992764c72c7eb9cd9b30b1fafe6bcbd67bb4b",
+      "modified_at": "2026-12-13",
+      "note": "本人の指示（文章をぶつ切りにしない、読者の代わりに判断する、見出しの階層）に合わせて書き足した。元の文面は archive の版にある"
     },
     {
       "type": "uploaded_skill",

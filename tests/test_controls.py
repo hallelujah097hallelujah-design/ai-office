@@ -220,6 +220,8 @@ class TemplateTests(unittest.TestCase):
                              ("rules/article-production.md", "1文だけの段落は45%以下、「〜しましょう」「〜してください」で終わる文は10%以下"),
                              ("rules/article-production.md", "`--reuse-research` を足すと、前回のリサーチを引き継いで執筆から始まる"),
                              ("rules/scope-and-priority.md", "文体見本を登録して"),
+                             ("rules/article-production.md", "H3が1つもないのにH2が5個以上（まとめ・よくある質問を除く）並ぶ記事、H3が1つだけのH2"),
+                             ("sources/article-skills/yamaken-seo-writing/references/structure.md", "**H2は、検索した人の大きな質問。H3は、その答えを分けたもの。H4以降は基本作らない。**"),
                              ("rules/knowledge-priority.md", "`sources/upload-manifest.json` に `modified` として、元のハッシュと一緒に記録している"),
                              ("rules/article-production.md", "読者に任せる文は、2文または全体の5%までにし"),
                              ("rules/article-production.md", "上司が公式ページを自分で開いて撮れるかを試し、撮れたら差し戻す"),
@@ -406,6 +408,7 @@ class SourceRecordTests(unittest.TestCase):
         modified = sorted(r["path"] for r in records if r["preservation"] == "modified")
         self.assertEqual(modified, ["sources/article-skills/yamaken-seo-writing/SKILL.md",
                                     "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
+                                    "sources/article-skills/yamaken-seo-writing/references/structure.md",
                                     "sources/article-skills/yamaken-seo-writing/references/writing.md"])
 
 

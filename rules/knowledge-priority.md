@@ -11,7 +11,7 @@
 - 記事：`sources/article-skills/`。research 1.2.1、writing 1.2.0、finish 1.3.0、image 1.0.0、pipeline 1.2.0。
 - 既存サイト構造：`sources/site-structure/site-structure-manual.md`。
 - Notionプロンプト：`sources/notion/index.json` でタイトル/ID別の配布ファイルと工程を引く。親ページの表示番号だけで対応させない。`rules/notion-routing.md` を読む。
-- 執筆（writing）は、本人の指示に合わせて3ファイル（`SKILL.md`、`references/writing.md`、`references/check_delivery.md`）を2026-12-13に書き足した。書き足したファイルは `sources/upload-manifest.json` に `modified` として、元のハッシュと一緒に記録している。
+- 執筆（writing）は、本人の指示に合わせて4ファイル（`SKILL.md`、`references/writing.md`、`references/structure.md`、`references/check_delivery.md`）を2026-12-13に書き足した。書き足したファイルは `sources/upload-manifest.json` に `modified` として、元のハッシュと一緒に記録している。
 - 元ファイルと照合する際は `sources/upload-manifest.json` を使う。Notion配布版は個人保存先を設定参照に置換したものとして記録し、原文完全一致と偽らない。
 
 ## 明示的な統合規定
