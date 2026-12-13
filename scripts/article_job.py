@@ -10,6 +10,7 @@
   status  作業票の状態とリサーチ件数を1行ずつ表示する（1日のまとめに使う）
   hold    進められない作業票を保留にする（理由を残して次の記事へ進むため）
   resume  保留を解く
+  permit  検品に合格した記事の「公開の許可証」を出す（サイトの関所に渡す1行）
   board   進行ボード（progress.html）を作り直す。置き場所を --out-dir で覚えさせる
   plan    ノルマ表（サイトごとの1日の記事数とキーワード）を登録・表示する
   today   今日のノルマに対して、先に進める作業票と、新しく始める記事のコマンドを出す
@@ -27,6 +28,7 @@
 内容は、上司の確認（工程1〜4）と、別の実行で行う検品（inspect）が受け持つ。
 """
 import argparse
+import base64
 import hashlib
 import html as html_lib
 import json
@@ -42,7 +44,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-13f"
+BUILD = "2026-12-14a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -389,6 +391,35 @@ def host_of(url):
     return re.sub(r"^https?://", "", text_of(url)).split("/")[0].split("?")[0].lower()
 
 
+def permit_seal(p):
+    """許可証の合い印。サイトの関所（templates/wordpress/ai-office-gate.php）と同じ並びで計算する。写し間違いを見分けるためのもので、暗号の鍵ではない。"""
+    parts = ["ai-office-gate-v1", p["job_id"], str(p["post_id"]), p["host"], p["article_sha256"], p["issued_at"], ",".join(p["passes"]), p["build"]]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def permit_encode(p):
+    data = json.dumps(dict(p, seal=permit_seal(p)), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "aio1." + base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def permit_token(job, d):
+    """検品に合格した版の「公開の許可証」を作る。戻り値は（許可証, 出せない理由, 投稿ID）。"""
+    live = {p["stage"]: p for p in job["passes"] if not p.get("superseded")}
+    missing = [LABELS[x] for x in STAGES[:-1] if x not in live]
+    if missing:
+        return "", "まだ合格していない工程があります（" + "、".join(missing) + "）。許可証は、検品に合格してから出せます", None
+    final = Path(d) / "article_final.html"
+    if not final.is_file() or live["inspect"].get("article_sha256") != sha(final):
+        return "", "検品に合格した後で article_final.html が変わっています。変更した版でもう一度検品してください", None
+    post_id = live["draft"].get("summary", {}).get("post_id")
+    host = re.sub(r"^www\.", "", re.sub(r":\d+$", "", host_of(job.get("site_url"))))
+    if not isinstance(post_id, int) or isinstance(post_id, bool) or not host:
+        return "", "作業票に、サイトのURL（start の --site）か、下書き保存した投稿のIDがありません", None
+    p = {"v": 1, "job_id": job["job_id"], "post_id": post_id, "host": host, "article_sha256": live["inspect"]["article_sha256"],
+         "issued_at": now(), "passes": STAGES[:-1], "build": BUILD}
+    return permit_encode(p), "", post_id
+
+
 def shortfall_ok(s, zero):
     """件数が目標に届かないときの記録。理由と試した方法があれば進める（止めない）。"""
     if not isinstance(s, dict) or len(text_of(s.get("reason"))) < 8:
@@ -715,7 +746,7 @@ def board_html(data):
         who = f"検品担当 {run}" if run and e.get("stage") == "inspect" else f"上司 {run}／担当 {worker}" if run and worker and worker != run else f"実行 {run}" if run else ""
         title = {"start": "作業票を作成", "fail": f"{label}：不合格（{len(e.get('reasons', []))}件）", "review_wait": f"{label}：機械の検査に合格。上司の確認待ち",
                  "review_return": f"{label}：上司が差し戻し", "pass": f"{label}：合格", "inspect_return": f"検品で差し戻し（{LABELS.get(e.get('back'), '')}からやり直し）",
-                 "hold": "保留にした", "resume": "再開した", "done": "完了"}.get(e.get("kind"), e.get("kind", ""))
+                 "hold": "保留にした", "resume": "再開した", "done": "完了", "permit": "公開の許可証を出した"}.get(e.get("kind"), e.get("kind", ""))
         lines = [x for x in [e.get("line"), e.get("supervisor")] + list(e.get("reasons", [])) + [f"注意：{f}" for f in e.get("flags", [])] + [who] if x]
         body = "<ul>" + "".join(f"<li>{esc(str(x))}</li>" for x in lines) + "</ul>" if lines else ""
         return f'<li><time>{esc(when(e.get("at")))}</time><div><span class="t {esc(str(e.get("kind")))}">{esc(title)}</span>{body}</div></li>'
@@ -1914,6 +1945,13 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 保存するもの（{d}/）
   inspection.json  run_id、検品した article_final.html のSHA-256、各項目の結果、verdict（pass／return）""",
         "publish": f"""フロアの permissions に公開の委任があることを確かめてから、下書き保存した同じ投稿を公開（または予約）する。新しく投稿し直さない。
+
+サイトに関所（公開ゲート）が入っているとき（wp aio-gate status が動くサイト）は、公開の前に許可証を付ける。
+  1. {me} permit --job {d}
+     aio1. で始まる1行（公開の許可証）が出る。permit.txt にも保存される。72時間有効で、この投稿にだけ使える。
+  2. wp aio-gate permit <投稿ID> <その1行> --path=<WordPressの場所>
+  許可証のない公開は、関所が止める。止まったら、表示された理由を直す。
+  関所を外す・止める・避ける操作（ファイルの削除、設定やデータベースの書き換えなど）はしない（rules/publish-gate.md）。
 公開後に、投稿の状態・公開URL・本文・画像を読み直す。委任が未記録のフロアでは公開せず、完成稿として残して hold する。
 
 保存するもの（{d}/）
@@ -2289,6 +2327,25 @@ def cmd_hold(a):
     return 0
 
 
+def cmd_permit(a):
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    if job.get("state") == "held":
+        print(f"この作業票は保留中です（理由：{job.get('hold_reason', '')}）。許可証は出せません。")
+        return 1
+    token, why, post_id = permit_token(job, d)
+    if not token:
+        print(f"公開の許可証を出せません：{why}")
+        return 1
+    (d / "permit.txt").write_text(token + "\n", encoding="utf-8")
+    log(job, "permit", "publish", line=f"投稿ID {post_id}。72時間有効")
+    job["updated_at"] = now()
+    write_json(d / "job.json", job)
+    print(f"公開の許可証（投稿ID {post_id} 専用・72時間有効）。次の1行を、そのまま関所に渡します。\n\n{token}\n")
+    print(f"付け方：wp aio-gate permit {post_id} <上の1行> --path=<WordPressの場所>\n付けたあと、同じ投稿を公開（または予約）します。許可証は {d / 'permit.txt'} にも保存しました。")
+    return 0
+
+
 def cmd_resume(a):
     d = Path(a.job).expanduser().resolve()
     job = load_job(d)
@@ -2424,7 +2481,7 @@ def main(argv=None):
     s.add_argument("--supervise", choices=["on", "off"], default="on", help="上司の確認。off は本人が指定したときだけ使う（まとめに「上司確認なし」と表示される）")
     s.add_argument("--publish-mode", choices=["auto", "draft_only"], default="auto")
     s.set_defaults(fn=cmd_start)
-    for name, fn in (("next", cmd_next), ("resume", cmd_resume)):
+    for name, fn in (("next", cmd_next), ("resume", cmd_resume), ("permit", cmd_permit)):
         s = sub.add_parser(name)
         s.add_argument("--job", required=True)
         s.set_defaults(fn=fn)

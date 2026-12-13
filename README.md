@@ -77,7 +77,7 @@ v3.0.0以降の取得用スキルでもこの版を取得できます。通常�
 - `sources/article-skills/`: ユーザー提供の2026-12-03版記事制作5スキル。原本を保持。
 - `sources/site-structure/`: ユーザー提供のサイト設計見直しマニュアル。原本を保持。
 - `sources/notion/`: 指定されたプロンプト集の配布用コピー。個人の保存先等は設定参照に置換。
-- `templates/`: 生徒・フロア・案件・レビュー・判断記録の型。
+- `templates/`: 生徒・フロア・案件・レビュー・判断記録の型。`templates/wordpress/ai-office-gate.php` は、作業票の許可証がない公開をサイトの側で止める関所（[公開の関所](rules/publish-gate.md)）。
 - `scripts/`: 受け渡し検査、再開用台帳の参考実装、配布版の生成。
 - `bootstrap/ai-office/`: 配布スキルの入口。
 - `releases/`: 配布版ごとのファイル一覧とSHA-256。

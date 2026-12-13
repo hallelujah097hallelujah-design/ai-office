@@ -1,14 +1,18 @@
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1431,6 +1435,110 @@ class ArticleJobTests(unittest.TestCase):
             self.assertEqual(tuple(aj.image_size(p / "a.png")), (1200, 630))
             self.assertEqual(tuple(aj.image_size(p / "b.jpg")), (1080, 1350))
             self.assertEqual(tuple(aj.image_size(p / "c.webp")), (1200, 630))
+
+
+GATE = ROOT / "templates" / "wordpress" / "ai-office-gate.php"
+GATE_HARNESS = r"""<?php
+// WordPressを読み込まずに、関所の「許可証を確かめる」部分だけを動かす。
+define('ABSPATH', __DIR__ . '/'); define('HOUR_IN_SECONDS', 3600); define('MINUTE_IN_SECONDS', 60);
+function add_filter() {} function add_action() {} function add_option() {}
+function get_option($key, $default = false) { return null === $default ? '1' : $default; }
+function apply_filters($tag, $value) { return $value; }
+function home_url() { return getenv('GATE_HOME'); }
+function wp_parse_url($url, $component = -1) { return parse_url($url, $component); }
+require $argv[1];
+$out = array();
+foreach (json_decode(file_get_contents($argv[2]), true) as $case) {
+    $r = aio_gate_verify($case['token'], $case['post_id']);
+    $out[] = array('ok' => $r['ok'], 'reason' => $r['reason']);
+}
+echo json_encode($out, JSON_UNESCAPED_UNICODE);
+"""
+
+
+class PublishGateTests(unittest.TestCase):
+    """作業票の許可証と、サイトの関所（templates/wordpress/ai-office-gate.php）が同じ決まりで動くか。"""
+
+    def payload(self, **over):
+        p = {"v": 1, "job_id": "20261214-floor-1-abcd1234", "post_id": 123, "host": "example.com", "article_sha256": "a" * 64,
+             "issued_at": aj.now(), "passes": aj.STAGES[:-1], "build": aj.BUILD}
+        p.update(over)
+        return p
+
+    def verify(self, cases, home="https://example.com"):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "harness.php").write_text(GATE_HARNESS, encoding="utf-8")
+            Path(tmp, "cases.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+            out = subprocess.run(["php", str(Path(tmp, "harness.php")), str(GATE), str(Path(tmp, "cases.json"))], capture_output=True, text=True,
+                                 env=dict(os.environ, GATE_HOME=home))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return json.loads(out.stdout)
+
+    def test_permit_is_issued_only_after_inspection_and_only_for_the_inspected_version(self):
+        j = Job(self, supervise="on")
+        j.through("inspect")
+        code, out = run(["permit", "--job", str(j.dir)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("まだ合格していない工程があります（検品（別の実行））", out)
+        self.assertFalse((j.dir / "permit.txt").exists())
+        j.do_inspect()
+        code, out = j.submit("checker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("permit --job", run(["next", "--job", str(j.dir)])[1])
+        self.assertIn("wp aio-gate permit <投稿ID>", run(["next", "--job", str(j.dir)])[1])
+        code, out = run(["permit", "--job", str(j.dir)])
+        self.assertEqual(code, 0, out)
+        token = (j.dir / "permit.txt").read_text(encoding="utf-8").strip()
+        self.assertIn(token, out)
+        self.assertIn("wp aio-gate permit 123 ", out)
+        self.assertRegex(token, r"^aio1\.[A-Za-z0-9_-]+$")
+        body = token[5:]
+        p = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        self.assertEqual((p["v"], p["post_id"], p["host"], p["passes"], p["build"]), (1, 123, "example.com", aj.STAGES[:-1], aj.BUILD))
+        self.assertEqual(p["article_sha256"], hashlib.sha256((j.dir / "article_final.html").read_bytes()).hexdigest())
+        self.assertEqual(p["seal"], aj.permit_seal(p))
+        self.assertEqual(j.job["events"][-1]["kind"], "permit")
+        self.assertEqual(run(["board", "--jobs-dir", j.tmp.name])[0], 0)
+        self.assertIn("公開の許可証を出した", (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8"))
+        j.put("article_final.html", FINAL.replace("69,800円", "59,800円"))
+        code, out = run(["permit", "--job", str(j.dir)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("検品に合格した後で article_final.html が変わっています", out)
+        j.put("article_final.html", FINAL)
+        run(["hold", "--job", str(j.dir), "--reason", "公開の委任が未記録のため保留"])
+        self.assertIn("保留中です", run(["permit", "--job", str(j.dir)])[1])
+
+    @unittest.skipUnless(shutil.which("php"), "php がない環境では省く")
+    def test_gate_file_has_no_syntax_error(self):
+        out = subprocess.run(["php", "-l", str(GATE)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    @unittest.skipUnless(shutil.which("php"), "php がない環境では省く")
+    def test_gate_accepts_a_real_permit_and_names_the_reason_when_it_refuses(self):
+        old = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat(timespec="seconds")
+        ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+        good = aj.permit_encode(self.payload())
+        forged = dict(self.payload(), seal=aj.permit_seal(self.payload()), post_id=999)
+        forged = "aio1." + base64.urlsafe_b64encode(json.dumps(forged).encode()).decode().rstrip("=")
+        cases = [
+            ({"token": good, "post_id": 123}, True, ""),
+            ({"token": "  " + good + "\n", "post_id": 123}, True, ""),
+            ({"token": "", "post_id": 123}, False, "許可証が付いていません"),
+            ({"token": good[5:], "post_id": 123}, False, "aio1. で始まる1行"),
+            ({"token": good[:-40], "post_id": 123}, False, "読めません"),
+            ({"token": forged, "post_id": 999}, False, "書き換えられているか"),
+            ({"token": good, "post_id": 124}, False, "別の投稿（ID 123）"),
+            ({"token": aj.permit_encode(self.payload(host="other.example.org")), "post_id": 123}, False, "別のサイト（other.example.org）"),
+            ({"token": aj.permit_encode(self.payload(passes=aj.STAGES[:-2])), "post_id": 123}, False, "合格していない工程があります（inspect）"),
+            ({"token": aj.permit_encode(self.payload(issued_at=old)), "post_id": 123}, False, "期限（72時間）が切れています"),
+            ({"token": aj.permit_encode(self.payload(issued_at=ahead)), "post_id": 123}, False, "日時が正しくありません"),
+        ]
+        got = self.verify([c[0] for c in cases])
+        for (case, ok, reason), result in zip(cases, got):
+            self.assertEqual(result["ok"], ok, (case["post_id"], result))
+            self.assertIn(reason, result["reason"])
+        for home in ("https://www.example.com", "http://EXAMPLE.com:8443/blog/"):
+            self.assertTrue(self.verify([{"token": good, "post_id": 123}], home=home)[0]["ok"], home)
 
 
 if __name__ == "__main__":
