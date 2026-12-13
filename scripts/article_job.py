@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-13e"
+BUILD = "2026-12-13f"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -54,7 +54,7 @@ PRODUCTION = ["research", "write", "finish", "images", "draft"]
 SUPERVISED = ["research", "write", "finish", "images"]
 HOW = {
     "research": "上のURLを、上司が自分で開く。opened に開けたか（true／false）、seen にそのページで実際に見えた内容（タイトルや該当の一文）、match に担当の記録（claim）と合うか（true／false）を書く。「不足の確認」は、表示された検索ページを上司が自分で開き、found に関係のある結果の件数を書く。担当の一覧より多く見つかったら match を false にする",
-    "write": "article.html を上司が自分で読む。quote に、その事実を使っている本文の一文をそのまま写し、match に事実表の内容（fact）と合うか（true／false）を書く。「PAAへの答え」は、その質問に答えている本文の一文を写し、match にきちんと答えになっているかを書く。questions は answer（true／false）と、根拠（quote＝本文の一文、または note）を書く",
+    "write": "article.html を上司が自分で読む。quote に、その事実を使っている本文の一文をそのまま写し、match に事実表の内容（fact）と合うか（true／false）を書く。「PAAへの答え」は、その質問に答えている本文の一文を写し、match にきちんと答えになっているかを書く。「外した質問の確認」は、担当が検索の目的と違うとして外した質問。match に外してよいか（この記事で答えるべき質問なら false）、note に理由を書く。questions は answer（true／false）と、根拠（quote＝本文の一文、または note）を書く",
     "finish": "article_finished.html と image_requests.md を上司が自分で読む。quote に、その見出しの画像の計画（image_requests.md の一文）をそのまま写し、match に見出しの内容が一目で伝わる計画か（true／false）を書く。questions は answer（true／false）と note を書く",
     "images": "上の画像ファイルを、上司が自分で開いて見る。opened に開けたか（true／false）、seen に画像に実際に写っているものと入っている文字、match に見出しの内容と合い、正式名称が入り、文字が崩れていないか（true／false）を書く",
 }
@@ -503,7 +503,7 @@ def review_views(d):
             checks = []
             for i in rows(rev.get("items")):
                 target = text_of(i.get("url")) or text_of(i.get("file")) or (f"質問「{text_of(i.get('question'))}」" if i.get("question") else "") or (f"事実 {text_of(i.get('fact_id'))}：{text_of(i.get('fact'))}" if i.get("fact_id") else f"H2「{text_of(i.get('h2'))}」")
-                saw = text_of(i.get("seen")) or text_of(i.get("quote"))
+                saw = text_of(i.get("seen")) or text_of(i.get("quote")) or text_of(i.get("note"))
                 if isinstance(i.get("found"), int) and not isinstance(i.get("found"), bool):
                     saw += f"（上司が見た件数 {i['found']}件）"
                 checks.append({"kind": text_of(i.get("kind")), "target": target[:300], "claim": text_of(i.get("claim"))[:200], "saw": saw[:300],
@@ -1098,7 +1098,7 @@ def check_write(job, d, run_id=None):
             if len(paa) >= 3 and not FAQ_BLOCK.search(html):
                 errors.append("PAA（他の人はこちらも質問）に答える「よくある質問」を、テーマのFAQブロック（SWELLならFAQブロック）で入れ、構造化データを出す設定にしてください")
             elif len(paa) >= 3 and max(html.count("swell-block-faq__item"), len(re.findall(r"<dt\b", html, flags=re.I))) < 3:
-                errors.append("よくある質問が3問未満です。PAAの質問から3問以上を入れてください。導入文と同じ内容の1問だけにしません")
+                errors.append("よくある質問が3問未満です。検索の目的に合うPAAの質問と、読者の疑問（reader_questions）から3問以上を入れてください。目的と違う質問で数を埋めず、導入文と同じ内容の1問だけにもしません")
             try:
                 kind = text_of(json.loads((d / "research.json").read_text(encoding="utf-8")).get("type"))
             except (OSError, ValueError):
@@ -1490,8 +1490,12 @@ def review_plan(job, d, stage, basis):
         for row in pick(job, stage, basis, pool, 3):
             fid = text_of(row["fact_id"])
             add("本文と事実表", fact_id=fid, fact=text_of(facts[fid].get("text")), claim=text_of(row.get("claim")), quote="", match=None)
-        for q in pick(job, stage + "paa", basis, research_list(d, "paa"), 2):
+        skipped = {text_of(c.get("q")): text_of(c.get("skip_reason")) for c in rows(load("meta.json").get("coverage")) if len(text_of(c.get("skip_reason"))) >= 8}
+        asked = research_list(d, "paa")
+        for q in pick(job, stage + "paa", basis, [q for q in asked if q not in skipped], 2):
             add("PAAへの答え", question=q, quote="", match=None)
+        for q in pick(job, stage + "skip", basis, [q for q in asked if q in skipped], 2):
+            add("外した質問の確認", question=q, skipped=True, claim=f"外した理由：{skipped[q][:80]}", note="", match=None)
         notes = [n for n in rows(load("meta.json").get("not_in_official")) if len(norm(text_of(n.get("quote")))) >= 8 and isinstance(n.get("checked"), list) and any(is_url(u) for u in n["checked"])]
         for n in pick(job, stage + "absent", basis, notes, 2):
             add("公式にないことの確認", url=next(text_of(u) for u in n["checked"] if is_url(u)), absent=True,
@@ -1506,7 +1510,7 @@ def review_plan(job, d, stage, basis):
             {"id": "official", "q": "公式の案内（日付の例・締め切り・金額）を、記事の側で計算し直したり言い換えたりして、公式と違う内容にしていないか", "answer": None, "note": ""},
             {"id": "covered", "q": "coverage の【必須】【条件】に書かれた一文が、本当にその問いの答えになっているか（見出しを当てはめただけになっていないか）", "answer": None, "note": ""},
             {"id": "conditions", "q": "適用される条件・例外・対象外になる場合・向いていない人が書かれていて、読んだ人が自分に当てはまるかを判断できるか", "answer": None, "note": ""},
-            {"id": "next_search", "q": "この記事を読んだ人が、まだ別に検索しないと分からないことが残っていないか（残っていれば差し戻す）", "answer": None, "note": ""},
+            {"id": "next_search", "q": "この記事を読んだ人が、このキーワードの目的について、まだ別に検索しないと分からないことが残っていないか（残っていれば差し戻す。目的が違うために外して別の記事に回した質問は数えない）", "answer": None, "note": ""},
             {"id": "title", "q": "タイトルに、キーワードと、知りたい答えの手がかり（連絡先・締め切り・費用・縛りの有無など）が入っているか", "answer": None, "note": ""},
             {"id": "structure", "q": "H2が検索した人の大きな質問（柱）になっていて、場合分け・手順のまとまり・小さな疑問がその下のH3に入っているか。"
                                      "条件の違いや小さな疑問をH2で横に並べていないか。H3を作るためだけのH3や、H4以降の見出しがないか", "answer": None, "note": ""},
@@ -1552,8 +1556,11 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
         rev = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         rev = None
-    if not isinstance(rev, dict) or rev.get("basis") != basis:
-        rev = {"is_template": True, "stage": stage, "basis": basis, "supervisor_run_id": "", "worker_run_id": "", "self_reason": "",
+    fixed = ("opened", "seen", "match", "quote", "answer", "note", "found", "captured")
+    core = lambda xs: [{k: v for k, v in x.items() if k not in fixed} for x in xs]
+    outdated = isinstance(rev, dict) and rev.get("build") != BUILD and (core(rows(rev.get("items"))), core(rows(rev.get("questions")))) != (core(items), core(questions))
+    if not isinstance(rev, dict) or rev.get("basis") != basis or outdated:
+        rev = {"is_template": True, "stage": stage, "basis": basis, "build": BUILD, "supervisor_run_id": "", "worker_run_id": "", "self_reason": "",
                "items": items, "questions": questions, "verdict": "", "return_reasons": [],
                "_確かめ方": HOW[stage] + "。1つでも開けない・合わないものがあれば verdict を return にし、return_reasons に具体的な指摘を書く。すべて合えば pass。basis と、各項目の id・kind・url・file・fact・claim・h2・q は書き換えない。"}
         if job.get("review_level") == "full":
@@ -1575,7 +1582,6 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
             errors.append("担当と上司が同じ実行です。上司は、成果物を作った担当と別の実行にしてください（--worker-id に担当の実行ID）。別の実行を使えない環境では、self_reason にその理由を書けば進めます（まとめに「同じ実行」と表示されます）")
     article = read_text(d / "article.html")
     sources = {"write": ("article.html", strip_tags(article)), "finish": ("image_requests.md", norm(read_text(d / "image_requests.md")))}
-    fixed = ("opened", "seen", "match", "quote", "answer", "note", "found", "captured")
     got = {text_of(i.get("id")): i for i in rows(rev.get("items"))}
     for want in items:
         i, label = got.get(want["id"], {}), f"{want['id']}（{want['kind']}）"
@@ -1587,6 +1593,12 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
                 incomplete.append(f"{label}：opened（公式ページを開けたか）、found（その内容が公式ページに書かれていたか。true／false）、seen（ページで実際に見えた、関係する記述）を書いてください")
             elif i["found"]:
                 bad.append(f"{label}：公式ページに書かれていた（本文の「書かれていません」が誤り）")
+            continue
+        if want.get("skipped"):
+            if not isinstance(i.get("match"), bool) or len(text_of(i.get("note"))) < 8:
+                incomplete.append(f"{label}：match（外してよい質問か。検索の目的と違えば true、この記事で答えるべき質問なら false）と、note（そう判断した理由）を書いてください")
+            elif i["match"] is False:
+                bad.append(f"{label}：この記事で答えるべき質問が外されている")
             continue
         if want.get("noshot"):
             if not isinstance(i.get("opened"), bool) or not isinstance(i.get("captured"), bool) or len(text_of(i.get("seen"))) < 8:
@@ -1944,8 +1956,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・見出しは検索する人の言葉で書く。商標名を無理に頭へ付けない（商標名は、見出しの直下の文で使う）。
   ・「確認できませんでした」「公式サイトで確認してください」で終わらせない。分からない点は、読者が次に取る行動まで書く。
   ・楽天・Amazon・Yahoo!ショッピングのレビューは、本文に引用もリンクもしない。出どころ（動画のコメント、質問サイト等）を本文に書かない。
-  ・LSIの語とPAAの質問に、本文で答える。答えた見出しと、答えになっている本文の一文を coverage に、触れない語は理由を lsi_skip に書く。
-    PAAの質問は「よくある質問」として、テーマのFAQブロックで3問以上入れる（導入文と同じ内容の1問だけにしない）。
+  ・LSIの語と、検索の目的に合うPAAの質問に、本文で答える。目的と違う質問は答えず、coverage の skip_reason に理由を書く（上司が、外してよい質問かを確かめる）。答えた見出しと、答えになっている本文の一文を coverage に、触れない語は理由を lsi_skip に書く。
+    目的に合うPAAの質問は「よくある質問」として、テーマのFAQブロックで3問以上入れる（足りない分は読者の疑問から選ぶ。導入文と同じ内容の1問だけにしない）。
   ・公式の案内（日付の例、締め切り、金額）は、そのまま伝える。記事の側で計算し直して、公式と違うことを書かない。食い違って見えるときは、公式の例を紹介したうえで、安全な側の行動を1つだけ示す。
   ・解約や申し込みの記事では、電話や問い合わせで伝えること・用意するもの（会員情報など）と、聞かれること（理由を聞かれるか、引き止めがあるか）を書く。
   ・meta.json の coverage にある【必須】の話題（このキーワードの種類で、検索する人が必ず知りたがること）を、H2かH3の見出しにして答える（小さな話題は、関係するH2の下のH3にまとめる）。
@@ -2139,7 +2151,7 @@ def submit(a):
     if not errors and supervised(job) and stage in SUPERVISED:
         basis = {n: sha(d / n) for n in files if (d / n).is_file()}
         last = next((r for r in reversed(job.get("returns", [])) if r["stage"] == stage), None)
-        if last and last.get("basis") == basis:
+        if last and last.get("basis") == basis and last.get("build") == BUILD:
             errors.append("上司の差し戻しのあと、成果物が変わっていません。指摘を直してから、もう一度 submit してください：" + "／".join(last["reasons"]))
         else:
             state, found, review = check_supervisor(job, d, stage, run_id, a.worker_id, basis)
@@ -2155,7 +2167,7 @@ def submit(a):
             if state == "return":
                 returns = job.setdefault("returns", [])
                 (d / "reviews" / f"{stage}.json").replace(d / "reviews" / f"{stage}-returned-{len(returns) + 1}.json")
-                returns.append({"stage": stage, "at": now(), "run_id": run_id, "worker_run_id": review["worker_run_id"], "reasons": review["reasons"], "basis": basis})
+                returns.append({"stage": stage, "at": now(), "run_id": run_id, "worker_run_id": review["worker_run_id"], "reasons": review["reasons"], "basis": basis, "build": BUILD})
                 log(job, "review_return", stage, run_id=run_id, worker_run_id=review["worker_run_id"], reasons=review["reasons"])
                 write_json(d / "job.json", job)
                 print(f"↩ 上司の差し戻し：工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]} をやり直します。上司は、次の指摘を言い換えずに担当へ渡します。")

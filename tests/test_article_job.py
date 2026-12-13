@@ -148,7 +148,9 @@ class Job:
         rev = json.loads((self.dir / "reviews" / f"{stage}.json").read_text(encoding="utf-8"))
         quotes = {"write": "公式ショップは保証が3年付き、価格は69,800円です。", "finish": "依頼文：ケノンの価格"}
         for i in rev["items"]:
-            if "quote" in i:
+            if i.get("skipped"):
+                i.update(match=True, note="この記事の目的とは違う質問")
+            elif "quote" in i:
                 i.update(quote=quotes[stage], match=True)
             else:
                 i.update(opened=True, seen="上司が開いて見えた内容 " + i["id"], match=True)
@@ -837,6 +839,72 @@ class ArticleJobTests(unittest.TestCase):
         page = (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
         for text in ('<span class="chip done">公開済み</span>', "https://example.com/kenon-kuchikomi/", "やり直し：なし", "上司確認4/4", "検品（別の実行）：合格", "完了"):
             self.assertIn(text, page)
+
+    def test_boss_checks_the_reason_instead_of_an_answer_for_questions_left_out_as_off_intent(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        off = [dict(c, heading="", quote="", skip_reason="検索の目的と違う（別の記事で扱う）") if c["q"] in PAA[:2] else c for c in META["coverage"]]
+        j.put("meta.json", dict(META, coverage=off, spinoffs=["ケノン 保証"]))
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out.count("［PAAへの答え］質問「"), 1)
+        self.assertIn(f"［PAAへの答え］質問「{PAA[2]}」", out)
+        self.assertEqual(out.count("［外した質問の確認］質問「"), 2)
+        self.assertIn("担当の記録：外した理由：検索の目的と違う（別の記事で扱う）", out)
+        rev = j.review("write")
+        for i in rev["items"]:
+            if i.get("skipped"):
+                i["note"] = ""
+        j.put("reviews/write.json", rev)
+        self.assertIn("match（外してよい質問か。", j.submit("boss-1", "maker-1")[1])
+        rev = j.review("write")
+        next(i for i in rev["items"] if i.get("skipped"))["match"] = False
+        j.put("reviews/write.json", rev)
+        self.assertIn("この記事で答えるべき質問が外されている", j.submit("boss-1", "maker-1")[1])
+        j.review("write")
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+
+    def test_a_review_sheet_from_an_older_build_is_reissued_when_its_targets_changed(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        rev = j.review("write")
+        self.assertEqual(rev["build"], aj.BUILD)
+        stale = dict(rev, build="2026-12-13e", items=rev["items"] + [{"id": "S9", "kind": "PAAへの答え", "question": "ケノンの効果はありますか", "quote": "", "match": None}])
+        j.put("reviews/write.json", stale)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        self.assertIn("上司の確認待ちです", out)
+        self.assertNotIn("ケノンの効果はありますか", out)
+        fresh = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
+        self.assertTrue(fresh["is_template"])
+        self.assertEqual(fresh["build"], aj.BUILD)
+        same = dict(j.review("write"), build="2026-12-13e")
+        j.put("reviews/write.json", same)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+
+    def test_a_return_made_by_an_older_build_is_rechecked_without_forcing_a_change(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        j.review("write", verdict="return", return_reasons=["PAAの2問に本文の答えがない"])
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 1)
+        self.assertIn("成果物が変わっていません", j.submit("boss-1", "maker-1")[1])
+        job = j.job
+        self.assertEqual(job["returns"][-1]["build"], aj.BUILD)
+        del job["returns"][-1]["build"]
+        j.put("job.json", job)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        self.assertIn("上司の確認待ちです", out)
+        j.review("write")
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
 
     def test_supervisor_cannot_rubber_stamp(self):
         j = Job(self, supervise="on")
