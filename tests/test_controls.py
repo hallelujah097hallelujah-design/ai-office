@@ -220,6 +220,7 @@ class TemplateTests(unittest.TestCase):
                              ("rules/article-production.md", "1文だけの段落は45%以下、「〜しましょう」「〜してください」で終わる文は10%以下"),
                              ("rules/article-production.md", "`--reuse-research` を足すと、前回のリサーチを引き継いで執筆から始まる"),
                              ("rules/scope-and-priority.md", "文体見本を登録して"),
+                             ("rules/knowledge-priority.md", "`sources/upload-manifest.json` に `modified` として、元のハッシュと一緒に記録している"),
                              ("rules/article-production.md", "読者に任せる文は、2文または全体の5%までにし"),
                              ("rules/article-production.md", "上司が公式ページを自分で開いて撮れるかを試し、撮れたら差し戻す"),
                              ("rules/article-production.md", "URLを3つ以上 `internal_links_checked` に書く"),
@@ -386,6 +387,26 @@ class LoaderTests(unittest.TestCase):
         self.write_manifest()
         with self.assertRaises(ValueError):
             loader.fetch_bundle(self.cache, self.root)
+
+
+class SourceRecordTests(unittest.TestCase):
+    def test_upload_manifest_matches_the_bundled_sources(self):
+        """収録した原本と保存記録が食い違わない。書き足したファイルは modified として元のハッシュも残す。"""
+        import hashlib
+        root = Path(__file__).resolve().parents[1]
+        records = json.loads((root / "sources/upload-manifest.json").read_text(encoding="utf-8"))["sources"]
+        self.assertGreaterEqual(len(records), 30)
+        for record in records:
+            data = (root / record["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), record["sha256"], record["path"])
+            if record["preservation"] == "modified":
+                self.assertRegex(record["original_sha256"], r"^[0-9a-f]{64}$")
+                self.assertNotEqual(record["original_sha256"], record["sha256"])
+                self.assertTrue(record["note"])
+        modified = sorted(r["path"] for r in records if r["preservation"] == "modified")
+        self.assertEqual(modified, ["sources/article-skills/yamaken-seo-writing/SKILL.md",
+                                    "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
+                                    "sources/article-skills/yamaken-seo-writing/references/writing.md"])
 
 
 if __name__ == "__main__":

@@ -159,8 +159,11 @@
       "type": "uploaded_skill",
       "archive": "yamaken-seo-writing-v1.2.0.zip",
       "path": "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
-      "sha256": "c6ee3448e97ee915ab5f9deae9487ee58f8b18e7395923be32d389d1bb91afeb",
-      "preservation": "byte-identical"
+      "sha256": "31b6854c5c7113dfec8d17c2dd861e667ba496c09da035d7c328b961fc902aab",
+      "preservation": "modified",
+      "original_sha256": "c6ee3448e97ee915ab5f9deae9487ee58f8b18e7395923be32d389d1bb91afeb",
+      "modified_at": "2026-12-13",
+      "note": "本人の指示（文章をぶつ切りにしない、読者の代わりに判断する）に合わせて書き足した。元の文面は archive の版にある"
     },
     {
       "type": "uploaded_skill",
@@ -180,8 +183,11 @@
       "type": "uploaded_skill",
       "archive": "yamaken-seo-writing-v1.2.0.zip",
       "path": "sources/article-skills/yamaken-seo-writing/references/writing.md",
-      "sha256": "dea404ad3ac9b7fb0d36045d7bbb0e90162b804cf60511f36825f1ef24052ff3",
-      "preservation": "byte-identical"
+      "sha256": "77aa7a162c521f9999c4ad36cdfb473174a84544da3d978a0f578402b1a8d562",
+      "preservation": "modified",
+      "original_sha256": "dea404ad3ac9b7fb0d36045d7bbb0e90162b804cf60511f36825f1ef24052ff3",
+      "modified_at": "2026-12-13",
+      "note": "本人の指示（文章をぶつ切りにしない、読者の代わりに判断する）に合わせて書き足した。元の文面は archive の版にある"
     },
     {
       "type": "uploaded_skill",
@@ -208,8 +214,11 @@
       "type": "uploaded_skill",
       "archive": "yamaken-seo-writing-v1.2.0.zip",
       "path": "sources/article-skills/yamaken-seo-writing/SKILL.md",
-      "sha256": "9494a29adbfb61f9e4e8e180d368d55f978a5811d6c48bc8e690dc8243156c98",
-      "preservation": "byte-identical"
+      "sha256": "b11bb7d65146fde84bfff212eb8d0e4f6065758157f99c85ab3334dbb9d822a2",
+      "preservation": "modified",
+      "original_sha256": "9494a29adbfb61f9e4e8e180d368d55f978a5811d6c48bc8e690dc8243156c98",
+      "modified_at": "2026-12-13",
+      "note": "本人の指示（文章をぶつ切りにしない、読者の代わりに判断する）に合わせて書き足した。元の文面は archive の版にある"
     },
     {
       "type": "uploaded_skill",
