@@ -159,7 +159,9 @@ class TemplateTests(unittest.TestCase):
                              ("templates/dot-setup.md", "リサーチの工程が合格するまで本文を書かないでください"),
                              ("rules/dots-installation.md", "リサーチの工程が合格するまで本文を書かないでください"),
                              ("rules/autonomy.md", "scripts/article_job.py status"),
-                             ("rules/orchestration.md", "scripts/article_job.py")):
+                             ("rules/orchestration.md", "scripts/article_job.py"),
+                             ("rules/orchestration.md", "「受け取りました」「これから始めます」という報告は、記録にならない"),
+                             ("rules/office-page.md", "「渡した → 受け取り → 着手 → 提出」")):
             self.assertIn(phrase, (ROOT / path).read_text(), path)
 
     def test_supervisor_runs_the_job_hands_over_verbatim_and_checks_evidence(self):

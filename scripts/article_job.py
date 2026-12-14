@@ -44,7 +44,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-14a"
+BUILD = "2026-12-14b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -547,6 +547,36 @@ def review_views(d):
     return out
 
 
+OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "resume")
+PHASES = {"working": {"waiting": "受け取り待ち", "taken": "受け取った（未着手）", "doing": "作業中"},
+          "redo": {"waiting": "やり直し：受け取り待ち", "taken": "やり直し：受け取った（未着手）", "doing": "やり直し中"}}
+
+
+def handoff(job, d=None):
+    """いまの工程が、担当に受け取られたか・着手されたかを読み取る。自己申告は使わない。
+    受け取り＝担当が実行IDを付けて next を実行した記録。着手＝その工程が開いたあとに、作業票のフォルダの保存ファイルが動いた跡。"""
+    events = job.get("events") or []
+    opened = next((e["at"] for e in reversed(events) if e.get("kind") in OPENERS), job.get("created_at") or "")
+    take = next((e for e in reversed(events) if e.get("kind") == "take" and e.get("stage") == job.get("stage") and not e.get("role") and e.get("at", "") >= opened), None)
+    out = {"opened_at": opened, "take_at": (take or {}).get("at", ""), "take_run": text_of((take or {}).get("run_id")), "begun_at": "", "moved_at": ""}
+    if not d or not opened:
+        return out
+    try:
+        floor_ts, times = datetime.fromisoformat(opened).timestamp() + 5, []  # 工程が開いた瞬間に作業票が置くひな形は数えない
+        for path in Path(d).rglob("*"):
+            rel = path.relative_to(d).parts
+            if path.is_file() and rel[0] != "reviews" and path.name not in ("job.json", "permit.txt") and not path.name.endswith(".tmp"):
+                m = path.stat().st_mtime
+                if m > floor_ts:
+                    times.append(m)
+    except (OSError, ValueError):
+        return out
+    if times:
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+        out["begun_at"], out["moved_at"] = iso(min(times)), iso(max(times))
+    return out
+
+
 def article_view(job, d=None):
     events = job.get("events") or [{"at": p["at"], "kind": "pass", "stage": p["stage"], "run_id": p.get("run_id")} for p in job["passes"]]
     passed = {p["stage"] for p in job["passes"] if not p.get("superseded")}
@@ -560,7 +590,7 @@ def article_view(job, d=None):
         state = "skip" if skipped else "pass" if st in passed or (done and not skipped) else "now" if job["stage"] == st else "todo"
         steps.append({"stage": st, "label": SHORT[st], "state": state, "fails": count(st, "fail"),
                       "returns": count(st, "review_return") + count(st, "inspect_return", "back")})
-    last = next((e for e in reversed(events) if e.get("stage") == job["stage"]), None)
+    last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
     if job["state"] == "held":
         status = ("held", "保留")
     elif done:
@@ -573,6 +603,11 @@ def article_view(job, d=None):
         status = ("working", "提出待ち")
     if status[0] in ("review", "redo"):
         next(x for x in steps if x["stage"] == job["stage"])["state"] = status[0]
+    hand, phase = {}, ""
+    if status[0] in ("working", "redo"):
+        hand = handoff(job, d)
+        phase = "doing" if hand["begun_at"] else "taken" if hand["take_at"] else "waiting"
+        status = (status[0], PHASES[status[0]][phase])
     pub = next((p for p in reversed(job["passes"]) if p["stage"] == "publish" and not p.get("superseded")), None)
     url = text_of((pub or {}).get("summary", {}).get("url"))
     return {"job_id": job["job_id"], "keyword": job["keyword"], "status": status[0], "status_label": status[1],
@@ -580,7 +615,9 @@ def article_view(job, d=None):
             "stage_label": LABELS.get(job["stage"], ""), "steps": steps, "research": research_line(job), "supervisor": supervisor_note(job),
             "hold_reason": job.get("hold_reason", "") if job["state"] == "held" else "", "url": url if URL.match(url) else "",
             "fails": sum(x["fails"] for x in steps), "returns": sum(x["returns"] for x in steps),
-            "created_at": job["created_at"], "updated_at": job["updated_at"], "events": events, "reviews": review_views(d), "dir": str(d) if d else ""}
+            "created_at": job["created_at"], "updated_at": job["updated_at"], "events": events, "reviews": review_views(d), "dir": str(d) if d else "",
+            "phase": phase, "opened_at": hand.get("opened_at", ""), "take_at": hand.get("take_at", ""), "take_run": hand.get("take_run", ""),
+            "begun_at": hand.get("begun_at", ""), "moved_at": max(job["updated_at"], hand.get("moved_at", ""))}
 
 
 def load_plan(base):
@@ -651,8 +688,10 @@ def board_data(base):
         floor["articles"] = [a for a in floor["articles"] if id(a) not in gone]
         # 手を入れる必要があるものを上に並べる（やり直し中 → 確認待ち → 作業中 → 保留 → 完了）。同じ状態は新しい順
         floor["articles"].sort(key=lambda a: a["updated_at"], reverse=True)
+        floor["articles"].sort(key=lambda a: ("waiting", "taken", "doing", "").index(a.get("phase", "")))  # 止まりやすい順（受け取り待ち → 未着手 → 作業中）
         floor["articles"].sort(key=lambda a: ("redo", "review", "working", "held", "done").index(a["status"]))
         floor["counts"] = {k: sum(1 for a in floor["articles"] if a["status"] == k) for k in keys}
+        floor["counts"].update({k: sum(1 for a in floor["articles"] if a["status"] == "working" and a.get("phase") == k) for k in ("waiting", "taken", "doing")})
         floor["counts"]["done"] += floor["archive_total"]
         floor["updated_at"] = max([a["updated_at"] for a in floor["articles"]] + [a["updated_at"] for a in floor["archive"]] + [""])
     ordered = sorted(floors.values(), key=lambda f: f["updated_at"], reverse=True)
@@ -660,7 +699,7 @@ def board_data(base):
     planned = [f["today"] for f in ordered if f.get("today", {}).get("planned")]
     return {"generated_at": now(), "build": BUILD, "day": today, "floors": ordered,
             "quota": {"sites": len(planned), "daily": sum(t["daily"] for t in planned), "done": sum(t["done"] for t in planned)},
-            "totals": dict({k: sum(f["counts"][k] for f in ordered) for k in keys}, sites=len(ordered),
+            "totals": dict({k: sum(f["counts"][k] for f in ordered) for k in keys + ("waiting", "taken", "doing")}, sites=len(ordered),
                            articles=sum(len(f["articles"]) + f["archive_total"] for f in ordered))}
 
 
@@ -675,7 +714,7 @@ h2{font-size:17px;margin:0}
 p{margin:0}
 a{color:var(--now)}
 .sub{color:var(--muted);font-size:12.5px}
-.totals{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:14px 0 10px}
+.totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(74px,1fr));gap:6px;margin:14px 0 10px}
 .tot{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 4px;text-align:center}
 .tot b{display:block;font-size:20px;line-height:1.2}
 .tot span{font-size:11px;color:var(--muted)}
@@ -746,7 +785,8 @@ def board_html(data):
         who = f"検品担当 {run}" if run and e.get("stage") == "inspect" else f"上司 {run}／担当 {worker}" if run and worker and worker != run else f"実行 {run}" if run else ""
         title = {"start": "作業票を作成", "fail": f"{label}：不合格（{len(e.get('reasons', []))}件）", "review_wait": f"{label}：機械の検査に合格。上司の確認待ち",
                  "review_return": f"{label}：上司が差し戻し", "pass": f"{label}：合格", "inspect_return": f"検品で差し戻し（{LABELS.get(e.get('back'), '')}からやり直し）",
-                 "hold": "保留にした", "resume": "再開した", "done": "完了", "permit": "公開の許可証を出した"}.get(e.get("kind"), e.get("kind", ""))
+                 "hold": "保留にした", "resume": "再開した", "done": "完了", "permit": "公開の許可証を出した",
+                 "take": f"{label}：{'上司' if e.get('role') == 'supervisor' else '担当'}が受け取った", "begin": f"{label}：着手（保存ファイルが動いた）"}.get(e.get("kind"), e.get("kind", ""))
         lines = [x for x in [e.get("line"), e.get("supervisor")] + list(e.get("reasons", [])) + [f"注意：{f}" for f in e.get("flags", [])] + [who] if x]
         body = "<ul>" + "".join(f"<li>{esc(str(x))}</li>" for x in lines) + "</ul>" if lines else ""
         return f'<li><time>{esc(when(e.get("at")))}</time><div><span class="t {esc(str(e.get("kind")))}">{esc(title)}</span>{body}</div></li>'
@@ -760,7 +800,10 @@ def board_html(data):
         moving = "" if a["status"] in ("done", "held") else " data-open"
         notes = [f'<p class="note redo">やり直し：{esc(redo)}</p>' if redo else '<p class="note">やり直し：なし</p>',
                  f'<p class="note">{esc(a["research"])}</p>',
-                 f'<p class="note">{esc(a["supervisor"])}　｜　<span data-at="{esc(a["updated_at"], quote=True)}"{moving}>最後の動き {esc(when(a["updated_at"]))}</span></p>']
+                 f'<p class="note">{esc(a["supervisor"])}　｜　<span data-at="{esc(a.get("moved_at") or a["updated_at"], quote=True)}"{moving}>最後の動き {esc(when(a.get("moved_at") or a["updated_at"]))}</span></p>']
+        if a.get("phase"):
+            took = f'{when(a["take_at"])}（実行 {a["take_run"]}）' if a["take_at"] else "まだ"
+            notes.insert(0, f'<p class="note{"" if a["phase"] == "doing" else " redo"}">渡した：{esc(when(a["opened_at"]))}　→　受け取り：{esc(took)}　→　着手：{esc(when(a["begun_at"]) if a["begun_at"] else "まだ")}　→　提出：まだ</p>')
         if a["hold_reason"]:
             notes.insert(0, f'<p class="note redo">保留の理由：{esc(a["hold_reason"])}</p>')
         if a["url"]:
@@ -787,7 +830,7 @@ def board_html(data):
 
     t = data["totals"]
     totals = "".join(f'<div class="tot"><b>{t[k]}</b><span>{label}</span></div>' for k, label in
-                     (("working", "提出待ち"), ("review", "確認待ち"), ("redo", "やり直し中"), ("held", "保留"), ("done", "完了")))
+                     (("waiting", "受け取り待ち"), ("taken", "未着手"), ("doing", "作業中"), ("review", "確認待ち"), ("redo", "やり直し中"), ("held", "保留"), ("done", "完了")))
     nav = "".join(f'<a href="#f{i}">{esc(f["floor_id"])}（{len(f["articles"]) + f["archive_total"]}）</a>' for i, f in enumerate(data["floors"]))
     floors, overview = "", ""
     for i, f in enumerate(data["floors"]):
@@ -821,7 +864,8 @@ def board_html(data):
             f'<meta name="robots" content="noindex"><title>記事の進行ボード</title><style>{BOARD_CSS}</style></head><body><main>'
             f'<h1>記事の進行ボード</h1><p class="sub"><span data-at="{esc(data["generated_at"], quote=True)}">最終更新 {esc(when(data["generated_at"], "%Y/%m/%d %H:%M"))}</span>　｜　{t["sites"]}サイト・{t["articles"]}記事{quota_line}</p>'
             '<p class="sub">この画面は、作業票がコマンドの結果から自動で作っています。担当や上司の自己申告ではありません。'
-            '「提出待ち」は、その工程の成果物がまだ作業票に出されていない状態です。動いているかどうかは「最後の動き」の時間で見ます。</p>'
+            '「受け取り待ち」は、担当がまだその工程の指示を受け取っていない状態。「未着手」は、受け取ったあと保存ファイルがまだ動いていない状態。'
+            '「作業中」は、保存ファイルが動いた跡がある状態です。受け取りは担当が next を実行した記録、着手はファイルの更新時刻から読み取ります。</p>'
             '<p class="stalled" id="stalled" hidden>30分以上動きのない記事があります。Dotに「続けて」と送ると、途中の記事から再開します。</p>'
             f'{held_note}<div class="totals">{totals}</div><nav class="nav">{nav}</nav>{overview}{body}</main>{BOARD_JS}</body></html>\n')
 
@@ -2068,13 +2112,19 @@ def research_line(job):
     return line + ("｜不足：" + "、".join(short) if short else "｜不足なし")
 
 
-def status_line(job):
+HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自身が next を --run-id つきで実行する（＝受け取った）。保存ファイルが動けば「作業中」、submit で提出になる。"
+                "\n「受け取り待ち」「未着手」のまま動かない作業票は、渡したつもりで届いていない。待たずに、担当を立て直して next から実行させる。")
+
+
+def status_line(job, d=None):
     if job["state"] == "held":
         where = f"保留（{job.get('hold_reason', '')[:30]}）"
     elif job["stage"] == "done":
         where = "完了（下書きまで）" if job["state"] == "done_draft" else "完了"
     else:
         where = f"工程{STAGES.index(job['stage']) + 1}/{len(STAGES)} {LABELS[job['stage']]}"
+        if d:
+            where += f"（{article_view(job, d)['status_label']}）"
     return f"{job['job_id']}｜{job['keyword']}｜{where}｜{research_line(job)}｜{supervisor_note(job)}"
 
 
@@ -2143,7 +2193,25 @@ def cmd_start(a):
 
 def cmd_next(a):
     d = Path(a.job).expanduser().resolve()
-    print(brief(load_job(d), d))
+    job = load_job(d)
+    run = text_of(getattr(a, "run_id", None))
+    live = job["stage"] != "done" and job["state"] != "held"
+    note = ""
+    if live and run:
+        events = job.get("events") or []
+        last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
+        role = "supervisor" if last and last.get("kind") == "review_wait" else ""
+        opened = next((e["at"] for e in reversed(events) if e.get("kind") in OPENERS + ("review_wait",)), job["created_at"])
+        if not any(e.get("kind") == "take" and e.get("stage") == job["stage"] and e.get("run_id") == run and text_of(e.get("role")) == role and e["at"] >= opened for e in events):
+            log(job, "take", job["stage"], run_id=run, role=role)
+            job["updated_at"] = now()
+            write_json(d / "job.json", job)
+        note = f"\n受け取りを記録しました（実行 {run}）。着手は、このフォルダの保存ファイルが動いた時刻から自動で読み取ります。"
+    elif live:
+        note = "\n※ 受け取りは未記録です。担当自身が --run-id <自分の実行ID> を付けて next を実行すると、受け取りとして記録されます。"
+    print(brief(job, d) + note)
+    if live and run:
+        print("\n" + write_board(d.parent))
     return 0
 
 
@@ -2151,6 +2219,13 @@ def cmd_submit(a):
     code = submit(a)
     print("\n" + write_board(Path(a.job).expanduser().resolve().parent))
     return code
+
+
+def note_begin(job, d):
+    hand = handoff(job, d)
+    if hand["begun_at"] and not any(e.get("kind") == "begin" and e.get("stage") == job["stage"] and e.get("at", "") >= hand["opened_at"] for e in job.get("events", [])):
+        log(job, "begin", job["stage"])
+        job["events"][-1]["at"] = hand["begun_at"]
 
 
 def submit(a):
@@ -2163,6 +2238,7 @@ def submit(a):
     if not run_id:
         sys.exit("--run-id に、この実行を区別できるIDを指定してください")
     stage = job["stage"]
+    note_begin(job, d)
     job["attempts"][stage] += 1
     errors = []
     # 合格済みの成果物が後から変わっていないかを確かめる
@@ -2295,10 +2371,11 @@ def cmd_status(a):
         if not found:
             print("途中の作業票はありません。次の記事の作業票を start で作ってください。")
             return 0
-        print(f"途中の作業票：{len(found)}件。新しい記事を始める前に、上から順に進めます（やり直し中 → 上司の確認待ち → 提出待ち）。")
+        print(f"途中の作業票：{len(found)}件。新しい記事を始める前に、上から順に進めます（やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中）。")
         for _, _, j, d in found:
-            print(status_line(j))
-            print(f"  → 続き：{me} next --job {d}")
+            print(status_line(j, d))
+            print(f"  → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID>")
+        print(HANDOFF_NOTE)
         return 0
     if a.job:
         jobs = [load_job(Path(a.job).expanduser())]
@@ -2426,10 +2503,11 @@ def cmd_today(a):
     print(f"今日（{today[5:7]}/{today[8:]}）のノルマ：{len(planned)}サイト・合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
           f"・進行中{len(active)}・これから{sum(c['room'] for c in planned)}｜同時に進めるのは{limit}件まで")
     if active:
-        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 提出待ち の順。記事ごとに別の担当を立てて並行で進めてよい）")
+        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順。記事ごとに別の担当を立てて並行で進めてよい）")
         for _, _, j, d in active:
-            print("  " + status_line(j))
-            print(f"    → 続き：{me} next --job {d}")
+            print("  " + status_line(j, d))
+            print(f"    → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID>")
+        print(HANDOFF_NOTE)
     slots, picks = max(0, limit - len(active)), []
     while slots and any(c["room"] and c["waiting"] for c in planned):
         for c in planned:
@@ -2484,6 +2562,8 @@ def main(argv=None):
     for name, fn in (("next", cmd_next), ("resume", cmd_resume), ("permit", cmd_permit)):
         s = sub.add_parser(name)
         s.add_argument("--job", required=True)
+        if name == "next":
+            s.add_argument("--run-id", default="", help="この工程を受け取る担当の実行ID。付けると「受け取った」と記録される")
         s.set_defaults(fn=fn)
     s = sub.add_parser("submit")
     s.add_argument("--job", required=True)

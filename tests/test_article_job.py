@@ -484,13 +484,13 @@ class ArticleJobTests(unittest.TestCase):
         j = Job(self, supervise="on")
         board = Path(j.tmp.name) / "progress.html"
         self.assertIn("進行ボード：", j.out)
-        self.assertIn("提出待ち｜工程1/7 リサーチ", board.read_text(encoding="utf-8"))
+        self.assertIn("受け取り待ち｜工程1/7 リサーチ", board.read_text(encoding="utf-8"))
         j.do_research(youtube=3)
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 1)
         self.assertIn("進行ボード：", out)
         page = board.read_text(encoding="utf-8")
-        for text in ("やり直し中｜工程1/7 リサーチ", "やり直し：リサーチ 不合格1回", "リサーチ：不合格（", "YouTubeが一覧3件・深読み3件", "上司 boss-1／担当 maker-1"):
+        for text in ("やり直し：受け取り待ち｜工程1/7 リサーチ", "やり直し：リサーチ 不合格1回", "リサーチ：不合格（", "YouTubeが一覧3件・深読み3件", "上司 boss-1／担当 maker-1"):
             self.assertIn(text, page)
         j.do_research()
         j.submit("boss-1", "maker-1")
@@ -509,7 +509,7 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
         self.assertEqual([e["kind"] for e in j.job["events"]], ["start", "fail", "review_wait", "review_return", "review_wait", "pass"])
         page = board.read_text(encoding="utf-8")
-        for text in ("提出待ち｜工程2/7 構成・執筆", "リサーチ：合格", "上司が確かめた内容（12項目）", "リサーチ：上司の判定は差し戻し（6項目）", "リサーチ：上司の判定は合格（6項目）", '<a href="https://example.com/official" rel="noopener">', "上司が見た内容：上司が開いて見えた内容 S1", '<span class="ok">合う</span>', "30分以上動きのない記事があります", "data-open>最後の動き", "上司の確認 6項目（担当と別の実行）", "検索10／競合5／公式1", "上司確認1/4（差し戻し1）"):
+        for text in ("受け取り待ち｜工程2/7 構成・執筆", "リサーチ：合格", "上司が確かめた内容（12項目）", "リサーチ：上司の判定は差し戻し（6項目）", "リサーチ：上司の判定は合格（6項目）", '<a href="https://example.com/official" rel="noopener">', "上司が見た内容：上司が開いて見えた内容 S1", '<span class="ok">合う</span>', "30分以上動きのない記事があります", "data-open>最後の動き", "上司の確認 6項目（担当と別の実行）", "検索10／競合5／公式1", "上司確認1/4（差し戻し1）"):
             self.assertIn(text, page)
         state = json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8"))
         self.assertEqual((state["totals"]["sites"], state["totals"]["articles"], state["totals"]["working"]), (1, 1, 1))
@@ -909,6 +909,76 @@ class ArticleJobTests(unittest.TestCase):
         j.review("write")
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 0, out)
+
+    def backdate(self, j, minutes=10):
+        """作業票の記録を過去へずらす（工程が開いてから時間がたった状態を作る）。"""
+        job = j.job
+        shift = lambda v: (datetime.fromisoformat(v) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+        for e in job["events"]:
+            e["at"] = shift(e["at"])
+        job["created_at"], job["updated_at"] = shift(job["created_at"]), shift(job["updated_at"])
+        j.put("job.json", job)
+
+    def test_board_separates_received_started_and_submitted(self):
+        j = Job(self, supervise="on")
+        text = lambda: (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+        totals = lambda: json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8"))["totals"]
+        kinds = lambda: [e["kind"] for e in j.job["events"]]
+        self.assertIn("受け取り待ち｜工程1/7 リサーチ", text())
+        self.assertIn("受け取り：まだ", text())
+        out = run(["next", "--job", str(j.dir)])[1]                       # 実行IDなしでは、受け取りにならない
+        self.assertIn("受け取りは未記録です", out)
+        self.assertEqual(kinds(), ["start"])
+        out = run(["next", "--job", str(j.dir), "--run-id", "maker-1"])[1]  # 担当が実行IDを付けて受け取る
+        self.assertIn("受け取りを記録しました（実行 maker-1）", out)
+        self.assertIn("進行ボード：", out)
+        run(["next", "--job", str(j.dir), "--run-id", "maker-1"])           # 同じ担当の2回目は、記録を増やさない
+        self.assertEqual(kinds(), ["start", "take"])
+        self.assertIn("受け取った（未着手）｜工程1/7 リサーチ", text())
+        self.assertIn("（実行 maker-1）", text())
+        self.assertEqual((totals()["waiting"], totals()["taken"], totals()["doing"], totals()["working"]), (0, 1, 0, 1))
+        j.do_research()                                                    # 開いた直後の保存は、ひな形と見分けられないので数えない
+        run(["board", "--jobs-dir", j.tmp.name])
+        self.assertIn("受け取った（未着手）｜工程1/7 リサーチ", text())
+        self.backdate(j)                                                   # 時間がたってから保存ファイルが動いた → 作業中
+        run(["board", "--jobs-dir", j.tmp.name])
+        self.assertIn("作業中｜工程1/7 リサーチ", text())
+        self.assertNotIn("着手：まだ", text())
+        self.assertEqual((totals()["taken"], totals()["doing"]), (0, 1))
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)              # 提出。着手の時刻が、証拠から履歴に入る
+        self.assertEqual(kinds(), ["start", "take", "begin", "review_wait"])
+        run(["next", "--job", str(j.dir), "--run-id", "boss-1"])           # 確認待ちの間に受け取るのは上司
+        self.assertEqual((j.job["events"][-1]["kind"], j.job["events"][-1]["role"]), ("take", "supervisor"))
+        j.review("research")
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(kinds().count("begin"), 1)
+        for word in ("受け取り待ち｜工程2/7 構成・執筆", "リサーチ：担当が受け取った", "リサーチ：着手（保存ファイルが動いた）", "リサーチ：上司が受け取った", "リサーチ：合格"):
+            self.assertIn(word, text())
+        self.assertEqual((totals()["waiting"], totals()["taken"], totals()["doing"]), (1, 0, 0))
+
+    def test_redo_also_shows_whether_it_was_received_and_started(self):
+        j = Job(self, supervise="on")
+        text = lambda: (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+        j.put("research.json", {"intent": ""})
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 1)
+        self.assertIn("やり直し：受け取り待ち｜工程1/7 リサーチ", text())
+        run(["next", "--job", str(j.dir), "--run-id", "maker-2"])
+        self.assertIn("やり直し：受け取った（未着手）｜工程1/7 リサーチ", text())
+        self.backdate(j)
+        j.do_research()
+        run(["board", "--jobs-dir", j.tmp.name])
+        self.assertIn("やり直し中｜工程1/7 リサーチ", text())
+        self.assertEqual(j.submit("boss-1", "maker-2")[0], 2)
+        self.assertEqual([e["kind"] for e in j.job["events"]], ["start", "fail", "take", "begin", "review_wait"])
+
+    def test_open_list_tells_the_worker_to_take_the_job_with_its_own_run_id(self):
+        j = Job(self, supervise="on")
+        out = run(["status", "--open", "--jobs-dir", j.tmp.name])[1]
+        for word in ("工程1/7 リサーチ（受け取り待ち）", f"next --job {j.dir} --run-id <担当の実行ID>", "やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中", "渡したつもりで届いていない"):
+            self.assertIn(word, out)
+        run(["next", "--job", str(j.dir), "--run-id", "maker-1"])
+        self.assertIn("工程1/7 リサーチ（受け取った（未着手））", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
 
     def test_supervisor_cannot_rubber_stamp(self):
         j = Job(self, supervise="on")
