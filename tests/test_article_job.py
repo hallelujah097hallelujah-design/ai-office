@@ -633,16 +633,16 @@ class ArticleJobTests(unittest.TestCase):
         j = Job(self, supervise="on")
         jobs = j.tmp.name
         code, out = run(["plan", "--jobs-dir", jobs, "--floor", "floor-1", "--daily", "1", "--add", "K2"])
-        self.assertIn("サブエージェントは GPT-6.3 Astra・推論レベル Ultra", out)
+        self.assertIn("サブエージェントは GPT-6.3 Astra・推論レベル Extra High", out)
         for cmd in (["today", "--jobs-dir", jobs], ["status", "--open", "--jobs-dir", jobs]):
             out = run(cmd)[1]
-            for word in ("リサーチ・分析・執筆・上司の確認・検品は、サブエージェントに任せる", "サブエージェントは「GPT-6.3 Astra・推論レベル Ultra」で起動する",
-                         "使える中でいちばん上のモデルと推論レベルで進め", "調べる仕事（公式情報・検索結果・体験の声）だけを並列にし", "同じ投稿の編集と公開は、1人ずつ", '--model "<使ったモデル・推論レベル>"'):
+            for word in ("リサーチ・分析・執筆・上司の確認・検品は、サブエージェントに任せる", "サブエージェントは「GPT-6.3 Astra・推論レベル Extra High」で起動する",
+                         "指定にいちばん近い、使える組み合わせで進め", "指定より上の推論レベルへ、勝手に上げない", "調べる仕事（公式情報・検索結果・体験の声）だけを並列にし", "同じ投稿の編集と公開は、1人ずつ", '--model "<使ったモデル・推論レベル>"'):
                 self.assertIn(word, out)
         self.assertIn("サブエージェントに分けて並列で進めてよい", run(["next", "--job", str(j.dir)])[1])
-        run(["next", "--job", str(j.dir), "--run-id", "maker-1", "--model", "GPT-6.3 Astra・Ultra"])
-        self.assertEqual(j.job["events"][-1]["model"], "GPT-6.3 Astra・Ultra")
-        self.assertIn("（実行 maker-1｜GPT-6.3 Astra・Ultra）", (Path(jobs) / "progress.html").read_text(encoding="utf-8"))
+        run(["next", "--job", str(j.dir), "--run-id", "maker-1", "--model", "GPT-6.3 Astra・Extra High"])
+        self.assertEqual(j.job["events"][-1]["model"], "GPT-6.3 Astra・Extra High")
+        self.assertIn("（実行 maker-1｜GPT-6.3 Astra・Extra High）", (Path(jobs) / "progress.html").read_text(encoding="utf-8"))
         code, out = run(["plan", "--jobs-dir", jobs, "--agent-model", "自分の契約で使える最上位モデル", "--agent-effort", "High"])   # 使えるモデルが違う人は、自分のものに変えられる
         self.assertIn("サブエージェントは 自分の契約で使える最上位モデル・推論レベル High", out)
         self.assertIn("サブエージェントは「自分の契約で使える最上位モデル・推論レベル High」で起動する", run(["today", "--jobs-dir", jobs])[1])

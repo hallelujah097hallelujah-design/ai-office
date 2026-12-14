@@ -210,7 +210,7 @@ class TemplateTests(unittest.TestCase):
                              ("rules/article-production.md", "「着手予定の記事は、すべて終わりました」と出るまで繰り返す"),
                              ("rules/article-production.md", "1日の記事数は最低ラインである"),
                              ("rules/orchestration.md", "夜だけ・決まった時刻だけに動く運用にしない"),
-                             ("rules/orchestration.md", "標準は「GPT-6.3 Astra・推論レベル Ultra」で"),
+                             ("rules/orchestration.md", "標準は「GPT-6.3 Astra・推論レベル Extra High」で"),
                              ("rules/orchestration.md", "同じ投稿を2人が同時に編集しない"),
                              ("templates/schedule-prompts.md", "24時間、設定できる最短の間隔（目安は1時間ごと）で登録する"),
                              ("templates/schedule-prompts.md", "サブエージェントに任せ、記事どうしは並列に進める"),

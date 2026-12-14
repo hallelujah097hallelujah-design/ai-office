@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-14e"
+BUILD = "2026-12-14f"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -637,7 +637,7 @@ def load_plan(base):
     return plan
 
 
-AGENT_DEFAULT = ("GPT-6.3 Astra", "Ultra")
+AGENT_DEFAULT = ("GPT-6.3 Astra", "Extra High")
 
 
 def agent_spec(plan):
@@ -649,7 +649,7 @@ def agent_spec(plan):
 def agent_note(plan):
     model, effort = agent_spec(plan)
     return (f"\n担当の立て方：リサーチ・分析・執筆・上司の確認・検品は、サブエージェントに任せる。運営Dot本体は、配る・受け渡しを記録する・下書き保存と公開を行う・本人へ報告する。"
-            f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、使える中でいちばん上のモデルと推論レベルで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。"
+            f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、指定にいちばん近い、使える組み合わせで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。指定より上の推論レベルへ、勝手に上げない。"
             "\n記事どうしは並列に進める。1つの記事の中では、調べる仕事（公式情報・検索結果・体験の声）だけを並列にし、執筆 → 検品 → 公開は順番に行う。同じ投稿の編集と公開は、1人ずつ。")
 
 
@@ -2640,7 +2640,7 @@ def main(argv=None):
         s.add_argument("--job", required=True)
         if name == "next":
             s.add_argument("--run-id", default="", help="この工程を受け取る担当の実行ID。付けると「受け取った」と記録される")
-            s.add_argument("--model", default="", help="この担当が動いているモデルと推論レベル（例：GPT-6.3 Astra・Ultra）。受け取りと一緒に記録される")
+            s.add_argument("--model", default="", help="この担当が動いているモデルと推論レベル（例：GPT-6.3 Astra・Extra High）。受け取りと一緒に記録される")
         s.set_defaults(fn=fn)
     s = sub.add_parser("submit")
     s.add_argument("--job", required=True)
