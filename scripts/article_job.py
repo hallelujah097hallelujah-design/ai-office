@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-14f"
+BUILD = "2026-12-15a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -400,8 +400,14 @@ def permit_seal(p):
 
 
 def permit_encode(p):
-    data = json.dumps(dict(p, seal=permit_seal(p)), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # ASCIIだけのJSONにする。こうすると許可証に「--」が現れず、本文のコメント（<!-- … -->）に入れても、WordPressの掃除（kses）で形が変わらない。
+    data = json.dumps(dict(p, seal=permit_seal(p)), ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return "aio1." + base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def permit_comment(token):
+    """本文の末尾に入れる形の許可証。どの接続（WordPress.com連携・REST API・中継）でも使え、公開のときに関所が取り除く。"""
+    return f"<!-- aio-permit:{token} -->"
 
 
 def permit_token(job, d):
@@ -567,7 +573,7 @@ def handoff(job, d=None):
         floor_ts, times = datetime.fromisoformat(opened).timestamp() + 5, []  # 工程が開いた瞬間に作業票が置くひな形は数えない
         for path in Path(d).rglob("*"):
             rel = path.relative_to(d).parts
-            if path.is_file() and rel[0] != "reviews" and path.name not in ("job.json", "permit.txt") and not path.name.endswith(".tmp"):
+            if path.is_file() and rel[0] != "reviews" and path.name not in ("job.json", "permit.txt", "permit_comment.txt") and not path.name.endswith(".tmp"):
                 m = path.stat().st_mtime
                 if m > floor_ts:
                     times.append(m)
@@ -2018,14 +2024,15 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         "publish": f"""フロアの permissions に公開の委任があることを確かめてから、下書き保存した同じ投稿を公開（または予約）する。新しく投稿し直さない。
 
 サイトに関所（公開ゲート）が入っているときは、公開の前に許可証を付ける。
-入っているかは、GET <サイト>/wp-json/aio-gate/v1/status（WP-CLIなら wp aio-gate status）が応答するかで分かる。
+入っているかは、GET <サイト>/wp-json/aio-gate/v1/status が「動いています」を返すかで分かる（認証は要らない。WP-CLIなら wp aio-gate status）。
   1. {me} permit --job {d}
      aio1. で始まる1行（公開の許可証）が出る。permit.txt にも保存される。72時間有効で、この投稿にだけ使える。
-  2. その1行を投稿に付ける。
+  2. その1行を投稿に付ける。使っている接続でできるものを1つ選ぶ。
+     どの接続でも使える：permit が出した「<!-- aio-permit:… -->」の1行を、本文の末尾にそのまま足して保存する（公開のときに関所が取り除く）。
      REST API：POST <サイト>/wp-json/aio-gate/v1/permit に {{"post_id": <投稿ID>, "token": "<その1行>"}}
      WP-CLI：wp aio-gate permit <投稿ID> <その1行> --path=<WordPressの場所>
   3. 下書き保存した同じ投稿を、公開（または予約）する。
-  許可証のない公開は、関所が止める（REST APIでは 403 と理由が返る）。止まったら、表示された理由を直す。
+  許可証のない公開は、関所が止める（公開の操作がエラーになり、理由が返る。投稿は下書きのまま）。止まったら、表示された理由を直す。
   関所を外す・止める・避ける操作（ファイルの削除、設定やデータベースの書き換えなど）はしない（rules/publish-gate.md）。
 公開後に、投稿の状態・公開URL・本文・画像を読み直す。委任が未記録のフロアでは公開せず、完成稿として残して hold する。
 
@@ -2450,9 +2457,13 @@ def cmd_permit(a):
     log(job, "permit", "publish", line=f"投稿ID {post_id}。72時間有効")
     job["updated_at"] = now()
     write_json(d / "job.json", job)
+    (d / "permit_comment.txt").write_text(permit_comment(token) + "\n", encoding="utf-8")
     print(f"公開の許可証（投稿ID {post_id} 専用・72時間有効）。次の1行を、そのまま関所に渡します。\n\n{token}\n")
-    print(f"付け方（REST API）：POST <サイト>/wp-json/aio-gate/v1/permit に {{\"post_id\": {post_id}, \"token\": \"<上の1行>\"}}\n"
-          f"付け方（WP-CLI）：wp aio-gate permit {post_id} <上の1行> --path=<WordPressの場所>\n付けたあと、同じ投稿を公開（または予約）します。許可証は {d / 'permit.txt'} にも保存しました。")
+    print(f"付け方は3つ。使っている接続でできるものを1つ選びます。\n"
+          f"付け方（どの接続でも使える）：次の1行を、投稿の本文の末尾にそのまま足して保存する。公開のときに関所が取り除くので、読者には見えません。\n\n{permit_comment(token)}\n\n"
+          f"付け方（REST API）：POST <サイト>/wp-json/aio-gate/v1/permit に {{\"post_id\": {post_id}, \"token\": \"<上の1行>\"}}\n"
+          f"付け方（WP-CLI）：wp aio-gate permit {post_id} <上の1行> --path=<WordPressの場所>\n付けたあと、同じ投稿を公開（または予約）します。"
+          f"許可証は {d / 'permit.txt'} に、本文に足す1行は {d / 'permit_comment.txt'} にも保存しました。")
     return 0
 
 

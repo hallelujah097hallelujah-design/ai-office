@@ -1562,6 +1562,11 @@ function wp_parse_url($url, $component = -1) { return parse_url($url, $component
 require $argv[1];
 $out = array();
 foreach (json_decode(file_get_contents($argv[2]), true) as $case) {
+    if (isset($case['content'])) {
+        // 本文に入れた許可証：取り出した許可証と、取り除いたあとの本文を返す。
+        $out[] = array('token' => aio_gate_token_in_content($case['content']), 'stripped' => aio_gate_strip_token($case['content']));
+        continue;
+    }
     $r = aio_gate_verify($case['token'], $case['post_id']);
     $out[] = array('ok' => $r['ok'], 'reason' => $r['reason']);
 }
@@ -1605,6 +1610,9 @@ class PublishGateTests(unittest.TestCase):
         token = (j.dir / "permit.txt").read_text(encoding="utf-8").strip()
         self.assertIn(token, out)
         self.assertIn("wp aio-gate permit 123 ", out)
+        self.assertIn(f"<!-- aio-permit:{token} -->", out)
+        self.assertEqual((j.dir / "permit_comment.txt").read_text(encoding="utf-8").strip(), f"<!-- aio-permit:{token} -->")
+        self.assertIn("本文の末尾にそのまま足して保存する", run(["next", "--job", str(j.dir)])[1])
         self.assertIn('/wp-json/aio-gate/v1/permit に {"post_id": 123, "token": "<上の1行>"}', out)
         self.assertRegex(token, r"^aio1\.[A-Za-z0-9_-]+$")
         body = token[5:]
@@ -1667,6 +1675,41 @@ class PublishGateTests(unittest.TestCase):
             self.assertIn(reason, result["reason"])
         for home in ("https://www.example.com", "http://EXAMPLE.com:8443/blog/"):
             self.assertTrue(self.verify([{"token": good, "post_id": 123}], home=home)[0]["ok"], home)
+
+    def test_permit_never_contains_a_double_dash_so_it_survives_inside_an_html_comment(self):
+        # WordPressは、権限の低い利用者が保存した本文のコメントの「--」を「-」に直す。許可証に「--」があると、本文に入れた許可証が壊れる。
+        import random
+        rnd = random.Random(20261215)
+        for n in range(400):
+            token = aj.permit_encode(self.payload(
+                job_id="".join(rnd.choice("abc>~-みんシム窓口0123") for _ in range(rnd.randint(8, 40))),
+                host=rnd.choice(["example.com", "日本語ドメイン.jp", "a-b--c.example.org", "xn--eckwd4c7c.xn--zckzah"]),
+                post_id=rnd.randint(1, 10 ** 7), article_sha256="".join(rnd.choice("0123456789abcdef") for _ in range(64))))
+            self.assertRegex(token, r"^aio1\.[A-Za-z0-9_-]+$")
+            self.assertNotIn("--", token, n)
+            self.assertFalse(token.endswith("-"), n)
+            self.assertEqual(aj.permit_comment(token), f"<!-- aio-permit:{token} -->")
+
+    @unittest.skipUnless(shutil.which("php"), "php がない環境では省く")
+    def test_gate_reads_the_permit_from_the_post_content_and_removes_it(self):
+        good = aj.permit_encode(self.payload())
+        japanese = aj.permit_encode(self.payload(job_id="20261215-みんシム-1-abcd1234"))
+        body = "<!-- wp:heading -->\n<h2>見出し</h2>\n<!-- /wp:heading -->\n\n<!-- wp:paragraph -->\n<p>本文です。</p>\n<!-- /wp:paragraph -->"
+        cases = [
+            {"content": body + "\n" + aj.permit_comment(good)},
+            {"content": body + f"\n\n<!--aio-permit:{good}-->\n"},
+            {"content": aj.permit_comment(japanese) + "\n" + body},
+            {"content": body},
+            {"content": body + "\n<!-- aio-permit:ここに許可証 -->"},
+            {"token": japanese, "post_id": 123},
+        ]
+        got = self.verify(cases)
+        self.assertEqual(got[0], {"token": good, "stripped": body})
+        self.assertEqual(got[1], {"token": good, "stripped": body})
+        self.assertEqual(got[2], {"token": japanese, "stripped": body})
+        self.assertEqual(got[3], {"token": "", "stripped": body})
+        self.assertEqual(got[4]["token"], "")
+        self.assertTrue(got[5]["ok"], got[5])
 
 
 if __name__ == "__main__":
