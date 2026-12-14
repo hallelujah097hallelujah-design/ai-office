@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-14d"
+BUILD = "2026-12-14e"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -560,7 +560,7 @@ def handoff(job, d=None):
     events = job.get("events") or []
     opened = next((e["at"] for e in reversed(events) if e.get("kind") in OPENERS), job.get("created_at") or "")
     take = next((e for e in reversed(events) if e.get("kind") == "take" and e.get("stage") == job.get("stage") and not e.get("role") and e.get("at", "") >= opened), None)
-    out = {"opened_at": opened, "take_at": (take or {}).get("at", ""), "take_run": text_of((take or {}).get("run_id")), "begun_at": "", "moved_at": ""}
+    out = {"opened_at": opened, "take_at": (take or {}).get("at", ""), "take_run": text_of((take or {}).get("run_id")), "take_model": text_of((take or {}).get("model")), "begun_at": "", "moved_at": ""}
     if not d or not opened:
         return out
     try:
@@ -618,7 +618,7 @@ def article_view(job, d=None):
             "hold_reason": job.get("hold_reason", "") if job["state"] == "held" else "", "url": url if URL.match(url) else "",
             "fails": sum(x["fails"] for x in steps), "returns": sum(x["returns"] for x in steps),
             "created_at": job["created_at"], "updated_at": job["updated_at"], "events": events, "reviews": review_views(d), "dir": str(d) if d else "",
-            "phase": phase, "opened_at": hand.get("opened_at", ""), "take_at": hand.get("take_at", ""), "take_run": hand.get("take_run", ""),
+            "phase": phase, "opened_at": hand.get("opened_at", ""), "take_at": hand.get("take_at", ""), "take_run": hand.get("take_run", ""), "take_model": hand.get("take_model", ""),
             "begun_at": hand.get("begun_at", ""), "moved_at": max(job["updated_at"], hand.get("moved_at", ""))}
 
 
@@ -632,7 +632,25 @@ def load_plan(base):
     plan.setdefault("parallel", 5)
     if not isinstance(plan.get("sites"), dict):
         plan["sites"] = {}
+    if not isinstance(plan.get("agents"), dict):
+        plan["agents"] = {}
     return plan
+
+
+AGENT_DEFAULT = ("GPT-6.3 Astra", "Ultra")
+
+
+def agent_spec(plan):
+    """サブエージェントを立てるときのモデルと推論レベル。plan --agent-model / --agent-effort で、オフィスごとに変えられる。"""
+    agents = plan.get("agents") if isinstance(plan.get("agents"), dict) else {}
+    return text_of(agents.get("model")) or AGENT_DEFAULT[0], text_of(agents.get("effort")) or AGENT_DEFAULT[1]
+
+
+def agent_note(plan):
+    model, effort = agent_spec(plan)
+    return (f"\n担当の立て方：リサーチ・分析・執筆・上司の確認・検品は、サブエージェントに任せる。運営Dot本体は、配る・受け渡しを記録する・下書き保存と公開を行う・本人へ報告する。"
+            f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、使える中でいちばん上のモデルと推論レベルで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。"
+            "\n記事どうしは並列に進める。1つの記事の中では、調べる仕事（公式情報・検索結果・体験の声）だけを並列にし、執筆 → 検品 → 公開は順番に行う。同じ投稿の編集と公開は、1人ずつ。")
 
 
 def jst_day(value):
@@ -656,9 +674,14 @@ def day_counts(base, plan=None):
         done_today = sum(1 for j in mine if j["stage"] == "done" and jst_day(j["updated_at"]) == today)
         active = sum(1 for j in mine if j["stage"] != "done" and j["state"] != "held")
         daily = int(site.get("daily", 0) or 0)
+        pace = "daily" if site.get("pace") == "daily" else "continuous"
+        waiting = [k for k in site.get("keywords", []) if k not in used]
+        left_today = max(0, daily - done_today - active)
         out[floor] = {"floor": floor, "site": text_of(site.get("site")), "daily": daily, "done_today": done_today, "open": active,
                       "held": sum(1 for j in mine if j["state"] == "held"), "done_total": sum(1 for j in mine if j["stage"] == "done"),
-                      "waiting": [k for k in site.get("keywords", []) if k not in used], "room": max(0, daily - done_today - active),
+                      "waiting": waiting, "pace": pace, "left_today": left_today,
+                      # continuous＝着手予定がある限り続ける（1日の本数は最低ライン）。daily＝1日の本数で止める
+                      "room": len(waiting) if pace == "continuous" else left_today,
                       "publish_mode": site.get("publish_mode", "auto"), "assets": site.get("assets", "official_ok"), "body_size": text_of(site.get("body_size")),
                       "planned": floor in plan["sites"]}
     return today, out, jobs
@@ -804,7 +827,7 @@ def board_html(data):
                  f'<p class="note">{esc(a["research"])}</p>',
                  f'<p class="note">{esc(a["supervisor"])}　｜　<span data-at="{esc(a.get("moved_at") or a["updated_at"], quote=True)}"{moving}>最後の動き {esc(when(a.get("moved_at") or a["updated_at"]))}</span></p>']
         if a.get("phase"):
-            took = f'{when(a["take_at"])}（実行 {a["take_run"]}）' if a["take_at"] else "まだ"
+            took = f'{when(a["take_at"])}（実行 {a["take_run"]}{"｜" + a["take_model"] if a.get("take_model") else ""}）' if a["take_at"] else "まだ"
             notes.insert(0, f'<p class="note{"" if a["phase"] == "doing" else " redo"}">渡した：{esc(when(a["opened_at"]))}　→　受け取り：{esc(took)}　→　着手：{esc(when(a["begun_at"]) if a["begun_at"] else "まだ")}　→　提出：まだ</p>')
         if a["hold_reason"]:
             notes.insert(0, f'<p class="note redo">保留の理由：{esc(a["hold_reason"])}</p>')
@@ -1890,6 +1913,8 @@ def brief(job, d):
     r, w, f = SKILLS / "yamaken-seo-research", SKILLS / "yamaken-seo-writing", SKILLS / "yamaken-seo-finish"
     body = {
         "research": f"""この工程が合格するまで、本文を書かない。
+調べる仕事は、サブエージェントに分けて並列で進めてよい（例：公式情報／検索結果の上位と下位の差・LSI・PAA／YouTube・知恵袋などの体験の声）。
+分けたときも、1つにまとめて保存し submit するのは、この工程を受け取った担当1人が行う。
 
 読むもの（この3つ）
   {r}/SKILL.md
@@ -2209,7 +2234,7 @@ def cmd_next(a):
         role = "supervisor" if last and last.get("kind") == "review_wait" else ""
         opened = next((e["at"] for e in reversed(events) if e.get("kind") in OPENERS + ("review_wait",)), job["created_at"])
         if not any(e.get("kind") == "take" and e.get("stage") == job["stage"] and e.get("run_id") == run and text_of(e.get("role")) == role and e["at"] >= opened for e in events):
-            log(job, "take", job["stage"], run_id=run, role=role)
+            log(job, "take", job["stage"], run_id=run, role=role, model=text_of(getattr(a, "model", ""))[:60])
             job["updated_at"] = now()
             write_json(d / "job.json", job)
         note = f"\n受け取りを記録しました（実行 {run}）。着手は、このフォルダの保存ファイルが動いた時刻から自動で読み取ります。"
@@ -2380,8 +2405,9 @@ def cmd_status(a):
         print(f"途中の作業票：{len(found)}件。新しい記事を始める前に、上から順に進めます（やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中）。")
         for _, _, j, d in found:
             print(status_line(j, d))
-            print(f"  → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID>")
+            print(f"  → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID> --model \"<使ったモデル・推論レベル>\"")
         print(HANDOFF_NOTE)
+        print(agent_note(load_plan(Path(a.jobs_dir).expanduser().resolve())))
         return 0
     if a.job:
         jobs = [load_job(Path(a.job).expanduser())]
@@ -2486,6 +2512,9 @@ def cmd_plan(a):
     plan, changed = load_plan(base), False
     if a.parallel:
         plan["parallel"], changed = max(1, a.parallel), True
+    for key, value in (("model", a.agent_model), ("effort", a.agent_effort)):
+        if value:
+            plan["agents"][key], changed = value.strip(), True
     for src in a.voice_add or []:
         src = Path(src).expanduser()
         if src.is_file() and src.stat().st_size >= 600:
@@ -2506,7 +2535,7 @@ def cmd_plan(a):
                 (style_dir(base, a.floor) / src.name).write_bytes(src.read_bytes())
             else:
                 print(f"見本に登録できません（PNG・JPEG・WebPの画像ファイルを指定してください）：{src}")
-        for key, value in (("site", a.site), ("daily", a.daily), ("publish_mode", a.publish_mode), ("assets", a.assets), ("body_size", a.body_size)):
+        for key, value in (("site", a.site), ("daily", a.daily), ("publish_mode", a.publish_mode), ("assets", a.assets), ("body_size", a.body_size), ("pace", a.pace)):
             if value not in (None, ""):
                 site[key] = value
         new = list(a.add or [])
@@ -2517,12 +2546,12 @@ def cmd_plan(a):
     if changed:
         write_json(base / "plan.json", plan)
     _, counts, _ = day_counts(base, plan)
-    print(f"ノルマ表（同時に進める記事は{plan['parallel']}件まで｜文体見本{len(voice_samples(base))}件）")
+    print(f"ノルマ表（同時に進める記事は{plan['parallel']}件まで｜文体見本{len(voice_samples(base))}件｜サブエージェントは {'・推論レベル '.join(agent_spec(plan))}）")
     if not plan["sites"]:
         print("  まだサイトがありません。plan --floor <サイト名> --site <URL> --daily <1日の記事数> --add \"<キーワード>\" で登録します。")
     for floor in plan["sites"]:
         c = counts[floor]
-        print(f"  {floor}｜1日{c['daily']}記事｜{'下書きまで' if c['publish_mode'] == 'draft_only' else '公開まで'}｜公式素材を{'使わない' if c['assets'] == 'no_official' else '使う（本人が許可済み）'}"
+        print(f"  {floor}｜{'1日' + str(c['daily']) + '記事まで' if c['pace'] == 'daily' else '1日' + str(c['daily']) + '記事以上（着手予定がある限り続ける）'}｜{'下書きまで' if c['publish_mode'] == 'draft_only' else '公開まで'}｜公式素材を{'使わない' if c['assets'] == 'no_official' else '使う（本人が許可済み）'}"
               f"｜キーワード残り{len(c['waiting'])}件｜デザイン見本{len(style_samples(base, floor))}枚｜{c['site']}")
     print("\n" + write_board(base))
     return 0
@@ -2536,20 +2565,23 @@ def cmd_today(a):
     planned = [c for c in counts.values() if c["planned"]]
     active = sorted(((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, d) for j, d in jobs if j["stage"] != "done" and j["state"] != "held"),
                     key=lambda x: (x[0], x[1]))
-    print(f"今日（{today[5:7]}/{today[8:]}）のノルマ：{len(planned)}サイト・合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
-          f"・進行中{len(active)}・これから{sum(c['room'] for c in planned)}｜同時に進めるのは{limit}件まで")
+    print(f"今日（{today[5:7]}/{today[8:]}）：{len(planned)}サイト｜1日の最低ライン 合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
+          f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜同時に進めるのは{limit}件まで｜時間帯を問わず、着手予定がある限り続ける")
     if active:
         print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順。記事ごとに別の担当を立てて並行で進めてよい）")
         for _, _, j, d in active:
             print("  " + status_line(j, d))
-            print(f"    → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID>")
+            print(f"    → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID> --model \"<使ったモデル・推論レベル>\"")
         print(HANDOFF_NOTE)
     slots, picks = max(0, limit - len(active)), []
+    for c in planned:
+        c["had"] = len(c["waiting"])  # 配る前の、着手予定の件数
     while slots and any(c["room"] and c["waiting"] for c in planned):
         for c in planned:
             if slots and c["room"] and c["waiting"]:
                 picks.append((c, c["waiting"].pop(0)))
                 c["room"] -= 1
+                c["left_today"] = max(0, c["left_today"] - 1)
                 slots -= 1
     if picks:
         print(f"\n2. 新しく始める記事（{len(picks)}件）")
@@ -2558,18 +2590,23 @@ def cmd_today(a):
             print(f"  {c['floor']}：{me} start --jobs-dir {base} --floor \"{c['floor']}\"{site} --keyword \"{kw}\" --publish-mode {c['publish_mode']} --assets {c['assets']}" + (f" --body-size {c['body_size']}" if c["body_size"] else ""))
     elif any(c["room"] and c["waiting"] for c in planned):
         print("\n2. 同時に進める上限に達しています。途中の作業票が完了・保留になったら、もう一度 today を実行します。")
-    short = [c for c in planned if c["room"] and not c["waiting"]]
+    short = [c for c in planned if c["left_today"] and not c["waiting"]]
     for c in short:
-        print(f"\n注意：{c['floor']} はキーワードが足りません（今日あと{c['room']}記事分）。台帳や記事リストから補えるなら plan --floor \"{c['floor']}\" --add で足す。補えなければ、本人に聞かずに1日のまとめへ書く。")
+        print(f"\n注意：{c['floor']} はキーワードが足りません（今日あと{c['left_today']}記事分）。台帳や記事リストから補えるなら plan --floor \"{c['floor']}\" --add で足す。補えなければ、本人に聞かずに1日のまとめへ書く。")
     for c in planned:
         if c["daily"] and c["done_today"] >= c["daily"]:
-            print(f"\n達成：{c['floor']} 今日 {c['done_today']}/{c['daily']}")
+            more = "" if c["pace"] == "daily" or not c["had"] else f"（最低ラインは達成。着手予定があと{c['had']}件あるので続ける）"
+            print(f"\n達成：{c['floor']} 今日 {c['done_today']}/{c['daily']}{more}")
     if not planned:
         print("\nノルマ表がありません。plan でサイトと1日の記事数を登録してください。")
     elif not active and not picks and not any(c["room"] and c["waiting"] for c in planned):
-        print("\n今日のノルマはすべて達成しました。" if not short else "\n今日進められる記事はここまでです（キーワード待ち）。")
+        if any(c["pace"] == "daily" and c["waiting"] for c in planned):
+            print("\n1日の記事数で止める設定のサイトは、今日の分が終わりました。日付が変わったら、続きをすぐ始めます。")
+        else:
+            print("\n着手予定の記事は、すべて終わりました。新しいキーワードが登録されたら、時間帯を問わずすぐ始めます。" if not short else "\nいま進められる記事はここまでです（キーワード待ち）。")
     else:
-        print("\n表示された作業が終わったら、もう一度 today を実行します。「今日のノルマはすべて達成しました」と表示されるまで繰り返します。合格を報告しただけで止まりません。")
+        print(agent_note(plan))
+        print("\n表示された作業が終わったら、すぐにもう一度 today を実行します。昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します。合格を報告しただけで止まりません。次の定期実行を待ちません。")
     return 0
 
 
@@ -2603,6 +2640,7 @@ def main(argv=None):
         s.add_argument("--job", required=True)
         if name == "next":
             s.add_argument("--run-id", default="", help="この工程を受け取る担当の実行ID。付けると「受け取った」と記録される")
+            s.add_argument("--model", default="", help="この担当が動いているモデルと推論レベル（例：GPT-6.3 Astra・Ultra）。受け取りと一緒に記録される")
         s.set_defaults(fn=fn)
     s = sub.add_parser("submit")
     s.add_argument("--job", required=True)
@@ -2632,6 +2670,9 @@ def main(argv=None):
     s.add_argument("--body-size", default=None, help="本文の画像の寸法（例：1200x675）")
     s.add_argument("--add-file", default="", help="キーワードを1行に1つ書いたファイル")
     s.add_argument("--parallel", type=int, default=0, help="同時に進める記事の上限（標準5）")
+    s.add_argument("--pace", choices=["continuous", "daily"], default=None, help="continuous（標準）＝着手予定がある限り続ける。daily＝1日の記事数で止める")
+    s.add_argument("--agent-model", default="", help=f"サブエージェントのモデル（標準 {AGENT_DEFAULT[0]}）。オフィス全体に効く")
+    s.add_argument("--agent-effort", default="", help=f"サブエージェントの推論レベル（標準 {AGENT_DEFAULT[1]}）。オフィス全体に効く")
     s.set_defaults(fn=cmd_plan)
     s = sub.add_parser("today")
     s.add_argument("--jobs-dir", required=True)

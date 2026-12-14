@@ -582,10 +582,10 @@ class ArticleJobTests(unittest.TestCase):
         run(["plan", "--jobs-dir", jobs, "--floor", "サイトA", "--site", "https://a.example.com", "--daily", "3", "--add", "A1", "--add", "A2", "--add", "A3", "--add", "A4"])
         run(["plan", "--jobs-dir", jobs, "--floor", "サイトB", "--site", "https://b.example.com", "--daily", "2", "--publish-mode", "draft_only", "--add", "B1"])
         code, out = run(["plan", "--jobs-dir", jobs, "--floor", "サイトC", "--daily", "1", "--assets", "no_official", "--add", "C1", "--add", "C1", "--parallel", "4"])
-        for text in ("同時に進める記事は4件まで", "サイトA｜1日3記事｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事｜下書きまで", "サイトC｜1日1記事｜公開まで｜公式素材を使わない｜キーワード残り1件"):
+        for text in ("同時に進める記事は4件まで", "サイトA｜1日3記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事以上（着手予定がある限り続ける）｜下書きまで", "サイトC｜1日1記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使わない｜キーワード残り1件"):
             self.assertIn(text, out)
         code, out = run(["today", "--jobs-dir", jobs])
-        self.assertIn("3サイト・合計6記事｜完了0・進行中0・これから6｜同時に進めるのは4件まで", out)
+        self.assertIn("3サイト｜1日の最低ライン 合計6記事｜完了0・進行中0・着手予定6｜同時に進めるのは4件まで｜時間帯を問わず、着手予定がある限り続ける", out)
         self.assertIn("2. 新しく始める記事（4件）", out)
         starts = [line for line in out.splitlines() if " start --jobs-dir " in line]
         self.assertEqual([line.split("：")[0].strip() for line in starts], ["サイトA", "サイトB", "サイトC", "サイトA"])
@@ -594,7 +594,7 @@ class ArticleJobTests(unittest.TestCase):
         for floor, kw, extra in (("サイトA", "A1", []), ("サイトB", "B1", ["--publish-mode", "draft_only"]), ("サイトC", "C1", ["--assets", "no_official"]), ("サイトA", "A2", [])):
             run(["start", "--jobs-dir", jobs, "--floor", floor, "--keyword", kw, "--supervise", "off"] + extra)
         code, out = run(["today", "--jobs-dir", jobs])
-        self.assertIn("完了0・進行中4・これから2", out)
+        self.assertIn("完了0・進行中4・着手予定2", out)
         self.assertIn("1. 途中の作業票を先に進める（4件", out)
         self.assertIn("2. 同時に進める上限に達しています", out)
         held = next(p for p in Path(jobs).iterdir() if p.is_dir() and json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"] == "C1")
@@ -604,6 +604,48 @@ class ArticleJobTests(unittest.TestCase):
         page = (Path(jobs) / "progress.html").read_text(encoding="utf-8")
         for text in ("今日のノルマ 0/6記事", '<table class="ov">', "今日 0/3・進行中2・保留0・完了0・キーワード残り2", "保留の記事が1件あります"):
             self.assertIn(text, page)
+
+    def test_work_continues_past_the_daily_minimum_while_keywords_remain(self):
+        j = Job(self)
+        jobs = j.tmp.name
+        run(["plan", "--jobs-dir", jobs, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1", "--add", "ケノン 口コミ", "--add", "K2", "--add", "K3"])
+        j.through(None)
+        code, out = run(["today", "--jobs-dir", jobs])
+        self.assertIn("達成：floor-1 今日 1/1（最低ラインは達成。着手予定があと2件あるので続ける）", out)
+        self.assertIn("2. 新しく始める記事（2件）", out)
+        for word in ('--keyword "K2"', '--keyword "K3"', "昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します", "次の定期実行を待ちません"):
+            self.assertIn(word, out)
+        code, out = run(["plan", "--jobs-dir", jobs, "--floor", "floor-1", "--pace", "daily"])   # 1日の本数で止めたいサイトは、そう設定できる
+        self.assertIn("floor-1｜1日1記事まで｜", out)
+        code, out = run(["today", "--jobs-dir", jobs])
+        self.assertNotIn(" start --jobs-dir ", out)
+        self.assertIn("達成：floor-1 今日 1/1\n", out + "\n")
+        self.assertIn("今日の分が終わりました。日付が変わったら、続きをすぐ始めます", out)
+        run(["plan", "--jobs-dir", jobs, "--floor", "floor-1", "--pace", "continuous"])
+        for kw in ("K2", "K3"):
+            run(["start", "--jobs-dir", jobs, "--floor", "floor-1", "--keyword", kw, "--supervise", "off"])
+        for d in Path(jobs).iterdir():
+            if d.is_dir() and (d / "job.json").is_file() and json.loads((d / "job.json").read_text(encoding="utf-8"))["stage"] != "done":
+                run(["hold", "--job", str(d), "--reason", "公式ページが開けず確認できないため保留"])
+        self.assertIn("着手予定の記事は、すべて終わりました。新しいキーワードが登録されたら、時間帯を問わずすぐ始めます", run(["today", "--jobs-dir", jobs])[1])
+
+    def test_sub_agents_are_named_with_their_model_and_recorded_when_they_take_a_job(self):
+        j = Job(self, supervise="on")
+        jobs = j.tmp.name
+        code, out = run(["plan", "--jobs-dir", jobs, "--floor", "floor-1", "--daily", "1", "--add", "K2"])
+        self.assertIn("サブエージェントは GPT-6.3 Astra・推論レベル Ultra", out)
+        for cmd in (["today", "--jobs-dir", jobs], ["status", "--open", "--jobs-dir", jobs]):
+            out = run(cmd)[1]
+            for word in ("リサーチ・分析・執筆・上司の確認・検品は、サブエージェントに任せる", "サブエージェントは「GPT-6.3 Astra・推論レベル Ultra」で起動する",
+                         "使える中でいちばん上のモデルと推論レベルで進め", "調べる仕事（公式情報・検索結果・体験の声）だけを並列にし", "同じ投稿の編集と公開は、1人ずつ", '--model "<使ったモデル・推論レベル>"'):
+                self.assertIn(word, out)
+        self.assertIn("サブエージェントに分けて並列で進めてよい", run(["next", "--job", str(j.dir)])[1])
+        run(["next", "--job", str(j.dir), "--run-id", "maker-1", "--model", "GPT-6.3 Astra・Ultra"])
+        self.assertEqual(j.job["events"][-1]["model"], "GPT-6.3 Astra・Ultra")
+        self.assertIn("（実行 maker-1｜GPT-6.3 Astra・Ultra）", (Path(jobs) / "progress.html").read_text(encoding="utf-8"))
+        code, out = run(["plan", "--jobs-dir", jobs, "--agent-model", "自分の契約で使える最上位モデル", "--agent-effort", "High"])   # 使えるモデルが違う人は、自分のものに変えられる
+        self.assertIn("サブエージェントは 自分の契約で使える最上位モデル・推論レベル High", out)
+        self.assertIn("サブエージェントは「自分の契約で使える最上位モデル・推論レベル High」で起動する", run(["today", "--jobs-dir", jobs])[1])
 
     def test_finished_articles_from_earlier_days_are_folded_into_one_line_each(self):
         j = Job(self)
