@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AIオフィスの関所（公開ゲート）
  * Description: WP-CLIとアプリケーションパスワードからの記事公開を、作業票の許可証があるときだけ通します。管理画面からの手動公開は止めません。
- * Version: 1.0.0
+ * Version: 1.1.0
  * Author: AI Office
  * License: GPL-2.0-or-later
  *
@@ -13,6 +13,8 @@
  * 止めないもの：管理画面にログインした人の操作、公開済みの記事の更新、予約した記事の自動公開、固定ページ。
  *
  * 許可証は、作業票（scripts/article_job.py permit）が検品に合格した記事にだけ出す1行（aio1. で始まる）。
+ * 付け方：WP-CLI は「wp aio-gate permit <投稿ID> <許可証>」。REST API は「POST /wp-json/aio-gate/v1/permit」に post_id と token。
+ *         公開の要求そのものに aio_permit として添えてもよい。状態と記録は「GET /wp-json/aio-gate/v1/status」でも読める。
  * 許可証の合い印は、写し間違いや途中で切れたものを見分けるためのもので、暗号の鍵ではない。
  * この関所は「作業票を通さない公開」を止めるための仕組みで、サーバーに入れる相手の悪意までは防げない。
  */
@@ -23,7 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( defined( 'AIO_GATE_VERSION' ) ) {
 	return;
 }
-define( 'AIO_GATE_VERSION', '1.0.0' );
+define( 'AIO_GATE_VERSION', '1.1.0' );
 define( 'AIO_GATE_META', '_aio_permit' );
 if ( ! defined( 'AIO_GATE_MAX_AGE' ) ) {
 	define( 'AIO_GATE_MAX_AGE', 72 * HOUR_IN_SECONDS );
@@ -150,7 +152,7 @@ function aio_gate_log( $kind, $post_id, $title, $route, $detail ) {
 /** 公開を止めて、次にやることを伝える。 */
 function aio_gate_stop( $post_id, $reason ) {
 	$message = sprintf(
-		'AIオフィスの関所：この記事は公開できません（理由：%1$s）。作業票の検品に合格してから、article_job.py permit の出力（aio1. で始まる1行）を「wp aio-gate permit %2$s <許可証>」で投稿に付け、もう一度公開してください。関所を外す・止める・避ける操作はしません。作業票を使わない公開は、本人が管理画面から行います。',
+		'AIオフィスの関所：この記事は公開できません（理由：%1$s）。作業票の検品に合格してから、article_job.py permit の出力（aio1. で始まる1行）を投稿に付け、もう一度公開してください。付け方は、WP-CLIなら「wp aio-gate permit %2$s <許可証>」、REST APIなら「POST /wp-json/aio-gate/v1/permit」に post_id と token です。関所を外す・止める・避ける操作はしません。作業票を使わない公開は、本人が管理画面から行います。',
 		$reason,
 		$post_id ? (int) $post_id : '<投稿ID>'
 	);
@@ -203,9 +205,12 @@ function aio_gate_filter( $data, $postarr = array(), $unsanitized_postarr = arra
 	if ( ! aio_gate_is_new_publication( $data['post_status'], $old ) ) {
 		return $data;
 	}
+	global $aio_gate_request_token;
 	$token = '';
 	if ( isset( $postarr['meta_input'][ AIO_GATE_META ] ) ) {
 		$token = $postarr['meta_input'][ AIO_GATE_META ];
+	} elseif ( ! empty( $aio_gate_request_token ) ) {
+		$token = $aio_gate_request_token;
 	} elseif ( ! empty( $_SERVER['HTTP_X_AIO_PERMIT'] ) ) {
 		$token = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_AIO_PERMIT'] ) );
 	} elseif ( $post_id ) {
@@ -248,6 +253,107 @@ function aio_gate_backstop( $new, $old, $post ) {
 	aio_gate_stop( $post->ID, $result['reason'] );
 }
 add_action( 'transition_post_status', 'aio_gate_backstop', 1, 3 );
+
+/** REST APIの要求に aio_permit として添えられた許可証を覚えておく（公開の要求と同時に渡せるように）。 */
+function aio_gate_capture( $response, $handler, $request ) {
+	global $aio_gate_request_token;
+	$token = $request->get_param( 'aio_permit' );
+	if ( is_string( $token ) && '' !== trim( $token ) ) {
+		$aio_gate_request_token = trim( $token );
+	}
+	return $response;
+}
+add_filter( 'rest_request_before_callbacks', 'aio_gate_capture', 10, 3 );
+
+/** REST APIの窓口。サーバーに入れない接続でも、許可証を付ける・状態と記録を読むことができる。 */
+function aio_gate_rest_routes() {
+	register_rest_route(
+		'aio-gate/v1',
+		'/status',
+		array(
+			'methods'             => 'GET',
+			'permission_callback' => function () {
+				return current_user_can( 'edit_posts' );
+			},
+			'callback'            => 'aio_gate_rest_status',
+		)
+	);
+	register_rest_route(
+		'aio-gate/v1',
+		'/permit',
+		array(
+			'methods'             => 'POST',
+			'permission_callback' => function ( $request ) {
+				return current_user_can( 'edit_post', (int) $request['post_id'] );
+			},
+			'callback'            => 'aio_gate_rest_permit',
+			'args'                => array(
+				'post_id' => array(
+					'required' => true,
+					'type'     => 'integer',
+				),
+				'token'   => array(
+					'required' => true,
+					'type'     => 'string',
+				),
+			),
+		)
+	);
+}
+add_action( 'rest_api_init', 'aio_gate_rest_routes' );
+
+function aio_gate_rest_status() {
+	$kinds = array(
+		'pass'   => '通した',
+		'block'  => '止めた',
+		'switch' => '入・切',
+	);
+	$log   = get_option( 'aio_gate_log', array() );
+	$rows  = array();
+	foreach ( array_slice( is_array( $log ) ? $log : array(), 0, 20 ) as $row ) {
+		$rows[] = array(
+			'at'      => gmdate( 'c', (int) $row['at'] ),
+			'result'  => isset( $kinds[ $row['kind'] ] ) ? $kinds[ $row['kind'] ] : $row['kind'],
+			'post_id' => (int) $row['post_id'],
+			'title'   => $row['title'],
+			'route'   => aio_gate_route_label( $row['route'] ),
+			'detail'  => $row['detail'],
+		);
+	}
+	return rest_ensure_response(
+		array(
+			'gate'             => 'AIオフィスの関所',
+			'version'          => AIO_GATE_VERSION,
+			'enabled'          => aio_gate_enabled(),
+			'state'            => aio_gate_enabled() ? '動いています' : '止まっています（本人が管理画面で止めた）',
+			'site'             => aio_gate_host( home_url() ),
+			'post_types'       => aio_gate_types(),
+			'permit_max_hours' => AIO_GATE_MAX_AGE / HOUR_IN_SECONDS,
+			'log'              => $rows,
+		)
+	);
+}
+
+function aio_gate_rest_permit( $request ) {
+	$post = get_post( (int) $request['post_id'] );
+	if ( ! $post || ! in_array( $post->post_type, aio_gate_types(), true ) ) {
+		return new WP_Error( 'aio_gate_no_post', '投稿が見つかりません（ID ' . (int) $request['post_id'] . '）', array( 'status' => 404 ) );
+	}
+	$token  = trim( (string) $request['token'] );
+	$result = aio_gate_verify( $token, $post->ID );
+	if ( ! $result['ok'] ) {
+		return new WP_Error( 'aio_gate_bad_permit', '許可証を付けられません（理由：' . $result['reason'] . '）', array( 'status' => 400 ) );
+	}
+	update_post_meta( $post->ID, AIO_GATE_META, $token );
+	return rest_ensure_response(
+		array(
+			'ok'      => true,
+			'post_id' => $post->ID,
+			'job_id'  => $result['permit']['job_id'],
+			'message' => '許可証を付けました。この投稿は公開できます。',
+		)
+	);
+}
 
 /** 関所の入・切は、管理画面にログインした管理者だけが変えられる。 */
 function aio_gate_keep_switch( $new, $old ) {

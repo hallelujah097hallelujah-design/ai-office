@@ -1556,11 +1556,13 @@ class PublishGateTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("permit --job", run(["next", "--job", str(j.dir)])[1])
         self.assertIn("wp aio-gate permit <投稿ID>", run(["next", "--job", str(j.dir)])[1])
+        self.assertIn('/wp-json/aio-gate/v1/permit に {"post_id": <投稿ID>, "token": "<その1行>"}', run(["next", "--job", str(j.dir)])[1])
         code, out = run(["permit", "--job", str(j.dir)])
         self.assertEqual(code, 0, out)
         token = (j.dir / "permit.txt").read_text(encoding="utf-8").strip()
         self.assertIn(token, out)
         self.assertIn("wp aio-gate permit 123 ", out)
+        self.assertIn('/wp-json/aio-gate/v1/permit に {"post_id": 123, "token": "<上の1行>"}', out)
         self.assertRegex(token, r"^aio1\.[A-Za-z0-9_-]+$")
         body = token[5:]
         p = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))

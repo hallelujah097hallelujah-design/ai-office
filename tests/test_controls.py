@@ -153,6 +153,8 @@ class TemplateTests(unittest.TestCase):
                              ("rules/publishing.md", "許可証のない公開は、サイトの側で止まる"),
                              ("rules/publish-gate.md", "わざと止めさせて、動くことを確かめる"),
                              ("rules/publish-gate.md", "scripts/article_job.py permit --job"),
+                             ("rules/publish-gate.md", "POST /wp-json/aio-gate/v1/permit"),
+                             ("rules/publish-gate.md", "運営Dotは置かれるのを待ち、その間は下書きまでで止める"),
                              ("rules/access-keys.md", "外す・止める・書き換える・避ける操作をしない"),
                              ("templates/schedule-prompts.md", "scripts/article_job.py start"),
                              ("templates/schedule-prompts.md", "scripts/article_job.py status"),
