@@ -1,18 +1,22 @@
 """Release integration tests using disposable local Git repositories only."""
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import auto_release
-from build_release import REPOSITORY, build
+from build_release import build
+
+REPOSITORY = "example-owner/ai-office"
 
 
 def local_git(repo, *args):
@@ -38,7 +42,7 @@ class AutoReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, path)
         self.commit_all("test fixture sources")
-        initial = build(self.repo, "3.0.0")
+        initial = build(self.repo, "3.0.0", REPOSITORY)
         content_commit = self.commit_all("test fixture release")
         self.initial_pointer = {
             "schema_version": 1, "repository": REPOSITORY, "version": "3.0.0",
@@ -100,15 +104,40 @@ class AutoReleaseTests(unittest.TestCase):
         self.assertEqual(local_git(self.repo, "status", "--porcelain"), "")
         loader = auto_release.load_validator(self.repo)
         observed = []
-        def read_git(path, commit="main", source_dir=None):
+        def read_git(path, commit="main", source_dir=None, repository=None):
+            self.assertEqual(repository, REPOSITORY)
             observed.append((path, commit))
             ref = "HEAD" if commit == "main" else commit
             return auto_release.git(self.repo, "show", f"{ref}:{path}")
         with patch.object(loader, "read_source", side_effect=read_git):
-            loaded = loader.fetch_bundle(self.parent / "cache")
+            loaded = loader.fetch_bundle(self.parent / "cache", repository=REPOSITORY)
         self.assertEqual(loaded["content_commit"], result["content_commit"])
         self.assertTrue(all(ref == result["content_commit"] for path, ref in observed if path != "manifest.json"))
         self.assertTrue((self.repo / "dist/ai-office-v3.0.1-students.zip").is_file())
+
+    def test_student_zip_carries_the_rules_and_works_with_no_connection(self):
+        self.change_source()
+        auto_release.release(self.repo, expected_head=self.base)
+        unpacked = self.parent / "attached-to-a-students-dot"
+        with zipfile.ZipFile(self.repo / "dist/ai-office-v3.0.1-students.zip") as archive:
+            archive.extractall(unpacked)
+        skill = unpacked / "ai-office"
+        pointer = json.loads((skill / "bundle/manifest.json").read_text())
+        self.assertEqual((pointer["source"], pointer["version"], pointer["repository"]), ("bundle", "3.0.1", "ai-office/bundled"))
+        with zipfile.ZipFile(self.repo / "dist/ai-office-v3.0.1-students.zip") as archive:
+            carrying = [name for name in archive.namelist() if REPOSITORY.encode() in archive.read(name)]
+        self.assertEqual(carrying, [], "the ZIP given to students must not name the publisher's repository")
+        spec = importlib.util.spec_from_file_location("student_loader", skill / "scripts/fetch_rules.py")
+        student_loader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(student_loader)
+        with patch.object(student_loader.urllib.request, "urlopen", side_effect=AssertionError("a student's Dot must not connect to the publisher")):
+            loaded = student_loader.fetch_bundle(self.parent / "student-cache")
+        self.assertEqual((loaded["transport"], loaded["version"]), ("bundled", "3.0.1"))
+        release = json.loads((self.repo / "releases/3.0.1.json").read_text())
+        self.assertEqual(loaded["file_count"], len(release["files"]))
+        self.assertEqual((Path(loaded["directory"]) / "rules/permissions.md").read_text(), "Changed test fixture rules\n")
+        second = build(self.repo, "3.0.1")
+        self.assertEqual(second["zip_sha256"], hashlib.sha256((self.repo / "dist/ai-office-v3.0.1-students.zip").read_bytes()).hexdigest())
 
     def test_dirty_tree_and_wrong_head_are_rejected_before_generation(self):
         self.write("notes.txt", "uncommitted fixture\n")

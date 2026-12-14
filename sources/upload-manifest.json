@@ -5,8 +5,8 @@
       "type": "uploaded_markdown",
       "original_name": "サイト設計・構造 見直しマニュアル（全サイト共通・AI指示つき）(2).md",
       "path": "sources/site-structure/site-structure-manual.md",
-      "sha256": "e1edaa3d9d3d6ba7cf95262264310e90173f99e102a321c77cd72ca4981071e9",
-      "preservation": "byte-identical"
+      "sha256": "d17d98b040da6ea47d8e25a261bfb8c7f8108291d65f04d138d1e659a07d363d",
+      "preservation": "modified", "original_sha256": "e1edaa3d9d3d6ba7cf95262264310e90173f99e102a321c77cd72ca4981071e9", "modified_at": "2026-12-14", "note": "生徒へ配る版から、個人名と特定のサイト名（関連資料の題名）を外した。手順の内容は変えていない"
     },
     {
       "type": "uploaded_skill",

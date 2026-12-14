@@ -154,7 +154,11 @@ class TemplateTests(unittest.TestCase):
                              ("rules/publish-gate.md", "わざと止めさせて、動くことを確かめる"),
                              ("rules/publish-gate.md", "scripts/article_job.py permit --job"),
                              ("rules/publish-gate.md", "POST /wp-json/aio-gate/v1/permit"),
-                             ("rules/publish-gate.md", "運営Dotは置かれるのを待ち、その間は下書きまでで止める"),
+                             ("rules/publish-gate.md", "本人が入れるのを待ち、その間は下書きまでで止める"),
+                             ("rules/publish-gate.md", "scripts/article_job.py gate-zip --out"),
+                             ("rules/publish-gate.md", "配布元のサーバーやアカウントは使わない"),
+                             ("rules/operating-model.md", "配布元のGitHubやサーバーには接続しない"),
+                             ("rules/release-management.md", "生徒のDotは、配布元のGitHub・サーバー・Cloudflareに接続しない"),
                              ("rules/access-keys.md", "外す・止める・書き換える・避ける操作をしない"),
                              ("templates/schedule-prompts.md", "scripts/article_job.py start"),
                              ("templates/schedule-prompts.md", "scripts/article_job.py status"),
@@ -345,8 +349,8 @@ class LoaderTests(unittest.TestCase):
             data = ("test-only " + name).encode()
             path.write_bytes(data)
             entries.append({"path": rel, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-        self.release = {"schema_version": 1, "repository": loader.REPOSITORY, "version": "3.0.0", "files": entries}
-        self.pointer = {"schema_version": 1, "repository": loader.REPOSITORY, "version": "3.0.0", "min_loader_version": "3.0.0", "content_commit": "a" * 40, "release_manifest_path": "releases/3.0.0.json"}
+        self.release = {"schema_version": 1, "repository": "example-owner/ai-office", "version": "3.0.0", "files": entries}
+        self.pointer = {"schema_version": 1, "repository": "example-owner/ai-office", "version": "3.0.0", "min_loader_version": "3.0.0", "content_commit": "a" * 40, "release_manifest_path": "releases/3.0.0.json"}
         self.write_manifest()
 
     def write_manifest(self):
@@ -403,8 +407,73 @@ class LoaderTests(unittest.TestCase):
         self.pointer["min_loader_version"] = "3.0.0"
         self.pointer["repository"] = "different-owner/ai-office"
         self.write_manifest()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Release repository mismatch"):
             loader.fetch_bundle(self.cache, self.root)
+
+    def test_default_source_is_the_copy_shipped_with_the_skill_and_needs_no_network(self):
+        with patch.object(loader, "BUNDLE_DIR", self.root), patch.object(loader.urllib.request, "urlopen", side_effect=AssertionError("must not connect")):
+            result = loader.fetch_bundle(self.cache)
+            self.assertEqual((result["transport"], result["file_count"]), ("bundled", 5))
+            lock = Path(result["directory"]) / ".manifest.lock.json"
+            self.assertEqual(loader.fetch_bundle(self.cache, locked_manifest=lock)["transport"], "verified-cache")
+            (self.root / "rules/permissions.md").write_text("tampered in the bundle")
+            with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+                loader.fetch_bundle(Path(self.tmp.name) / "cache-2")
+
+    def test_nothing_is_fetched_when_there_is_no_bundle_and_no_repository_was_named(self):
+        with patch.object(loader, "BUNDLE_DIR", Path(self.tmp.name) / "no-bundle"), patch.object(loader.urllib.request, "urlopen", side_effect=AssertionError("must not connect")):
+            with self.assertRaisesRegex(ValueError, "--repository"):
+                loader.fetch_bundle(self.cache)
+
+    def test_a_named_repository_is_the_only_place_the_loader_connects_to(self):
+        seen = []
+
+        def fake(path, commit="main", source_dir=None, repository=None):
+            seen.append(repository)
+            return (self.root / path).read_bytes()
+
+        with patch.object(loader, "BUNDLE_DIR", Path(self.tmp.name) / "no-bundle"), patch.object(loader, "read_source", side_effect=fake):
+            self.assertEqual(loader.fetch_bundle(self.cache, repository="example-owner/ai-office")["transport"], "github-https")
+            with self.assertRaisesRegex(ValueError, "does not match the requested source"):
+                loader.fetch_bundle(Path(self.tmp.name) / "cache-3", repository="someone-else/ai-office")
+        self.assertEqual(set(seen), {"example-owner/ai-office", "someone-else/ai-office"})
+        with self.assertRaisesRegex(ValueError, "Invalid repository name"):
+            loader.read_source("manifest.json", repository="https://example.com/x")
+        with self.assertRaisesRegex(ValueError, "Choose one source"):
+            loader.fetch_bundle(self.cache, self.root, repository="example-owner/ai-office")
+
+    def test_real_student_zip_names_no_publisher_account_and_unpacks_offline(self):
+        import shutil, zipfile
+        from build_release import ROOTS, build, repository_of
+        copy_root = Path(self.tmp.name) / "repo-copy"
+        for name in ROOTS + ("bootstrap",):
+            shutil.copytree(ROOT / name, copy_root / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copyfile(ROOT / "manifest.json", copy_root / "manifest.json")
+        publisher = repository_of(copy_root)
+        result = build(copy_root, "9.9.9")
+        with zipfile.ZipFile(result["zip"]) as archive:
+            names = archive.namelist()
+            carrying = [name for name in names if publisher.encode() in archive.read(name) or publisher.split("/")[0].encode() in archive.read(name)]
+            archive.extractall(Path(self.tmp.name) / "student")
+        self.assertEqual(carrying, [])
+        for needed in ("ai-office/SKILL.md", "ai-office/scripts/fetch_rules.py", "ai-office/bundle/manifest.json", "ai-office/bundle/releases/9.9.9.json",
+                       "ai-office/bundle/scripts/article_job.py", "ai-office/bundle/templates/wordpress/ai-office-gate.php", "ai-office/bundle/rules/publish-gate.md"):
+            self.assertIn(needed, names)
+        skill = Path(self.tmp.name) / "student/ai-office"
+        student_spec = importlib.util.spec_from_file_location("student_loader_real", skill / "scripts/fetch_rules.py")
+        student_loader = importlib.util.module_from_spec(student_spec)
+        student_spec.loader.exec_module(student_loader)
+        with patch.object(student_loader.urllib.request, "urlopen", side_effect=AssertionError("must not connect")):
+            loaded = student_loader.fetch_bundle(Path(self.tmp.name) / "student-cache")
+        self.assertEqual((loaded["transport"], loaded["version"], loaded["file_count"]), ("bundled", "9.9.9", result["files"]))
+        self.assertEqual((Path(loaded["directory"]) / "scripts/article_job.py").read_bytes(), (ROOT / "scripts/article_job.py").read_bytes())
+
+    def test_skill_names_no_publisher_repository(self):
+        self.assertFalse(hasattr(loader, "REPOSITORY"))
+        for name in ("scripts/fetch_rules.py", "SKILL.md", "references/bootstrap.md"):
+            text = (ROOT / "bootstrap/ai-office" / name).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"github\.com/|githubusercontent\.com/[A-Za-z0-9]|hallelujah", name)
+        self.assertNotIn("hallelujah", (ROOT / "scripts/build_release.py").read_text(encoding="utf-8"))
 
 
 class SourceRecordTests(unittest.TestCase):
@@ -425,7 +494,15 @@ class SourceRecordTests(unittest.TestCase):
         self.assertEqual(modified, ["sources/article-skills/yamaken-seo-writing/SKILL.md",
                                     "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
                                     "sources/article-skills/yamaken-seo-writing/references/structure.md",
-                                    "sources/article-skills/yamaken-seo-writing/references/writing.md"])
+                                    "sources/article-skills/yamaken-seo-writing/references/writing.md",
+                                    "sources/site-structure/site-structure-manual.md"])
+
+    def test_distributed_material_names_no_private_person_or_client_site(self):
+        """生徒へ配る一式に、個人名や取引先のサイト名を残さない。"""
+        for root in ("rules", "sources", "templates", "scripts", "bootstrap"):
+            for path in sorted((ROOT / root).rglob("*")):
+                if path.is_file() and path.suffix in (".md", ".json", ".py", ".php", ".yaml", ".html", ".js", ".txt"):
+                    self.assertNotRegex(path.read_text(encoding="utf-8", errors="ignore"), r"kubotasmile|@kenta|lps-web\.co\.jp|hallelujah097", str(path.relative_to(ROOT)))
 
 
 if __name__ == "__main__":

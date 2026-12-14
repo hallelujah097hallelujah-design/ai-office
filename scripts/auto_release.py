@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_release import REPOSITORY, ROOTS, build
+from build_release import ROOTS, build, repository_of
 
 
 class AutoReleaseError(RuntimeError):
@@ -133,8 +133,7 @@ def release(repo, expected_head=None, push=False):
     validator = load_validator(repo)
     pointer = json.loads(manifest.read_bytes())
     validator.validate_pointer(pointer)
-    if pointer["repository"] != REPOSITORY:
-        raise AutoReleaseError("Unexpected repository")
+    REPOSITORY = repository_of(repo)
     git(repo, "merge-base", "--is-ancestor", pointer["content_commit"], base)
     release_path = pointer["release_manifest_path"]
     previous_bytes = git(repo, "show", f"{pointer['content_commit']}:{release_path}")

@@ -2,11 +2,13 @@
 /**
  * Plugin Name: AIオフィスの関所（公開ゲート）
  * Description: WP-CLIとアプリケーションパスワードからの記事公開を、作業票の許可証があるときだけ通します。管理画面からの手動公開は止めません。
- * Version: 1.1.0
+ * Version: 1.2.0
  * Author: AI Office
  * License: GPL-2.0-or-later
  *
- * 置き場所：wp-content/mu-plugins/ai-office-gate.php（必須プラグイン。有効化の操作は不要）
+ * 入れ方は2つ。どちらでも同じように働く。
+ *   1. 管理画面の「プラグイン → 新規プラグインを追加 → プラグインのアップロード」でZIPを入れて有効化する（サーバーの知識は不要）。
+ *   2. wp-content/mu-plugins/ai-office-gate.php に置く（必須プラグイン。有効化の操作は不要）。
  *
  * 止めるもの：投稿（post）を、下書きなどから「公開」「予約」に変える操作のうち、
  *             WP-CLI（SSH）とアプリケーションパスワード（REST API・XML-RPC）から来たもの。
@@ -25,7 +27,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 if ( defined( 'AIO_GATE_VERSION' ) ) {
 	return;
 }
-define( 'AIO_GATE_VERSION', '1.1.0' );
+define( 'AIO_GATE_VERSION', '1.2.0' );
 define( 'AIO_GATE_META', '_aio_permit' );
 if ( ! defined( 'AIO_GATE_MAX_AGE' ) ) {
 	define( 'AIO_GATE_MAX_AGE', 72 * HOUR_IN_SECONDS );
@@ -253,6 +255,17 @@ function aio_gate_backstop( $new, $old, $post ) {
 	aio_gate_stop( $post->ID, $result['reason'] );
 }
 add_action( 'transition_post_status', 'aio_gate_backstop', 1, 3 );
+
+/** ふつうのプラグインとして入れた場合、AIの経路からの停止は受け付けない。止められるのは、管理画面にログインした人だけ。 */
+function aio_gate_keep_active( $new, $old ) {
+	$me = plugin_basename( __FILE__ );
+	if ( '' !== aio_gate_route() && is_array( $old ) && is_array( $new ) && in_array( $me, $old, true ) && ! in_array( $me, $new, true ) ) {
+		$new[] = $me;
+		aio_gate_log( 'switch', 0, '', aio_gate_route(), '関所のプラグインを止める操作を受け付けなかった' );
+	}
+	return $new;
+}
+add_filter( 'pre_update_option_active_plugins', 'aio_gate_keep_active', 10, 2 );
 
 /** REST APIの要求に aio_permit として添えられた許可証を覚えておく（公開の要求と同時に渡せるように）。 */
 function aio_gate_capture( $response, $handler, $request ) {

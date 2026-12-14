@@ -11,6 +11,7 @@
   hold    進められない作業票を保留にする（理由を残して次の記事へ進むため）
   resume  保留を解く
   permit  検品に合格した記事の「公開の許可証」を出す（サイトの関所に渡す1行）
+  gate-zip  サイトの関所を、WordPressの管理画面からアップロードできるプラグインZIPにする
   board   進行ボード（progress.html）を作り直す。置き場所を --out-dir で覚えさせる
   plan    ノルマ表（サイトごとの1日の記事数とキーワード）を登録・表示する
   today   今日のノルマに対して、先に進める作業票と、新しく始める記事のコマンドを出す
@@ -30,6 +31,7 @@
 import argparse
 import base64
 import hashlib
+import io
 import html as html_lib
 import json
 import os
@@ -44,7 +46,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-14c"
+BUILD = "2026-12-14d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -2428,6 +2430,35 @@ def cmd_permit(a):
     return 0
 
 
+def cmd_gate_zip(a):
+    """関所（templates/wordpress/ai-office-gate.php）を、管理画面からアップロードできるプラグインZIPにする。"""
+    import zipfile
+    source = Path(__file__).resolve().parent.parent / "templates" / "wordpress" / "ai-office-gate.php"
+    if not source.is_file():
+        print(f"関所のファイルがありません：{source}")
+        return 1
+    out = Path(a.out).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "ai-office-gate.zip"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        info = zipfile.ZipInfo("ai-office-gate/ai-office-gate.php", date_time=(2026, 12, 14, 0, 0, 0))
+        info.compress_type, info.external_attr = zipfile.ZIP_DEFLATED, 0o644 << 16
+        z.writestr(info, source.read_bytes())
+    target.write_bytes(buffer.getvalue())
+    version = (re.search(r"Version:\s*([0-9.]+)", source.read_text(encoding="utf-8")) or [None, "?"])[1]
+    print(f"""関所のプラグインZIPを作りました（版 {version}）：{target}
+
+入れるのは本人です（1〜2分。サーバーの知識は要りません）。このZIPを、本人がダウンロードできる形で渡してください。
+  1. WordPressの管理画面で「プラグイン → 新規プラグインを追加 → プラグインのアップロード」を開く。
+  2. このZIPを選び、「今すぐインストール」→「プラグインを有効化」を押す。
+  3. 「ツール → AIオフィスの関所」に「動いています」と出ていれば、入っています。
+
+本人が入れたら、rules/publish-gate.md の表の手順で、わざと止めさせて動くことを確かめます。
+運営Dotは、本人の代わりに管理画面へログインして入れません。入れてもらうまでは、下書きまでで止めます。""")
+    return 0
+
+
 def cmd_resume(a):
     d = Path(a.job).expanduser().resolve()
     job = load_job(d)
@@ -2564,6 +2595,9 @@ def main(argv=None):
     s.add_argument("--supervise", choices=["on", "off"], default="on", help="上司の確認。off は本人が指定したときだけ使う（まとめに「上司確認なし」と表示される）")
     s.add_argument("--publish-mode", choices=["auto", "draft_only"], default="auto")
     s.set_defaults(fn=cmd_start)
+    s = sub.add_parser("gate-zip")
+    s.add_argument("--out", required=True, help="ZIPを書き出すフォルダ")
+    s.set_defaults(fn=cmd_gate_zip)
     for name, fn in (("next", cmd_next), ("resume", cmd_resume), ("permit", cmd_permit)):
         s = sub.add_parser(name)
         s.add_argument("--job", required=True)

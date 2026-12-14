@@ -1,6 +1,6 @@
 # サイト設計・構造 見直しマニュアル（全サイト共通・AI指示つき）
 
-Nov 14, 2026 · @kenta yamaoka
+Nov 14, 2026
 
 このマニュアルは、どのサイトでも、サイト設計と構造を同じ手順で見直すためのものである。人が読んで使える作業手順であり、そのままAIに添付すれば診断と改善作業を任せられる指示書でもある。新規サイトの設計は「新規サイト構造化 設計指示書（AI添付用）」、既存サイトの見直しはこのマニュアルを使う。
 
@@ -280,4 +280,4 @@ T0で記録した数字と比べる。サイトに合わせて指標を選ぶ。
 - [Google 検索セントラル：記事の構造化データ](https://developers.google.com/search/docs/appearance/structured-data/article)
 - [Google 検索セントラル：リンクのrel属性（sponsored・nofollow）](https://developers.google.com/search/docs/crawling-indexing/qualify-outbound-links)
 - [リッチリザルト テスト](https://search.google.com/test/rich-results)
-- 関連資料：「新規サイト構造化 設計指示書（AI添付用）」、「kubotasmile.co.jp/car/ サイト設計診断と改善作業指示書」、「サブスクの窓口 サイト設計 診断レポートと改善設計」
+- 関連資料：「新規サイト構造化 設計指示書（AI添付用）」

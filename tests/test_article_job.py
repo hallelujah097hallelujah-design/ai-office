@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1579,6 +1580,19 @@ class PublishGateTests(unittest.TestCase):
         j.put("article_final.html", FINAL)
         run(["hold", "--job", str(j.dir), "--reason", "公開の委任が未記録のため保留"])
         self.assertIn("保留中です", run(["permit", "--job", str(j.dir)])[1])
+
+    def test_gate_zip_is_an_uploadable_plugin_made_from_the_same_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out = run(["gate-zip", "--out", tmp])
+            self.assertEqual(code, 0, out)
+            for word in ("プラグインのアップロード", "プラグインを有効化", "入れるのは本人です", "本人の代わりに管理画面へログインして入れません"):
+                self.assertIn(word, out)
+            with zipfile.ZipFile(Path(tmp) / "ai-office-gate.zip") as z:
+                self.assertEqual(z.namelist(), ["ai-office-gate/ai-office-gate.php"])
+                self.assertEqual(z.read("ai-office-gate/ai-office-gate.php"), GATE.read_bytes())
+            first = (Path(tmp) / "ai-office-gate.zip").read_bytes()
+            run(["gate-zip", "--out", tmp])
+            self.assertEqual((Path(tmp) / "ai-office-gate.zip").read_bytes(), first)
 
     @unittest.skipUnless(shutil.which("php"), "php がない環境では省く")
     def test_gate_file_has_no_syntax_error(self):

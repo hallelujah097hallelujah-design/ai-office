@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Fetch and verify a pinned AI Office rules bundle; never execute downloaded code."""
+"""Verify and unpack a pinned AI Office rules bundle; never execute its code.
+
+The rules ship inside this skill (the bundle folder next to scripts/), so nothing is downloaded by default.
+Only a person who keeps the rules in a repository of their own passes --repository to read from that repository.
+"""
 import argparse
 import hashlib
 import json
@@ -10,8 +14,8 @@ import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-REPOSITORY = "hallelujah097hallelujah-design/ai-office"
-LOADER_VERSION = "3.0.0"
+LOADER_VERSION = "3.1.0"
+BUNDLE_DIR = Path(__file__).resolve().parent.parent / "bundle"
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_BYTES = 16 * 1024 * 1024
 ALLOWED_ROOTS = {"rules", "sources", "templates", "scripts"}
@@ -42,11 +46,18 @@ def check_hash(value):
     return value
 
 
-def validate_pointer(pointer):
+def repository_name(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.\-]{1,100}/[A-Za-z0-9_.\-]{1,100}", value):
+        raise ValueError("Invalid repository name; expected owner/name")
+    return value
+
+
+def validate_pointer(pointer, repository=None):
     if not isinstance(pointer, dict) or pointer.get("schema_version") != 1:
         raise ValueError("Unsupported manifest schema")
-    if pointer.get("repository") != REPOSITORY:
-        raise ValueError("Repository does not match the installed skill")
+    repository_name(pointer.get("repository"))
+    if repository is not None and pointer["repository"] != repository:
+        raise ValueError("Repository does not match the requested source")
     version_tuple(pointer.get("version"))
     if version_tuple(pointer.get("min_loader_version")) > version_tuple(LOADER_VERSION):
         raise ValueError("Update the installed loader before using this release")
@@ -57,7 +68,7 @@ def validate_pointer(pointer):
     check_hash(pointer.get("release_manifest_sha256"))
 
 
-def read_source(path, commit="main", source_dir=None):
+def read_source(path, commit="main", source_dir=None, repository=None):
     safe_path(path)
     if source_dir is not None:
         root = Path(source_dir).resolve()
@@ -70,10 +81,11 @@ def read_source(path, commit="main", source_dir=None):
     else:
         if commit != "main" and not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError("Invalid GitHub ref")
-        url = f"https://raw.githubusercontent.com/{REPOSITORY}/{commit}/{path}"
+        repository_name(repository)
+        url = f"https://raw.githubusercontent.com/{repository}/{commit}/{path}"
         request = urllib.request.Request(url, headers={"User-Agent": "ai-office-loader/" + LOADER_VERSION})
         with urllib.request.urlopen(request, timeout=30) as response:
-            if not response.geturl().startswith(f"https://raw.githubusercontent.com/{REPOSITORY}/"):
+            if not response.geturl().startswith(f"https://raw.githubusercontent.com/{repository}/"):
                 raise ValueError("Unexpected download host or repository")
             data = response.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
@@ -84,7 +96,7 @@ def read_source(path, commit="main", source_dir=None):
 def validate_release(release, pointer):
     if not isinstance(release, dict) or release.get("schema_version") != 1 or release.get("version") != pointer["version"]:
         raise ValueError("Release schema/version mismatch")
-    if release.get("repository") != REPOSITORY:
+    if release.get("repository") != pointer["repository"]:
         raise ValueError("Release repository mismatch")
     files = release.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= 500:
@@ -144,17 +156,28 @@ def verified_cache(destination, pointer):
     return files, marker.get("transport", "unknown")
 
 
-def fetch_bundle(cache_dir, source_dir=None, locked_manifest=None):
-    pointer_bytes = Path(locked_manifest).read_bytes() if locked_manifest else read_source("manifest.json", source_dir=source_dir)
+def fetch_bundle(cache_dir, source_dir=None, locked_manifest=None, repository=None):
+    """Sources, in order: an explicit local copy, a repository the caller named, otherwise the copy shipped with this skill."""
+    if source_dir is not None and repository is not None:
+        raise ValueError("Choose one source: --source-dir or --repository")
+    transport = "local-verification" if source_dir is not None else "github-https"
+    if source_dir is None and repository is None:
+        if (BUNDLE_DIR / "manifest.json").is_file():
+            source_dir, transport = BUNDLE_DIR, "bundled"
+        elif not (locked_manifest and Path(locked_manifest).is_file()):
+            raise ValueError("No rules are bundled with this skill and no source was given. Use the full ZIP, or pass --repository <owner/name> for a repository of your own")
+    pointer_bytes = Path(locked_manifest).read_bytes() if locked_manifest else read_source("manifest.json", source_dir=source_dir, repository=repository)
     pointer = json.loads(pointer_bytes)
-    validate_pointer(pointer)
+    validate_pointer(pointer, repository)
     cache = Path(cache_dir).expanduser().resolve()
     cache.mkdir(parents=True, exist_ok=True)
     destination = cache / f"{pointer['version']}-{pointer['content_commit']}"
     if locked_manifest and destination.exists():
         files, origin = verified_cache(destination, pointer)
         return {"version": pointer["version"], "content_commit": pointer["content_commit"], "directory": str(destination), "file_count": len(files), "transport": "verified-cache", "cache_origin": origin, "entrypoint": str(destination / "rules/operating-model.md")}
-    release_bytes = read_source(pointer["release_manifest_path"], pointer["content_commit"], source_dir)
+    if source_dir is None and repository is None:
+        raise ValueError("The saved version is not in the cache and no source was given to restore it")
+    release_bytes = read_source(pointer["release_manifest_path"], pointer["content_commit"], source_dir, repository)
     if sha256(release_bytes) != pointer["release_manifest_sha256"]:
         raise ValueError("Release manifest checksum mismatch")
     release = json.loads(release_bytes)
@@ -165,7 +188,7 @@ def fetch_bundle(cache_dir, source_dir=None, locked_manifest=None):
         temporary = Path(tempfile.mkdtemp(prefix=".ai-office-download-", dir=cache))
         try:
             for item in files:
-                data = read_source(item["path"], pointer["content_commit"], source_dir)
+                data = read_source(item["path"], pointer["content_commit"], source_dir, repository)
                 if len(data) != item["bytes"] or sha256(data) != item["sha256"]:
                     raise ValueError("Checksum mismatch: " + item["path"])
                 target = temporary / item["path"]
@@ -173,7 +196,7 @@ def fetch_bundle(cache_dir, source_dir=None, locked_manifest=None):
                 target.write_bytes(data)
             (temporary / ".manifest.lock.json").write_bytes(pointer_bytes)
             (temporary / ".release.json").write_bytes(release_bytes)
-            (temporary / ".complete.json").write_text(json.dumps({"version": pointer["version"], "content_commit": pointer["content_commit"], "release_manifest_sha256": pointer["release_manifest_sha256"], "file_count": len(files), "transport": "local-verification" if source_dir else "github-https"}, ensure_ascii=False) + "\n")
+            (temporary / ".complete.json").write_text(json.dumps({"version": pointer["version"], "content_commit": pointer["content_commit"], "release_manifest_sha256": pointer["release_manifest_sha256"], "file_count": len(files), "transport": transport}, ensure_ascii=False) + "\n")
             try:
                 temporary.rename(destination)
             except OSError:
@@ -183,17 +206,18 @@ def fetch_bundle(cache_dir, source_dir=None, locked_manifest=None):
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
-    return {"version": pointer["version"], "content_commit": pointer["content_commit"], "directory": str(destination), "file_count": len(files), "transport": "local-verification" if source_dir else "github-https", "entrypoint": str(destination / "rules/operating-model.md")}
+    return {"version": pointer["version"], "content_commit": pointer["content_commit"], "directory": str(destination), "file_count": len(files), "transport": transport, "entrypoint": str(destination / "rules/operating-model.md")}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-dir", required=True)
-    parser.add_argument("--source-dir", help="Verify an already retrieved local repository; does not prove remote access")
+    parser.add_argument("--source-dir", help="Verify an already retrieved local copy instead of the copy shipped with this skill")
+    parser.add_argument("--repository", help="owner/name of a GitHub repository of your own that holds the rules; omit to use the copy shipped with this skill")
     parser.add_argument("--locked-manifest", help="Resume an existing job using its saved manifest")
     args = parser.parse_args()
     try:
-        result = fetch_bundle(args.cache_dir, args.source_dir, args.locked_manifest)
+        result = fetch_bundle(args.cache_dir, args.source_dir, args.locked_manifest, args.repository)
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as exc:
         print(json.dumps({"status": "blocked_rules_fetch", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
