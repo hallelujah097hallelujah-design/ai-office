@@ -2119,3 +2119,257 @@ class HoldAndDropTests(unittest.TestCase):
             asked = " ".join(q["q"] for q in json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))["questions"])
             self.assertIn(wanted, asked)
             self.assertNotIn(unwanted, asked)
+
+
+class FakeSite:
+    """認証なしで読めるサイトの応答をまねる（関所の状態、スラッグでの検索、公開ページ）。"""
+
+    def __init__(self, base="https://example.com"):
+        self.base, self.gate, self.posts, self.calls = base, None, {}, []
+
+    def publish(self, slug, post_id, title, body="<h2>見出し</h2><p>本文</p>"):
+        link = f"{self.base}/{slug}/"
+        self.posts[slug] = {"id": post_id, "slug": slug, "link": link, "modified": "2026-12-15T17:45:00", "title": {"rendered": title},
+                            "html": f'<html><head><title>{title} - サイト</title><link rel="canonical" href="{link}"></head><body>{body}</body></html>'}
+        return link
+
+    def __call__(self, url):
+        from urllib.parse import unquote
+        self.calls.append(url)
+        path = url.split("?")[0].rstrip("/")
+        if path.endswith("/wp-json/aio-gate/v1/status"):
+            return (200, json.dumps(self.gate)) if self.gate else (404, "")
+        if path.endswith("/wp-json/wp/v2/posts"):
+            m = re.search(r"[?&]slug=([^&]+)", url)
+            found = [p for s, p in self.posts.items() if not m or s == unquote(m.group(1))]
+            return 200, json.dumps([{k: v for k, v in p.items() if k != "html"} for p in found])
+        for p in self.posts.values():
+            if path == p["link"].rstrip("/"):
+                return 200, p["html"]
+        return (200, "<html><head><title>サイト</title></head><body></body></html>") if path == self.base else (404, "")
+
+
+class SetupAndRollbackTests(unittest.TestCase):
+    """導入チェックと、作業票の保存先が巻き戻ったときの二重投稿の防止。"""
+
+    def setUp(self):
+        self.addCleanup(setattr, aj, "fetch_public", aj.fetch_public)
+        self.site = FakeSite()
+        aj.fetch_public = self.site
+
+    def doctor(self, base, *extra):
+        return run(["doctor", "--jobs-dir", base, "--floor", "floor-1", *extra])
+
+    def test_doctor_lists_what_is_missing_and_passes_once_everything_was_really_checked(self):
+        j = Job(self)
+        base = j.tmp.name
+        code, out = self.doctor(base)
+        self.assertEqual(code, 1)
+        for line in ("まだ始められません", "× ノルマ表にこのサイトがない", "× 接続：下書き保存：登録がない", "× 接続：公開・予約：登録がない",
+                     "× 画像を1枚生成して、ファイルに保存できた：まだ確かめていない", "△ 保存先が消えない場所か"):
+            self.assertIn(line, out)
+        self.assertIn("注意：導入チェックがまだです（floor-1）", run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1"]) and run(["today", "--jobs-dir", base])[1])
+        run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "draft,media,publish"])
+        self.assertIn("× 接続：下書き保存：WordPress.com連携 は、実際に使って確かめた記録がない", self.doctor(base)[1])
+        run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "WordPress.com連携", "--verified"])
+        with self.assertRaises(SystemExit):
+            self.doctor(base, "--confirm", "image", "--note", "できるはず")
+        for key, note in (("image", "テスト用の画像を1枚生成し、1200x675で保存できた"), ("subagent", "GPT-6.3 Astra・Extra High でリサーチ担当を1つ起動できた"), ("research", "YouTubeの字幕と知恵袋の回答を1件ずつ開いて読めた")):
+            code, out = self.doctor(base, "--confirm", key, "--note", note)
+        self.assertEqual(code, 0, out)
+        for line in ("導入チェック（floor-1）：合格。記事を始められます", "○ 作業票からサイトを開ける", "△ 公開の関所：入っていない", "△ サイトの公開記事：まだ1本もない", "△ 文体の見本：登録がない"):
+            self.assertIn(line, out)
+        self.assertNotIn("導入チェックがまだです", run(["today", "--jobs-dir", base])[1])
+        # 関所が入っているのに、公開に使う接続で拒否テストをしていないと、合格にしない
+        self.site.gate = {"gate": "AIオフィスの関所", "version": "1.3.0", "enabled": True, "blocked": 0, "passed": 0, "last_passed_at": None}
+        code, out = self.doctor(base)
+        self.assertEqual(code, 1)
+        self.assertIn("× 公開の関所：動いている（1.3.0）が、公開に使う接続「WordPress.com連携」で拒否テストをした記録がない", out)
+        self.assertIn("導入チェックがまだです", run(["today", "--jobs-dir", base])[1])
+        run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "WordPress.com連携", "--gate-blocked"])
+        code, out = self.doctor(base)
+        self.assertEqual(code, 0, out)
+        self.assertIn("○ 公開の関所：動いている（1.3.0・止めた 0件・通した 0件）", out)
+
+    def test_doctor_explains_what_to_do_when_the_job_cannot_reach_the_site(self):
+        j = Job(self)
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1"])
+        aj.fetch_public = lambda url: (None, "URLError")
+        out = self.doctor(j.tmp.name)[1]
+        self.assertIn("△ 作業票からサイトを開ける：開けない（この実行環境からは外へつなげない）。公開の確認は、ログインなしで開いた公開ページを published.html に保存して行う", out)
+        self.assertNotIn("公開の関所", out)
+
+    def test_draft_is_refused_when_a_published_post_already_has_the_same_slug(self):
+        j = Job(self)
+        j.through("draft")
+        link = self.site.publish("kenon-kuchikomi", 999, "ケノンの口コミ")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("止まってください：同じスラッグ（kenon-kuchikomi）の公開記事が、すでにサイトにあります（投稿ID 999", brief)
+        self.assertIn("新しい投稿を作りません", brief)
+        j.do_draft()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn(f"同じスラッグ（kenon-kuchikomi）の公開記事が、すでにサイトにあります（投稿ID 999・{link}）。二重投稿になるので", out)
+        self.site.posts.clear()
+        self.assertEqual(j.submit()[0], 0)
+
+    def other_job(self, base, keyword, slug):
+        run(["start", "--jobs-dir", base, "--floor", "floor-1", "--keyword", keyword, "--site", "https://example.com", "--supervise", "off"])
+        d = next(p for p in Path(base).iterdir() if p.is_dir() and json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"] == keyword)
+        (d / "meta.json").write_text(json.dumps({"is_template": False, "slug": slug}), encoding="utf-8")
+        return d
+
+    def stale(self, base):
+        memo = json.loads((Path(base) / "reconcile.json").read_text(encoding="utf-8"))
+        for v in memo.values():
+            v["checked_at"] = "2026-12-01T00:00:00+00:00"
+        (Path(base) / "reconcile.json").write_text(json.dumps(memo), encoding="utf-8")
+
+    def test_rollback_is_noticed_from_the_gate_count_and_new_articles_wait_until_reconciled(self):
+        j = Job(self)
+        base = j.tmp.name
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "3", "--add", "次のキーワード 解約"])
+        self.site.gate = {"gate": "AIオフィスの関所", "version": "1.3.0", "enabled": True, "blocked": 3, "passed": 0, "last_passed_at": None}
+        today = run(["today", "--jobs-dir", base])[1]
+        self.assertNotIn("止まってください", today)
+        self.assertIn("次のキーワード 解約", today)
+        self.assertEqual(json.loads((Path(base) / "reconcile.json").read_text(encoding="utf-8"))["floor-1"]["gate_passed"], 0)
+        # サイトでは2本が公開されたのに、この保存先の作業票には、その記録がない（保存先が古い状態へ戻った）
+        b = self.other_job(base, "B 解約", "b-cancel")
+        c = self.other_job(base, "C 解約", "c-cancel")
+        link_b, link_c = self.site.publish("b-cancel", 501, "Bの解約は10日前まで"), self.site.publish("c-cancel", 502, "Cの解約は電話で")
+        self.site.gate.update(passed=2, last_passed_at="2026-12-15T08:45:57+00:00")
+        self.stale(base)
+        today = run(["today", "--jobs-dir", base])[1]
+        self.assertIn("止まってください：floor-1 は、作業票の保存先が古い状態へ戻った疑いがあります。二重投稿を防ぐため、このサイトでは新しい記事を始めません", today)
+        self.assertIn("記録のない公開を2通しています（関所が最後に通した時刻 12/15 17:45、作業票に残る最後の公開 なし）", today)
+        self.assertNotIn("--keyword \"次のキーワード 解約\"", today)
+        code, out = run(["reconcile", "--jobs-dir", base])
+        self.assertEqual(code, 1)
+        self.assertIn("食い違いが3件あります｜関所が通した公開 2件・作業票に残る公開 0件", out)
+        self.assertIn(f"「B 解約」は、サイトでは公開済み（投稿ID 501・{link_b}）なのに、作業票は工程1/7の途中です。新しい投稿を作らず、adopt --job {b} --url {link_b}", out)
+        self.assertIn("サイトで最近公開された記事（作業票に公開の記録があるか）", out)
+        self.assertIn("ID 501　記録なし", out)
+        # 公開済みとして記録する。別のサイトのURL、存在しないURL、別の記事のURLでは記録できない
+        for url in ("https://other.example.org/b-cancel/", "https://example.com/no-such-page/", link_c):
+            with self.assertRaises(SystemExit):
+                run(["adopt", "--job", str(b), "--url", url, "--reason", "作業票の保存先が古い状態へ戻った"])
+        out = run(["adopt", "--job", str(b), "--url", link_b, "--reason", "作業票の保存先が古い状態へ戻った"])[1]
+        self.assertIn("公開済みとして記録しました（公開ページを開いて確かめました）", out)
+        job = json.loads((b / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual((job["stage"], job["state"], job["recovered"]["url"]), ("done", "done", link_b))
+        self.assertIn("完了（公開だけ確認・工程の記録は復元なし）", run(["status", "--job", str(b)])[1])
+        self.assertEqual(run(["reconcile", "--jobs-dir", base])[0], 1)          # まだ1本、記録のない公開が残っている
+        self.assertIn("止まってください", run(["today", "--jobs-dir", base])[1])
+        run(["adopt", "--job", str(c), "--url", link_c, "--reason", "作業票の保存先が古い状態へ戻った"])
+        code, out = run(["reconcile", "--jobs-dir", base])
+        self.assertEqual(code, 0, out)
+        self.assertIn("食い違いはありません｜関所が通した公開 2件・作業票に残る公開 2件", out)
+        today = run(["today", "--jobs-dir", base])[1]
+        self.assertNotIn("止まってください", today)
+        self.assertIn("次のキーワード 解約", today)
+        board = (Path(base) / "progress.html").read_text(encoding="utf-8")
+        self.assertIn("公開済み（公開だけ確認・工程の記録は復元なし）", board)
+
+    def test_article_being_published_right_now_is_not_mistaken_for_a_rollback(self):
+        j = Job(self)
+        base = j.tmp.name
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "3"])
+        self.site.gate = {"gate": "AIオフィスの関所", "version": "1.3.0", "enabled": True, "blocked": 0, "passed": 0, "last_passed_at": None}
+        run(["today", "--jobs-dir", base])
+        j.through("publish")                       # 公開の工程に入った。関所は通ったが、作業票の合格はまだ
+        self.site.gate.update(passed=1, last_passed_at=aj.now())
+        self.stale(base)
+        self.assertNotIn("止まってください", run(["today", "--jobs-dir", base])[1])
+        self.site.publish("kenon-kuchikomi", 123, "ケノンの口コミ", FINAL)
+        j.do_publish()
+        self.assertEqual(j.submit()[0], 0)
+        self.stale(base)
+        self.assertNotIn("止まってください", run(["today", "--jobs-dir", base])[1])
+        self.assertEqual(run(["reconcile", "--jobs-dir", base])[0], 0)
+
+    def test_reconcile_says_so_when_it_cannot_reach_the_site(self):
+        j = Job(self)
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1"])
+        aj.fetch_public = lambda url: (None, "URLError")
+        code, out = run(["reconcile", "--jobs-dir", j.tmp.name])
+        self.assertEqual(code, 0)
+        self.assertIn("作業票からサイトに届かないため、突き合わせできません", out)
+        self.assertNotIn("止まってください", run(["today", "--jobs-dir", j.tmp.name])[1])
+
+
+class RecoverWithoutFolderTests(unittest.TestCase):
+    """巻き戻った保存先に、作業票のフォルダごと残っていない公開記事の扱い。"""
+
+    def setUp(self):
+        self.addCleanup(setattr, aj, "fetch_public", aj.fetch_public)
+        self.site = FakeSite()
+        aj.fetch_public = self.site
+        self.j = Job(self)
+        self.base = self.j.tmp.name
+        run(["plan", "--jobs-dir", self.base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "3", "--add", "ハホニコ 解約", "--add", "次のキーワード 解約"])
+        self.site.gate = {"gate": "AIオフィスの関所", "version": "1.3.0", "enabled": True, "blocked": 0, "passed": 0, "last_passed_at": None}
+        run(["today", "--jobs-dir", self.base])
+        self.link = self.site.publish("hahonico-cancel", 700, "ハホニコの定期便は次回発送の10日前までに解約")
+        self.site.gate.update(passed=1, last_passed_at="2026-12-15T05:50:00+00:00")
+        memo = json.loads((Path(self.base) / "reconcile.json").read_text(encoding="utf-8"))
+        memo["floor-1"]["checked_at"] = "2026-12-01T00:00:00+00:00"
+        (Path(self.base) / "reconcile.json").write_text(json.dumps(memo), encoding="utf-8")
+
+    def test_published_article_without_a_job_folder_can_be_recorded_by_keyword(self):
+        self.assertIn("止まってください", run(["today", "--jobs-dir", self.base])[1])
+        code, out = run(["reconcile", "--jobs-dir", self.base])
+        self.assertEqual(code, 1)
+        self.assertIn("記録なし　ハホニコの定期便は次回発送の10日前までに解約", out)
+        self.assertIn('adopt --jobs-dir', out)
+        with self.assertRaises(SystemExit):                      # キーワードと合わない記事のURLでは記録できない
+            run(["adopt", "--jobs-dir", self.base, "--floor", "floor-1", "--keyword", "次のキーワード 解約", "--url", self.link, "--reason", "作業票の保存先が古い状態へ戻った"])
+        before = sorted(p.name for p in Path(self.base).iterdir() if p.is_dir())
+        code, out = run(["adopt", "--jobs-dir", self.base, "--floor", "floor-1", "--keyword", "ハホニコ 解約", "--url", self.link, "--reason", "作業票の保存先が古い状態へ戻った"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([p for p in Path(self.base).iterdir() if p.is_dir()]), len(before) + 1)
+        code, out = run(["reconcile", "--jobs-dir", self.base])
+        self.assertEqual(code, 0, out)
+        today = run(["today", "--jobs-dir", self.base])[1]
+        self.assertNotIn("止まってください", today)
+        self.assertNotIn('--keyword "ハホニコ 解約"', today)      # 公開済みとして記録したキーワードは、もう配らない
+        self.assertIn('--keyword "次のキーワード 解約"', today)
+        with self.assertRaises(SystemExit):
+            run(["adopt", "--jobs-dir", self.base, "--floor", "floor-1", "--keyword", "ハホニコ 解約", "--url", self.link, "--reason", "作業票の保存先が古い状態へ戻った"])
+
+    def test_publish_made_outside_the_job_can_be_accepted_only_with_a_concrete_reason(self):
+        with self.assertRaises(SystemExit):
+            run(["reconcile", "--jobs-dir", self.base, "--floor", "floor-1", "--accept", "問題なし"])
+        code, out = run(["reconcile", "--jobs-dir", self.base, "--floor", "floor-1", "--accept", "投稿ID 700 は、本人が別の作業で許可証を付けて公開した記事で、この作業票の対象ではない"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("理由つきで受け入れました（T001 として記録に残ります）", out)
+        self.assertNotIn("止まってください", run(["today", "--jobs-dir", self.base])[1])
+        self.assertIn("作業票の外の詰まりのうち、この期間に解決したもの：1件", run(["retro", "--jobs-dir", self.base])[1])
+        self.assertIn("理由つきで受け入れた：投稿ID 700", (Path(self.base) / "office_log.json").read_text(encoding="utf-8"))
+        # 公開済みなのに途中の作業票が残っている間は、受け入れで済ませられない
+        d = next(p for p in Path(self.base).iterdir() if p.is_dir())
+        (d / "meta.json").write_text(json.dumps({"is_template": False, "slug": "kenon-kuchikomi"}), encoding="utf-8")
+        self.site.publish("kenon-kuchikomi", 701, "ケノンの口コミ")
+        with self.assertRaises(SystemExit):
+            run(["reconcile", "--jobs-dir", self.base, "--floor", "floor-1", "--accept", "投稿ID 701 も本人が別の作業で公開した記事なので対象外にする"])
+
+
+class OfflineTests(unittest.TestCase):
+    """外へつなげない実行環境では、サイトの数だけ待たない。"""
+
+    def test_today_stops_probing_after_two_unreachable_sites_and_does_not_retry_for_a_while(self):
+        self.addCleanup(setattr, aj, "fetch_public", aj.fetch_public)
+        calls = []
+        aj.fetch_public = lambda url: (calls.append(url), (None, "URLError"))[1]
+        j = Job(self)
+        for n in range(1, 7):
+            run(["plan", "--jobs-dir", j.tmp.name, "--floor", f"site-{n}", "--site", f"https://site{n}.example.com", "--daily", "1", "--add", f"キーワード{n} 解約"])
+        calls.clear()
+        out = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("止まってください", out)
+        self.assertIn("キーワード1 解約", out)
+        self.assertIn("注意：導入チェックがまだです（site-1、site-2、site-3、site-4、site-5、site-6）", out)
+        calls.clear()
+        run(["today", "--jobs-dir", j.tmp.name])
+        self.assertEqual(calls, [])

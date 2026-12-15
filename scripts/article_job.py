@@ -20,6 +20,9 @@
   trouble  作業票の外で起きた詰まり（接続がない、決まりが矛盾している等）を記録する・解決済みにする
   upkeep   保守（抜き取り再確認・検索語チェック・鮮度の棚卸しなど）を行った記録を残す
   retro    振り返り。不合格・差し戻し・保留を集計し、つまずきの多い順に出す
+  doctor   導入チェック。保存先・ノルマ表・接続・サイトの応答・関所を作業票が確かめ、記事を始められるかを出す
+  reconcile 作業票とサイトを突き合わせる。保存先が古い状態へ戻っていないか、公開済みなのに途中の作業票がないかを調べる
+  adopt    公開済みなのに途中のままの作業票を、公開ページを確かめたうえで「公開済み」として記録する（新しい投稿を作らない）
 
 作業票が動くたびに、できごと（開始・不合格・上司の確認待ち・差し戻し・合格・保留）を job.json に記録し、
 全サイト・全記事の進み具合を1枚にまとめた進行ボード（progress.html）を自動で作り直す。
@@ -51,7 +54,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-15c"
+BUILD = "2026-12-15d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -618,7 +621,7 @@ def article_view(job, d=None):
     if job["state"] == "held":
         status = hold_label(job)
     elif done:
-        status = ("done", "完了（下書きまで）" if job["state"] == "done_draft" else "公開済み")
+        status = ("done", "完了（下書きまで）" if job["state"] == "done_draft" else "公開済み（公開だけ確認・工程の記録は復元なし）" if job.get("recovered") else "公開済み")
     elif last and last["kind"] == "review_wait":
         status = ("review", "上司の確認待ち")
     elif last and last["kind"] in ("fail", "review_return", "inspect_return"):
@@ -633,7 +636,7 @@ def article_view(job, d=None):
         phase = "doing" if hand["begun_at"] else "taken" if hand["take_at"] else "waiting"
         status = (status[0], PHASES[status[0]][phase])
     pub = next((p for p in reversed(job["passes"]) if p["stage"] == "publish" and not p.get("superseded")), None)
-    url = text_of((pub or {}).get("summary", {}).get("url"))
+    url = text_of((pub or {}).get("summary", {}).get("url")) or text_of((job.get("recovered") or {}).get("url"))
     return {"job_id": job["job_id"], "keyword": job["keyword"], "status": status[0], "status_label": status[1],
             "stage_no": STAGES.index(job["stage"]) + 1 if job["stage"] in STAGES else len(STAGES),
             "stage_label": LABELS.get(job["stage"], ""), "steps": steps, "research": research_line(job), "supervisor": supervisor_note(job),
@@ -1327,6 +1330,335 @@ def cmd_retro(a):
     return 0
 
 
+# ---------- 導入チェック・巻き戻りと二重投稿の見張り ----------
+
+SETUP_ITEMS = {"image": "画像を1枚生成して、ファイルに保存できた", "subagent": "サブエージェントを、指定のモデルと推論レベルで起動できた",
+               "research": "YouTubeの字幕・コメントと、Yahoo!知恵袋を開いて読めた"}
+
+
+def stamp(value):
+    try:
+        return datetime.fromisoformat(text_of(value).replace("Z", "+00:00")).astimezone(JST).strftime("%m/%d %H:%M")
+    except ValueError:
+        return "不明"
+
+
+def all_jobs(base):
+    return day_counts(base)[2]
+
+
+UNREACHED = [0]   # 続けて届かなかった回数。外へつなげない実行環境で、サイトの数だけ待たないようにする
+
+
+def fetch_json(url):
+    """認証なしで読める情報を取る。(届いたか, 中身)。届かない・JSONでないときは中身が None。"""
+    if UNREACHED[0] >= 2:
+        return False, None
+    status, body = fetch_public(url + ("&" if "?" in url else "?") + f"aiocheck={int(datetime.now(timezone.utc).timestamp())}")
+    UNREACHED[0] = UNREACHED[0] + 1 if status is None else 0
+    if status != 200:
+        return status is not None and status != 0, None
+    try:
+        return True, json.loads(body)
+    except ValueError:
+        return True, None
+
+
+def gate_status(site):
+    """サイトの関所の状態（動いているか・通した件数・最後に通した時刻）。関所がない・届かないときは None。"""
+    reach, data = fetch_json(site.rstrip("/") + "/wp-json/aio-gate/v1/status")
+    return reach, data if isinstance(data, dict) and "passed" in data else None
+
+
+def published_with_slug(site, slug):
+    """そのスラッグの公開済みの投稿（WordPressが認証なしで返す範囲）。(確かめられたか, 投稿か None)。"""
+    from urllib.parse import quote
+    reach, data = fetch_json(site.rstrip("/") + f"/wp-json/wp/v2/posts?slug={quote(slug)}&_fields=id,slug,link,date_gmt,title")
+    if not isinstance(data, list):
+        return False, None
+    hit = next((p for p in data if isinstance(p, dict) and p.get("slug") == slug), None)
+    return True, hit
+
+
+def job_slug(d):
+    meta = json_file(Path(d) / "meta.json", {})
+    return text_of(meta.get("slug")) if not meta.get("is_template") else ""
+
+
+def floor_site(base, floor, jobs):
+    site = text_of((load_plan(base)["sites"].get(floor) or {}).get("site"))
+    if not URL.match(site):
+        site = next((j.get("site_url", "") for j, _ in jobs if j.get("floor_id") == floor and URL.match(j.get("site_url", ""))), "")
+    return site.rstrip("/")
+
+
+def local_publishes(jobs, floor):
+    """この保存先の作業票に残っている「公開した」記録（公開の工程の合格と、復元した記録）。"""
+    times = []
+    for job, _ in jobs:
+        if job.get("floor_id") != floor:
+            continue
+        for e in job.get("events", []):
+            if isinstance(e, dict) and ((e.get("kind") == "pass" and e.get("stage") == "publish" and job.get("state") != "done_draft") or e.get("kind") == "adopt"):
+                times.append(text_of(e.get("at")))
+    return sorted(t for t in times if t)
+
+
+def rollback_signs(base, floor, jobs, deep=False):
+    """作業票の保存先が古い状態へ戻っていないかを、サイトの側の記録と突き合わせる。
+
+    サイトは、作業票の保存先とは別の場所にあり、巻き戻らない。関所が通した件数と、公開済みの投稿のスラッグを手がかりにする。
+    返すのは (サイトに届いたか, 食い違いの一覧, 関所の状態)。
+    """
+    site, signs = floor_site(base, floor, jobs), []
+    if not site:
+        return False, signs, None
+    reach, gate = gate_status(site)
+    mine = [(j, d) for j, d in jobs if j.get("floor_id") == floor]
+    local = local_publishes(jobs, floor)
+    memo_path = Path(base) / "reconcile.json"
+    memo = json_file(memo_path, {})
+    seen = memo.get(floor) if isinstance(memo.get(floor), dict) else {}
+    if gate:
+        # 公開の工程を進めている最中の記事は、関所を通ったあと、作業票の合格がまだ付いていないことがある
+        in_flight = sum(1 for j, _ in mine if j["stage"] == "publish" and j["state"] == "working")
+        missing = 0
+        if "gate_passed" in seen and "local" in seen:
+            missing = (int(gate["passed"]) - int(seen["gate_passed"])) - (len(local) - int(seen["local"])) - in_flight
+        elif gate.get("last_passed_at") and not in_flight:
+            try:
+                newest = datetime.fromisoformat(local[-1]) if local else None
+                if newest is None or datetime.fromisoformat(gate["last_passed_at"]) - newest > timedelta(minutes=10):
+                    missing = 1
+            except ValueError:
+                missing = 0
+        if missing > 0:
+            signs.append(f"サイトの関所は、この保存先の作業票に記録のない公開を{missing if 'gate_passed' in seen else '1件以上'}通しています"
+                         f"（関所が最後に通した時刻 {stamp(gate.get('last_passed_at'))}、作業票に残る最後の公開 {stamp(local[-1]) if local else 'なし'}）。作業票の保存先が、古い状態へ戻った疑いがあります")
+    if deep:
+        for job, d in mine:
+            slug = job_slug(d)
+            if not slug or job.get("hold_kind") == "dropped":
+                continue
+            ok, post = published_with_slug(site, slug)
+            reach = reach or ok
+            if post and job["stage"] != "done" and not job.get("redo_of"):
+                signs.append(f"「{job['keyword']}」は、サイトでは公開済み（投稿ID {post.get('id')}・{post.get('link', '')}）なのに、作業票は工程{STAGES.index(job['stage']) + 1}/7の途中です。"
+                             f"新しい投稿を作らず、adopt --job {d} --url {post.get('link', '<公開URL>')} で公開済みとして記録します")
+            elif ok and not post and job["stage"] == "done" and job.get("state") == "done" and not job.get("recovered"):
+                signs.append(f"「{job['keyword']}」は、作業票では公開済みですが、サイトにそのスラッグ（{slug}）の公開記事が見つかりません（予約投稿・スラッグの変更・非公開のどれかを確かめる）")
+    if gate and not signs:
+        memo[floor] = {"gate_passed": int(gate["passed"]), "local": len(local), "checked_at": now()}
+        write_json(memo_path, memo)
+    else:
+        memo[floor] = dict(seen, checked_at=now(), signs=len(signs))   # 届かなかったときも控えて、20分は開き直さない
+        write_json(memo_path, memo)
+    return reach, signs, gate
+
+
+def cmd_reconcile(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    jobs = all_jobs(base)
+    floors = [a.floor] if a.floor else sorted({j["floor_id"] for j, _ in jobs} | set(load_plan(base)["sites"]))
+    bad = 0
+    for floor in floors:
+        site = floor_site(base, floor, jobs)
+        if not site:
+            print(f"{floor}：サイトのURLが分かりません（plan --floor \"{floor}\" --site <URL> で登録する）")
+            continue
+        reach, signs, gate = rollback_signs(base, floor, jobs, deep=True)
+        if reach and signs and a.accept:
+            if any("途中です" in x or "見つかりません" in x for x in signs):
+                sys.exit("--accept は使えません。公開済みなのに途中の作業票、または公開記事が見つからない作業票が残っています。先に adopt で記録するか、原因を確かめてください")
+            if len(a.accept.strip()) < 15:
+                sys.exit("--accept には、記録のない公開が何だったのか（どの記事を、誰が、どの手段で公開したか）を書いてください")
+            entry = add_office_log(base, "trouble", kind="other", floor=floor, note=("突き合わせ：作業票に記録のない公開を、理由つきで受け入れた：" + a.accept.strip())[:400])
+            entry_log = load_office_log(base)
+            for e in entry_log:
+                if e.get("id") == entry["id"] and e.get("type") == "trouble":
+                    e["resolved_at"] = now()
+            write_json(base / "office_log.json", entry_log)
+            memo = json_file(base / "reconcile.json", {})
+            memo[floor] = {"gate_passed": int(gate["passed"]), "local": len(local_publishes(jobs, floor)), "checked_at": now(), "accepted": a.accept.strip()[:400]}
+            write_json(base / "reconcile.json", memo)
+            print(f"\n{floor}（{site}）：記録のない公開を、理由つきで受け入れました（{entry['id']} として記録に残ります）。ここからの件数で、見張りを続けます")
+            continue
+        if not reach:
+            print(f"{floor}：作業票からサイトに届かないため、突き合わせできません。公開済みの投稿の一覧を接続から読み、作業票（status --jobs-dir）と1件ずつ見比べてください")
+            continue
+        print(f"\n{floor}（{site}）：" + ("食い違いはありません" if not signs else f"食い違いが{len(signs)}件あります") + (f"｜関所が通した公開 {gate['passed']}件・作業票に残る公開 {len(local_publishes(jobs, floor))}件" if gate else "｜関所は入っていません（スラッグだけで突き合わせ）"))
+        for s in signs:
+            print("  ・" + s)
+        if signs:
+            bad += len(signs)
+            ok, latest = fetch_json(site + "/wp-json/wp/v2/posts?per_page=10&orderby=date&_fields=id,link,date,slug,title")
+            if isinstance(latest, list) and latest:
+                known_urls, known_slugs = set(), set()
+                for job, d in jobs:
+                    if job.get("floor_id") == floor and job["stage"] == "done":
+                        known_urls.add(re.sub(r"^https?://", "", text_of(article_view(job, d).get("url"))).rstrip("/"))
+                        known_slugs.add(job_slug(d))
+                print("  サイトで最近公開された記事（作業票に公開の記録があるか）")
+                for p in latest:
+                    if isinstance(p, dict):
+                        link = text_of(p.get("link"))
+                        have = re.sub(r"^https?://", "", link).rstrip("/") in known_urls or (text_of(p.get("slug")) and text_of(p.get("slug")) in known_slugs)
+                        print(f"    {text_of(p.get('date'))[:16]}　ID {p.get('id')}　{'記録あり' if have else '記録なし'}　{html_lib.unescape(text_of((p.get('title') or {}).get('rendered')))[:40]}　{link}")
+                print(f"  「記録なし」が作業票で作った記事なら、adopt で記録します。作業票のフォルダが残っていないときは、\n"
+                      f"    adopt --jobs-dir {base} --floor \"{floor}\" --keyword \"<その記事のキーワード>\" --url <公開URL> --reason \"<理由>\"")
+    if bad:
+        print("\n食い違いが解けるまで、そのサイトで新しい記事を始めません。公開済みなのに途中の作業票は adopt で記録し、すべて解けたら、もう一度 reconcile を実行します。"
+              "作業票で作っていない公開（本人が別の手段で公開した記事など）だと確かめられたときだけ、reconcile --floor <サイト名> --accept \"<どの記事を、誰が、どの手段で公開したか>\" で受け入れます。"
+              "作業票の保存先が巻き戻った原因（保存先が一時的な場所になっていないか）も調べ、trouble --kind other に書きます。")
+    print("\n" + write_board(base))
+    return 1 if bad else 0
+
+
+def cmd_adopt(a):
+    created = False
+    if a.job:
+        d = Path(a.job).expanduser().resolve()
+        job = load_job(d)
+    else:
+        if not (a.jobs_dir and a.floor and text_of(a.keyword)):
+            sys.exit("--job <作業票のフォルダ> か、--jobs-dir・--floor・--keyword の3つを指定してください")
+        base = Path(a.jobs_dir).expanduser().resolve()
+        jobs = all_jobs(base)
+        same = [(j, p) for j, p in jobs if j.get("floor_id") == a.floor and j.get("keyword") == a.keyword.strip() and not j.get("redo_of")]
+        if same:
+            job, d = same[0]
+        else:
+            site = floor_site(base, a.floor, jobs)
+            if not site:
+                sys.exit(f"{a.floor} のサイトのURLが分かりません。先に plan --floor \"{a.floor}\" --site <URL> で登録してください")
+            key = hashlib.sha1((a.floor + "\n" + a.keyword.strip()).encode()).hexdigest()[:8]
+            d = base / f"{datetime.now(timezone.utc):%Y%m%d}-{re.sub(r'[^A-Za-z0-9_-]', '-', a.floor)[:24]}-{key}"
+            job = {"schema_version": 1, "job_id": d.name, "floor_id": a.floor, "site_url": site, "keyword": a.keyword.strip(), "review_level": "standard", "supervision": "off",
+                   "publish_mode": "publish", "assets": "official", "stage": "research", "state": "working", "created_at": now(), "updated_at": now(), "attempts": {s: 0 for s in STAGES}, "passes": []}
+            created = True
+    if job["stage"] == "done":
+        sys.exit("この作業票は、すでに完了しています")
+    site = text_of(job.get("site_url"))
+    if not is_url(a.url) or (URL.match(site) and host_of(a.url) != host_of(site)):
+        sys.exit("--url に、この作業票のサイトの公開URLを書いてください")
+    if len(a.reason.strip()) < 10:
+        sys.exit("--reason に、なぜ作業票が途中のままなのか（保存先が巻き戻った、など）を書いてください")
+    status, page = fetch_public(a.url)
+    if status != 200:
+        saved = d / "published.html"
+        if status in (404, 410) or not saved.is_file() or re.sub(r"^https?://", "", a.url).rstrip("/") not in read_text(saved):
+            sys.exit(f"公開URLを開いて確かめられませんでした（{'HTTP ' + str(status) if status else 'この実行環境からは外へつなげません'}）。"
+                     "公開されていないなら adopt は使えません。外へつなげない環境では、ログインしていない状態で開いた公開ページのHTMLを published.html に保存してから、もう一度実行します")
+        page = read_text(saved)
+    title = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
+    first = job["keyword"].split()[0]
+    if not title or loose(first).lower() not in loose(title.group(1)).lower():
+        sys.exit(f"公開ページの題名に、キーワードの「{first}」が見当たりません。別の記事のURLでないか確かめてください")
+    if created:
+        d.mkdir(parents=True)
+    job.update(stage="done", state="done", recovered={"url": a.url, "at": now(), "reason": a.reason.strip()[:300]}, updated_at=now())
+    for key in ("hold_kind", "drop_kind", "hold_reason"):
+        job.pop(key, None)
+    log(job, "adopt", reasons=[a.reason.strip()[:300]], url=a.url)
+    write_json(d / "job.json", job)
+    print("公開済みとして記録しました（公開ページを開いて確かめました）。この記事の工程ごとの記録は復元していません。新しい投稿は作りません。\n" + status_line(job))
+    print("\n" + write_board(d.parent))
+    return 0
+
+
+def doctor_checks(base, floor):
+    """導入チェック。運営Dotの申告ではなく、保存先・ノルマ表・接続の一覧・サイトの応答を、作業票が自分で確かめる。"""
+    jobs = all_jobs(base)
+    plan = load_plan(base)
+    site_conf = plan["sites"].get(floor)
+    site = floor_site(base, floor, jobs)
+    rows = []   # (ok / ng / note, 見出し, 説明)
+
+    def add(state, label, detail):
+        rows.append((state, label, detail))
+
+    try:
+        probe = Path(base) / ".doctor_probe"
+        probe.write_text(now(), encoding="utf-8")
+        probe.unlink()
+        add("ok", "作業票の保存先に書ける", str(base))
+    except OSError as exc:
+        add("ng", "作業票の保存先に書けない", f"{base}（{type(exc).__name__}）。書き込める場所を --jobs-dir に指定する")
+    add("note", "保存先が消えない場所か", "作業票は確かめられません。再接続や再起動のあとも残る場所か（一時的な作業領域でないか）を確かめ、消える環境なら、消えない場所へ毎回写す手順を台帳に書く。巻き戻りは today と reconcile が見張ります")
+    if not isinstance(site_conf, dict):
+        add("ng", "ノルマ表にこのサイトがない", f"plan --jobs-dir {base} --floor \"{floor}\" --site <サイトのURL> --daily <1日の本数> で登録する")
+    else:
+        add("ok" if site else "ng", "サイトのURL", site or f"未登録。plan --floor \"{floor}\" --site <URL> で登録する")
+        waiting = [k for k in site_conf.get("keywords", []) if isinstance(k, str)]
+        add("ok" if waiting else "note", "着手予定のキーワード", f"{len(waiting)}本" if waiting else "0本。rules/genre-keyword.md の手順で選び、plan --add で足す")
+    conns = load_connections(base).get(floor, [])
+    for op in ("draft", "media", "publish"):
+        able = [c for c in conns if op in c.get("operations", [])]
+        if len(able) == 1 and text_of(able[0].get("verified_at")):
+            add("ok", f"接続：{OPS[op]}", f"{able[0]['name']}（{able[0]['verified_at'][:10]} に確かめた）")
+        elif len(able) == 1:
+            add("ng", f"接続：{OPS[op]}", f"{able[0]['name']} は、実際に使って確かめた記録がない。1回使って確かめてから connect --name \"{able[0]['name']}\" --verified")
+        else:
+            add("ng", f"接続：{OPS[op]}", "登録がない。connect で登録する（rules/access-keys.md の6節）" if not able else f"接続が{len(able)}つある（{'、'.join(c['name'] for c in able)}）。1つに決める")
+    reach = False
+    if site:
+        status, page = fetch_public(site + "/")
+        reach = status == 200
+        add("ok" if reach else "note", "作業票からサイトを開ける", "開けた。公開の確認は、作業票が公開URLを開いて行う" if reach
+            else "開けない（" + (f"HTTP {status}" if status else "この実行環境からは外へつなげない") + "）。公開の確認は、ログインなしで開いた公開ページを published.html に保存して行う")
+    if reach:
+        _, gate = gate_status(site)
+        pub = next((c for c in conns if "publish" in c.get("operations", [])), None)
+        if gate is None:
+            add("note", "公開の関所", "入っていない。作業票を通さない公開を止めたいサイトには入れる（rules/publish-gate.md）")
+        elif not gate.get("enabled", True):
+            add("ng", "公開の関所", "入っているが、止まっている。本人が管理画面の「ツール → AIオフィスの関所」で動かす")
+        elif pub is not None and not text_of(pub.get("gate_checked_at")):
+            add("ng", "公開の関所", f"動いている（{gate.get('version', '')}）が、公開に使う接続「{pub['name']}」で拒否テストをした記録がない。rules/publish-gate.md の手順で確かめ、connect --gate-blocked で残す")
+        else:
+            add("ok", "公開の関所", f"動いている（{gate.get('version', '')}・止めた {gate.get('blocked', 0)}件・通した {gate.get('passed', 0)}件）")
+        ok, posts = fetch_json(site + "/wp-json/wp/v2/posts?per_page=3&_fields=id")
+        if isinstance(posts, list):
+            add("ok" if posts else "note", "サイトの公開記事", "ある。文体とデザインは、同じサイトの記事にそろえる" if posts else "まだ1本もない。文体の見本とデザインの見本がない前提で始める（不足は理由を書いて進める）")
+    voices, styles = voice_samples(base), style_samples(base, floor)
+    add("ok" if voices else "note", "文体の見本", f"{len(voices)}件" if voices else "登録がない。本人が読みやすいと思う記事があれば plan --voice-add で登録する（なくても進められる）")
+    add("ok" if styles else "note", "デザインの見本", f"{len(styles)}件" if styles else "登録がない。本人が選んだ画像があれば plan --style-add で登録する（なくても進められる）")
+    done = json_file(Path(base) / "setup.json", {}).get("confirmed")
+    done = done if isinstance(done, dict) else {}
+    for key, label in SETUP_ITEMS.items():
+        rec = done.get(key)
+        add("ok" if isinstance(rec, dict) else "ng", label, f"{text_of(rec.get('at'))[:10]}：{text_of(rec.get('note'))[:80]}" if isinstance(rec, dict)
+            else f"まだ確かめていない。実際に1回行ってから doctor --jobs-dir {base} --floor \"{floor}\" --confirm {key} --note \"<何をして、どうなったか>\"")
+    return rows
+
+
+def cmd_doctor(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    setup_path = base / "setup.json"
+    setup = json_file(setup_path, {})
+    if a.confirm:
+        if len(a.note.strip()) < 10:
+            sys.exit("--note に、実際に何をして、どうなったかを書いてください（「できるはず」は書かない）")
+        setup.setdefault("confirmed", {})[a.confirm] = {"at": now(), "note": a.note.strip()[:300]}
+        write_json(setup_path, setup)
+    rows = doctor_checks(base, a.floor)
+    marks = {"ok": "○", "ng": "×", "note": "△"}
+    bad = [r for r in rows if r[0] == "ng"]
+    print(f"導入チェック（{a.floor}）：" + ("合格。記事を始められます" if not bad else f"まだ始められません（×が{len(bad)}件）") + "　○＝確かめた　×＝直してから始める　△＝始められるが、知っておく")
+    for state, label, detail in rows:
+        print(f"  {marks[state]} {label}：{detail}")
+    passed = setup.setdefault("passed", {})
+    if not bad:
+        passed[a.floor] = {"at": now(), "build": BUILD}
+    else:
+        passed.pop(a.floor, None)
+    write_json(setup_path, setup)
+    if bad:
+        print("\n×を上から順に直し、もう一度 doctor を実行します。本人にしかできないもの（ログイン、連携の承認、プラグインのアップロード）は、まとめて1回で頼みます。")
+    return 1 if bad else 0
+
+
 # ---------- 各工程の検査 ----------
 
 def check_research(job, d, run_id=None):
@@ -1830,6 +2162,11 @@ def check_draft(job, d, run_id=None):
             want = text_of(json.loads((d / "meta.json").read_text(encoding="utf-8")).get("slug"))
         except (OSError, ValueError):
             want = ""
+        if want and site and not job.get("redo_of"):
+            ok, post = published_with_slug(site, want)
+            if post and post.get("id") != wp.get("post_id"):
+                errors.append(f"同じスラッグ（{want}）の公開記事が、すでにサイトにあります（投稿ID {post.get('id')}・{post.get('link', '')}）。二重投稿になるので、いま作った下書きは使いません。"
+                              f"作業票の保存先が古い状態へ戻っていないかを reconcile で確かめ、公開済みなら adopt で記録します。既存の記事を作り直したいときは、start --redo で始めます")
         if want and not job.get("redo_of") and text_of(wp.get("slug")) != want:
             errors.append(f"wordpress.json の slug（{text_of(wp.get('slug')) or '未記入'}）が、決めたスラッグ（{want}）と違います。投稿IDや番号を足さず、決めたスラッグで保存してください")
         host = re.sub(r"^https?://", "", site).split("/")[0]
@@ -2458,6 +2795,11 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 保存するもの（{d}/）
   publish.json  投稿ID、状態（publish／future）、予約日時、URL、読み直した日時、使った接続の名前（via）"""}[stage]
+    if stage == "draft" and not job.get("redo_of") and URL.match(text_of(job.get("site_url"))) and job_slug(d):
+        ok, post = published_with_slug(job["site_url"], job_slug(d))
+        if post:
+            body += (f"\n\n止まってください：同じスラッグ（{job_slug(d)}）の公開記事が、すでにサイトにあります（投稿ID {post.get('id')}・{post.get('link', '')}）。新しい投稿を作りません。"
+                     f"\n  作業票の保存先が古い状態へ戻った疑いがあります。{me} reconcile --jobs-dir {d.parent} で突き合わせ、公開済みなら {me} adopt --job {d} --url <公開URL> で記録します。")
     if stage in ("draft", "publish"):
         conns = load_connections(d.parent).get(job["floor_id"], [])
         op = "draft" if stage == "draft" else "publish"
@@ -2584,7 +2926,7 @@ def status_line(job, d=None):
     if job["state"] == "held":
         where = f"{hold_label(job)[1]}：{job.get('hold_reason', '')[:30]}"
     elif job["stage"] == "done":
-        where = "完了（下書きまで）" if job["state"] == "done_draft" else "完了"
+        where = "完了（下書きまで）" if job["state"] == "done_draft" else "完了（公開だけ確認・工程の記録は復元なし）" if job.get("recovered") else "完了"
     else:
         where = f"工程{STAGES.index(job['stage']) + 1}/{len(STAGES)} {LABELS[job['stage']]}"
         if d:
@@ -3059,6 +3401,26 @@ def cmd_today(a):
     owner = [j for j, _ in held if j.get("hold_kind") == "owner"]
     if owner:
         print(f"\n本人待ちの保留：{len(owner)}件（1日のまとめに、まとめて1回だけ載せる。返事を待つあいだも、ほかの記事を進める）")
+    memo, suspect = json_file(base / "reconcile.json", {}), {}
+    for c in planned:
+        seen = memo.get(c["floor"]) if isinstance(memo.get(c["floor"]), dict) else {}
+        try:
+            fresh = not seen.get("signs") and datetime.now(timezone.utc) - datetime.fromisoformat(seen["checked_at"]) < timedelta(minutes=20)
+        except (KeyError, TypeError, ValueError):
+            fresh = False
+        if c["site"] and not fresh:
+            _, signs, _ = rollback_signs(base, c["floor"], jobs)
+            if signs:
+                suspect[c["floor"]] = signs
+    for floor, signs in suspect.items():
+        print(f"\n止まってください：{floor} は、作業票の保存先が古い状態へ戻った疑いがあります。二重投稿を防ぐため、このサイトでは新しい記事を始めません。")
+        for line in signs:
+            print("  ・" + line)
+        print(f"  {me} reconcile --jobs-dir {base} --floor \"{floor}\" で突き合わせ、公開済みなのに途中の作業票は adopt で記録します。食い違いが解けたら、自動で再開します。")
+    passed = json_file(base / "setup.json", {}).get("passed")
+    unchecked = [c["floor"] for c in planned if not isinstance(passed, dict) or c["floor"] not in passed]
+    if unchecked:
+        print(f"\n注意：導入チェックがまだです（{'、'.join(unchecked[:12])}{' ほか' if len(unchecked) > 12 else ''}）。サイトごとに {me} doctor --jobs-dir {base} --floor \"<サイト名>\" で、始める前提がそろっているかを確かめます。")
     conns = load_connections(base)
     for c in planned:
         if not conns.get(c["floor"]):
@@ -3072,6 +3434,8 @@ def cmd_today(a):
     slots, picks = max(0, limit - len(active)), []
     for c in planned:
         c["had"] = len(c["waiting"])  # 配る前の、着手予定の件数
+        if c["floor"] in suspect:
+            c["room"] = 0             # 突き合わせが済むまで、新しい記事を配らない
     while slots and any(c["room"] and c["waiting"] for c in planned):
         for c in planned:
             if slots and c["room"] and c["waiting"]:
@@ -3121,6 +3485,7 @@ def cmd_board(a):
 
 
 def main(argv=None):
+    UNREACHED[0] = 0
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
@@ -3192,6 +3557,25 @@ def main(argv=None):
     s.add_argument("--reason", required=True)
     s.add_argument("--kind", choices=list(HOLD_KINDS), default="retry", help="owner＝本人にしかできない操作・判断を待つ。retry＝次の起動で運営Dotが見直す（標準）")
     s.set_defaults(fn=cmd_hold)
+    s = sub.add_parser("doctor")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", required=True)
+    s.add_argument("--confirm", choices=list(SETUP_ITEMS), default=None, help="実際に1回行って確かめた項目を記録する")
+    s.add_argument("--note", default="", help="--confirm のとき：何をして、どうなったか")
+    s.set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("reconcile")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", default="")
+    s.add_argument("--accept", default="", help="作業票で作っていない公開だと確かめたとき：どの記事を、誰が、どの手段で公開したか")
+    s.set_defaults(fn=cmd_reconcile)
+    s = sub.add_parser("adopt")
+    s.add_argument("--job", default="")
+    s.add_argument("--jobs-dir", default="", help="作業票のフォルダが残っていないとき：作業票の保存先")
+    s.add_argument("--floor", default="")
+    s.add_argument("--keyword", default="")
+    s.add_argument("--url", required=True, help="サイトで公開済みの、この記事のURL")
+    s.add_argument("--reason", required=True, help="なぜ作業票が途中のままなのか")
+    s.set_defaults(fn=cmd_adopt)
     s = sub.add_parser("drop")
     s.add_argument("--job", required=True)
     s.add_argument("--kind", choices=list(DROP_KINDS), required=True)
