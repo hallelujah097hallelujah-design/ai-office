@@ -2125,7 +2125,7 @@ class FakeSite:
     """認証なしで読めるサイトの応答をまねる（関所の状態、スラッグでの検索、公開ページ）。"""
 
     def __init__(self, base="https://example.com"):
-        self.base, self.gate, self.posts, self.calls = base, None, {}, []
+        self.base, self.gate, self.posts, self.calls, self.categories = base, None, {}, [], None
 
     def publish(self, slug, post_id, title, body="<h2>見出し</h2><p>本文</p>"):
         link = f"{self.base}/{slug}/"
@@ -2139,6 +2139,8 @@ class FakeSite:
         path = url.split("?")[0].rstrip("/")
         if path.endswith("/wp-json/aio-gate/v1/status"):
             return (200, json.dumps(self.gate)) if self.gate else (404, "")
+        if path.endswith("/wp-json/wp/v2/categories"):
+            return (200, json.dumps(self.categories)) if self.categories is not None else (404, "")
         if path.endswith("/wp-json/wp/v2/posts"):
             m = re.search(r"[?&]slug=([^&]+)", url)
             found = [p for s, p in self.posts.items() if not m or s == unquote(m.group(1))]
@@ -2373,3 +2375,60 @@ class OfflineTests(unittest.TestCase):
         calls.clear()
         run(["today", "--jobs-dir", j.tmp.name])
         self.assertEqual(calls, [])
+
+
+class CategoryTests(unittest.TestCase):
+    """「未分類」しかないサイトでは、リサーチを始める前に止める（下書き保存の工程まで進んでから止まらない）。"""
+
+    ONLY_DEFAULT = [{"id": 1, "name": "未分類", "slug": "uncategorized"}]
+
+    def setUp(self):
+        self.addCleanup(setattr, aj, "fetch_public", aj.fetch_public)
+        self.site = FakeSite()
+        aj.fetch_public = self.site
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = self.tmp.name
+        run(["plan", "--jobs-dir", self.base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1", "--add", "セブンイレブン スイーツ 在庫 アプリ"])
+
+    def start(self):
+        return run(["start", "--jobs-dir", self.base, "--floor", "floor-1", "--keyword", "セブンイレブン スイーツ 在庫 アプリ", "--site", "https://example.com", "--supervise", "off"])
+
+    def test_site_with_only_the_default_category_cannot_start_an_article(self):
+        self.site.categories = self.ONLY_DEFAULT
+        self.site.publish("hello-world", 1, "Hello world!")
+        out = run(["doctor", "--jobs-dir", self.base, "--floor", "floor-1"])[1]
+        self.assertIn("× 記事を入れるカテゴリー：記事を入れるカテゴリーが、サイトに「未分類」しかありません", out)
+        self.assertIn("本人の許可を1回で取ってから作ります", out)
+        self.assertIn("△ 初期のサンプル投稿：「Hello world!」が公開のまま", out)
+        today = run(["today", "--jobs-dir", self.base])[1]
+        self.assertIn("止まってください：次のサイトでは新しい記事を始めません（floor-1）", today)
+        self.assertNotIn('--keyword "セブンイレブン スイーツ 在庫 アプリ"', today)
+        with self.assertRaises(SystemExit) as stop:
+            self.start()
+        self.assertIn("作業票を作りません：floor-1", str(stop.exception))
+        self.assertEqual([p for p in Path(self.base).iterdir() if p.is_dir()], [])
+        # 本人の許可を取ってカテゴリーを作ると、そのまま始められる
+        self.site.categories = self.ONLY_DEFAULT + [{"id": 2, "name": "セブン-イレブン", "slug": "seven-eleven"}]
+        out = run(["doctor", "--jobs-dir", self.base, "--floor", "floor-1"])[1]
+        self.assertIn("○ 記事を入れるカテゴリー：1個（セブン-イレブン）", out)
+        today = run(["today", "--jobs-dir", self.base])[1]
+        self.assertNotIn("止まってください", today)
+        self.assertIn('--keyword "セブンイレブン スイーツ 在庫 アプリ"', today)
+        self.assertEqual(self.start()[0], 0)
+
+    def test_english_default_category_counts_as_none_and_unknown_does_not_block(self):
+        self.site.categories = [{"id": 1, "name": "Uncategorized", "slug": "uncategorized"}]
+        with self.assertRaises(SystemExit):
+            self.start()
+        self.site.categories = None            # 一覧を読めないサイト（確かめられない）では止めない
+        out = run(["doctor", "--jobs-dir", self.base, "--floor", "floor-1"])[1]
+        self.assertIn("△ 記事を入れるカテゴリー：作業票からは確かめられない", out)
+        self.assertEqual(self.start()[0], 0)
+
+    def test_site_known_to_have_categories_is_not_checked_again_for_a_day(self):
+        self.site.categories = self.ONLY_DEFAULT + [{"id": 2, "name": "ローソン", "slug": "lawson"}]
+        run(["today", "--jobs-dir", self.base])
+        self.site.calls.clear()
+        run(["today", "--jobs-dir", self.base])
+        self.assertEqual([u for u in self.site.calls if "categories" in u], [])

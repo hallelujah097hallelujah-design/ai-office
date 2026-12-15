@@ -54,7 +54,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-15d"
+BUILD = "2026-12-15e"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -1451,7 +1451,7 @@ def rollback_signs(base, floor, jobs, deep=False):
         memo[floor] = {"gate_passed": int(gate["passed"]), "local": len(local), "checked_at": now()}
         write_json(memo_path, memo)
     else:
-        memo[floor] = dict(seen, checked_at=now(), signs=len(signs))   # 届かなかったときも控えて、20分は開き直さない
+        memo[floor] = dict(seen, checked_at=now(), signs=len(signs), reach=bool(reach))   # 届かなかったときも控えて、20分は開き直さない
         write_json(memo_path, memo)
     return reach, signs, gate
 
@@ -1566,6 +1566,47 @@ def cmd_adopt(a):
     return 0
 
 
+def site_categories(site):
+    """記事を入れられるカテゴリー（「未分類」以外）の名前。認証なしで読める一覧から取る。確かめられないときは None。"""
+    ok, cats = fetch_json(site.rstrip("/") + "/wp-json/wp/v2/categories?per_page=100&_fields=id,name,slug")
+    if not isinstance(cats, list):
+        return None
+    names = []
+    for c in cats:
+        if isinstance(c, dict):
+            name = html_lib.unescape(text_of(c.get("name"))).strip()
+            if name.lower() not in NO_CATEGORY and text_of(c.get("slug")).lower() not in NO_CATEGORY:
+                names.append(name)
+    return names
+
+
+CATEGORY_STOP = ("記事を入れるカテゴリーが、サイトに「未分類」しかありません。このままでは執筆の工程で止まるので、リサーチを始める前に用意します。"
+                 "カテゴリーを足すとサイトの見え方が変わるため、サイトのテーマに合う名前とスラッグの案を1〜3個にまとめ、本人の許可を1回で取ってから作ります（rules/onboarding.md）")
+
+
+def category_count(base, floor, site):
+    """カテゴリーの数（未分類以外）。あると分かったサイトは1日おぼえておく。確かめられないときは None。"""
+    path = Path(base) / "setup.json"
+    setup = json_file(path, {})
+    cache = setup.get("categories") if isinstance(setup.get("categories"), dict) else {}
+    seen = cache.get(floor) if isinstance(cache.get(floor), dict) else {}
+    try:
+        fresh = seen.get("count") != 0 and datetime.now(timezone.utc) - datetime.fromisoformat(seen["at"]) < timedelta(hours=24)
+    except (KeyError, TypeError, ValueError):
+        fresh = False
+    if fresh:
+        return seen.get("count")
+    if UNREACHED[0] >= 2:
+        return None
+    names = site_categories(site)
+    if names is None and UNREACHED[0]:
+        return None                      # この実行環境から届かなかった。控えずに、次の機会に確かめる
+    cache[floor] = {"at": now(), "count": None if names is None else len(names)}
+    setup["categories"] = cache
+    write_json(path, setup)
+    return cache[floor]["count"]
+
+
 def doctor_checks(base, floor):
     """導入チェック。運営Dotの申告ではなく、保存先・ノルマ表・接続の一覧・サイトの応答を、作業票が自分で確かめる。"""
     jobs = all_jobs(base)
@@ -1617,6 +1658,16 @@ def doctor_checks(base, floor):
             add("ng", "公開の関所", f"動いている（{gate.get('version', '')}）が、公開に使う接続「{pub['name']}」で拒否テストをした記録がない。rules/publish-gate.md の手順で確かめ、connect --gate-blocked で残す")
         else:
             add("ok", "公開の関所", f"動いている（{gate.get('version', '')}・止めた {gate.get('blocked', 0)}件・通した {gate.get('passed', 0)}件）")
+        names = site_categories(site)
+        if names is None:
+            add("note", "記事を入れるカテゴリー", "作業票からは確かめられない。接続先でカテゴリーの一覧を見て、「未分類」しかなければ、名前とスラッグの案を出して本人の許可を取ってから作る")
+        elif names:
+            add("ok", "記事を入れるカテゴリー", f"{len(names)}個（{'、'.join(names[:5])}{' ほか' if len(names) > 5 else ''}）")
+        else:
+            add("ng", "記事を入れるカテゴリー", CATEGORY_STOP)
+        _, sample = published_with_slug(site, "hello-world")
+        if sample:
+            add("note", "初期のサンプル投稿", f"「Hello world!」が公開のまま（{sample.get('link', '')}）。内部リンクの相手に使わない。ゴミ箱へ移すのは、本人の許可を取ってから")
         ok, posts = fetch_json(site + "/wp-json/wp/v2/posts?per_page=3&_fields=id")
         if isinstance(posts, list):
             add("ok" if posts else "note", "サイトの公開記事", "ある。文体とデザインは、同じサイトの記事にそろえる" if posts else "まだ1本もない。文体の見本とデザインの見本がない前提で始める（不足は理由を書いて進める）")
@@ -2948,6 +2999,8 @@ def cmd_start(a):
             print(f"同じフロア・同じキーワードの作業票が既にあります：{other.parent}\n新しく作らず、こちらを続けてください。\n")
             print(brief(j, other.parent))
             return 0
+    if URL.match(text_of(a.site)) and category_count(base, a.floor, a.site) == 0:
+        sys.exit(f"作業票を作りません：{a.floor}\n{CATEGORY_STOP}\nカテゴリーを作ったら、もう一度 start を実行します。")
     floor = re.sub(r"[^A-Za-z0-9_-]", "-", a.floor)[:24]
     d = base / (f"{datetime.now(timezone.utc):%Y%m%d}-{floor}-{key}" + (f"-r{datetime.now(timezone.utc):%H%M%S}" if redo_of else ""))
     d.mkdir()
@@ -3417,6 +3470,14 @@ def cmd_today(a):
         for line in signs:
             print("  ・" + line)
         print(f"  {me} reconcile --jobs-dir {base} --floor \"{floor}\" で突き合わせ、公開済みなのに途中の作業票は adopt で記録します。食い違いが解けたら、自動で再開します。")
+    memo = json_file(base / "reconcile.json", {})
+    nocat = []
+    for c in planned:
+        seen = memo.get(c["floor"]) if isinstance(memo.get(c["floor"]), dict) else {}
+        if c["site"] and seen.get("reach") is not False and category_count(base, c["floor"], c["site"]) == 0:
+            nocat.append(c["floor"])
+    if nocat:
+        print(f"\n止まってください：次のサイトでは新しい記事を始めません（{'、'.join(nocat[:12])}{' ほか' if len(nocat) > 12 else ''}）。\n  {CATEGORY_STOP}")
     passed = json_file(base / "setup.json", {}).get("passed")
     unchecked = [c["floor"] for c in planned if not isinstance(passed, dict) or c["floor"] not in passed]
     if unchecked:
@@ -3434,8 +3495,8 @@ def cmd_today(a):
     slots, picks = max(0, limit - len(active)), []
     for c in planned:
         c["had"] = len(c["waiting"])  # 配る前の、着手予定の件数
-        if c["floor"] in suspect:
-            c["room"] = 0             # 突き合わせが済むまで、新しい記事を配らない
+        if c["floor"] in suspect or c["floor"] in nocat:
+            c["room"] = 0             # 突き合わせが済むまで／カテゴリーができるまで、新しい記事を配らない
     while slots and any(c["room"] and c["waiting"] for c in planned):
         for c in planned:
             if slots and c["room"] and c["waiting"]:
