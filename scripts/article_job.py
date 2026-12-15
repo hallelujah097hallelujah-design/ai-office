@@ -8,7 +8,8 @@
   next    今の工程の指示をもう一度表示する
   submit  今の工程の成果物を検査する。合格なら次の工程へ進み、その指示を表示する
   status  作業票の状態とリサーチ件数を1行ずつ表示する（1日のまとめに使う）
-  hold    進められない作業票を保留にする（理由を残して次の記事へ進むため）
+  hold    進められない作業票を保留にする（理由を残して次の記事へ進むため）。--kind owner は本人待ち、省くと次の起動で見直す
+  drop     見送りにする（作らないと決めた記事。同じ検索意図の記事がある・根拠が足りない等）。保留の数に入れず、本人の指示も待たない
   resume  保留を解く
   permit  検品に合格した記事の「公開の許可証」を出す（サイトの関所に渡す1行）
   gate-zip  サイトの関所を、WordPressの管理画面からアップロードできるプラグインZIPにする
@@ -50,7 +51,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-15b"
+BUILD = "2026-12-15c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -560,6 +561,17 @@ def review_views(d):
 
 
 OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "resume")
+HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
+DROP_KINDS = {"duplicate": "同じ検索意図の記事がある", "evidence": "根拠が足りない", "other": "そのほか"}
+
+
+def hold_label(job):
+    kind = job.get("hold_kind") or "retry"
+    if kind == "dropped":
+        return "dropped", f"見送り（{DROP_KINDS.get(job.get('drop_kind'), DROP_KINDS['other'])}）"
+    return "held", f"保留（{HOLD_KINDS.get(kind, HOLD_KINDS['retry'])}）"
+
+
 PHASES = {"working": {"waiting": "受け取り待ち", "taken": "受け取った（未着手）", "doing": "作業中"},
           "redo": {"waiting": "やり直し：受け取り待ち", "taken": "やり直し：受け取った（未着手）", "doing": "やり直し中"}}
 
@@ -604,7 +616,7 @@ def article_view(job, d=None):
                       "returns": count(st, "review_return") + count(st, "inspect_return", "back")})
     last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
     if job["state"] == "held":
-        status = ("held", "保留")
+        status = hold_label(job)
     elif done:
         status = ("done", "完了（下書きまで）" if job["state"] == "done_draft" else "公開済み")
     elif last and last["kind"] == "review_wait":
@@ -625,7 +637,8 @@ def article_view(job, d=None):
     return {"job_id": job["job_id"], "keyword": job["keyword"], "status": status[0], "status_label": status[1],
             "stage_no": STAGES.index(job["stage"]) + 1 if job["stage"] in STAGES else len(STAGES),
             "stage_label": LABELS.get(job["stage"], ""), "steps": steps, "research": research_line(job), "supervisor": supervisor_note(job),
-            "hold_reason": job.get("hold_reason", "") if job["state"] == "held" else "", "url": url if URL.match(url) else "",
+            "hold_reason": job.get("hold_reason", "") if job["state"] == "held" else "", "hold_kind": (job.get("hold_kind") or "retry") if job["state"] == "held" else "",
+            "url": url if URL.match(url) else "",
             "fails": sum(x["fails"] for x in steps), "returns": sum(x["returns"] for x in steps),
             "created_at": job["created_at"], "updated_at": job["updated_at"], "events": events, "reviews": review_views(d), "dir": str(d) if d else "",
             "phase": phase, "opened_at": hand.get("opened_at", ""), "take_at": hand.get("take_at", ""), "take_run": hand.get("take_run", ""), "take_model": hand.get("take_model", ""),
@@ -719,7 +732,11 @@ def board_data(base):
         old.sort(key=lambda a: a["updated_at"], reverse=True)
         floor["archive_total"] = len(old)
         floor["archive"] = [{"keyword": a["keyword"], "label": a["status_label"], "url": a["url"], "updated_at": a["updated_at"]} for a in old[:30]]
-        gone = {id(a) for a in old}
+        # 見送りにした記事も増え続けるので、1行ずつの一覧にまとめる
+        dropped = sorted((a for a in floor["articles"] if a["status"] == "dropped"), key=lambda a: a["updated_at"], reverse=True)
+        floor["dropped_total"] = len(dropped)
+        floor["dropped"] = [{"keyword": a["keyword"], "label": a["status_label"], "reason": a["hold_reason"][:160], "updated_at": a["updated_at"]} for a in dropped[:40]]
+        gone = {id(a) for a in old} | {id(a) for a in dropped}
         floor["articles"] = [a for a in floor["articles"] if id(a) not in gone]
         # 手を入れる必要があるものを上に並べる（やり直し中 → 確認待ち → 作業中 → 保留 → 完了）。同じ状態は新しい順
         floor["articles"].sort(key=lambda a: a["updated_at"], reverse=True)
@@ -728,7 +745,9 @@ def board_data(base):
         floor["counts"] = {k: sum(1 for a in floor["articles"] if a["status"] == k) for k in keys}
         floor["counts"].update({k: sum(1 for a in floor["articles"] if a["status"] == "working" and a.get("phase") == k) for k in ("waiting", "taken", "doing")})
         floor["counts"]["done"] += floor["archive_total"]
-        floor["updated_at"] = max([a["updated_at"] for a in floor["articles"]] + [a["updated_at"] for a in floor["archive"]] + [""])
+        floor["counts"]["dropped"] = floor["dropped_total"]
+        floor["counts"]["held_owner"] = sum(1 for a in floor["articles"] if a["status"] == "held" and a.get("hold_kind") == "owner")
+        floor["updated_at"] = max([a["updated_at"] for a in floor["articles"]] + [a["updated_at"] for a in floor["archive"]] + [a["updated_at"] for a in floor["dropped"]] + [""])
     ordered = sorted(floors.values(), key=lambda f: f["updated_at"], reverse=True)
     ordered.sort(key=lambda f: f["counts"]["working"] + f["counts"]["review"] + f["counts"]["redo"] == 0)
     planned = [f["today"] for f in ordered if f.get("today", {}).get("planned")]
@@ -740,8 +759,8 @@ def board_data(base):
              "upkeep": r["upkeep"][:6]}
     return {"generated_at": now(), "build": BUILD, "day": today, "floors": ordered, "retro": retro,
             "quota": {"sites": len(planned), "daily": sum(t["daily"] for t in planned), "done": sum(t["done"] for t in planned)},
-            "totals": dict({k: sum(f["counts"][k] for f in ordered) for k in keys + ("waiting", "taken", "doing")}, sites=len(ordered),
-                           articles=sum(len(f["articles"]) + f["archive_total"] for f in ordered))}
+            "totals": dict({k: sum(f["counts"][k] for f in ordered) for k in keys + ("waiting", "taken", "doing", "dropped", "held_owner")}, sites=len(ordered),
+                           articles=sum(len(f["articles"]) + f["archive_total"] + f["dropped_total"] for f in ordered))}
 
 
 BOARD_CSS = """
@@ -871,8 +890,8 @@ def board_html(data):
 
     t = data["totals"]
     totals = "".join(f'<div class="tot"><b>{t[k]}</b><span>{label}</span></div>' for k, label in
-                     (("waiting", "受け取り待ち"), ("taken", "未着手"), ("doing", "作業中"), ("review", "確認待ち"), ("redo", "やり直し中"), ("held", "保留"), ("done", "完了")))
-    nav = "".join(f'<a href="#f{i}">{esc(f["floor_id"])}（{len(f["articles"]) + f["archive_total"]}）</a>' for i, f in enumerate(data["floors"]))
+                     (("waiting", "受け取り待ち"), ("taken", "未着手"), ("doing", "作業中"), ("review", "確認待ち"), ("redo", "やり直し中"), ("held", "保留"), ("dropped", "見送り"), ("done", "完了")))
+    nav = "".join(f'<a href="#f{i}">{esc(f["floor_id"])}（{len(f["articles"]) + f["archive_total"] + f.get("dropped_total", 0)}）</a>' for i, f in enumerate(data["floors"]))
     floors, overview = "", ""
     for i, f in enumerate(data["floors"]):
         c, q = f["counts"], f.get("today") or {}
@@ -885,9 +904,12 @@ def board_html(data):
             archive = (f'<details><summary>これまでに完了した記事（{f["archive_total"]}件。新しい順に{len(f["archive"])}件を表示）</summary>'
                        + "".join(f'<p class="arc">{esc(when(a["updated_at"]))}　{esc(a["keyword"])}　{esc(a["label"])}'
                                  + (f'　<a href="{esc(a["url"], quote=True)}" rel="noopener">開く</a>' if a["url"] else "") + "</p>" for a in f["archive"]) + "</details>")
-        empty = "" if f["articles"] or f["archive_total"] else '<p class="note">まだ記事を始めていません</p>'
+        if f.get("dropped_total"):
+            archive = (f'<details><summary>見送りにした記事（{f["dropped_total"]}件。作らないと決めたもの）</summary>'
+                       + "".join(f'<p class="arc">{esc(when(a["updated_at"]))}　{esc(a["keyword"])}　{esc(a["label"])}　{esc(a["reason"])}</p>' for a in f["dropped"]) + "</details>") + archive
+        empty = "" if f["articles"] or f["archive_total"] or f.get("dropped_total") else '<p class="note">まだ記事を始めていません</p>'
         floors += (f'<section class="floor" id="f{i}"><div class="floorhead"><h2>{esc(f["floor_id"])}</h2>'
-                   f'<span class="sub">{quota}進行中{active}・保留{c["held"]}・完了{c["done"]}{left}</span></div>{site}{empty}'
+                   f'<span class="sub">{quota}進行中{active}・保留{c["held"]}{"・見送り" + str(c["dropped"]) if c.get("dropped") else ""}・完了{c["done"]}{left}</span></div>{site}{empty}'
                    + "".join(card(a) for a in f["articles"]) + archive + "</section>")
         met = q.get("planned") and q["daily"] and q["done"] >= q["daily"]
         overview += (f'<tr><td><a href="#f{i}">{esc(f["floor_id"])}</a></td>'
@@ -899,7 +921,10 @@ def board_html(data):
         overview = ""
     qt = data["quota"]
     quota_line = f'　｜　今日のノルマ {qt["done"]}/{qt["daily"]}記事' if qt["sites"] else ""
-    held_note = f'<p class="stalled">保留の記事が{t["held"]}件あります。理由を読んで、Dotに指示してください。</p>' if t["held"] else ""
+    owner = t.get("held_owner", 0)
+    held_note = f'<p class="stalled">本人の操作・判断を待っている保留が{owner}件あります。理由を読んで、Dotに指示してください。</p>' if owner else ""
+    if t["held"] - owner:
+        held_note += f'<p class="note">保留{t["held"] - owner}件は、運営Dotが次の起動で見直します（理由が解消できれば再開、作らないと決めたら見送り）。本人の指示は要りません。</p>'
     r = data.get("retro") or {}
     if r.get("troubles"):
         held_note += (f'<p class="stalled">作業票の外で詰まっていることが{len(r["troubles"])}件あります。'
@@ -1031,7 +1056,7 @@ def retro_data(base, days=RETRO_DAYS, floor=None):
         job = json_file(p, {})
         if job.get("job_id") and (not floor or job.get("floor_id") == floor):
             jobs.append(job)
-    counts, stages, groups, touched, passes = {k: 0 for k in RETRO_KINDS}, {}, {}, set(), 0
+    counts, stages, groups, touched, passes, drops = {k: 0 for k in RETRO_KINDS}, {}, {}, set(), 0, {k: 0 for k in DROP_KINDS}
     for job in jobs:
         for e in job.get("events", []):
             if not isinstance(e, dict) or not recent(e.get("at")):
@@ -1039,6 +1064,8 @@ def retro_data(base, days=RETRO_DAYS, floor=None):
             touched.add(job["job_id"])
             kind, stage = e.get("kind"), text_of(e.get("stage"))
             passes += kind == "pass"
+            if kind == "drop":
+                drops[e.get("drop_kind") if e.get("drop_kind") in DROP_KINDS else "other"] += 1
             if kind not in RETRO_KINDS:
                 continue
             counts[kind] += 1
@@ -1065,7 +1092,8 @@ def retro_data(base, days=RETRO_DAYS, floor=None):
     redo = counts["fail"] + counts["review_return"] + counts["inspect_return"]
     return {"days": days, "floor": floor or "", "generated_at": now(), "articles": len(touched),
             "done": sum(1 for j in jobs if j.get("stage") == "done" and recent(j.get("updated_at"))),
-            "held_now": [{"keyword": j.get("keyword", ""), "floor": j.get("floor_id", ""), "reason": text_of(j.get("hold_reason"))[:120]} for j in jobs if j.get("state") == "held"],
+            "held_now": [{"keyword": j.get("keyword", ""), "floor": j.get("floor_id", ""), "reason": text_of(j.get("hold_reason"))[:120]} for j in jobs if j.get("state") == "held" and j.get("hold_kind") != "dropped"],
+            "drops": drops,
             "counts": counts, "passes": passes, "redo": redo, "redo_per_article": round(redo / len(touched), 1) if touched else 0.0,
             "stages": [dict(stages[s], stage=s, label=SHORT.get(s, s or "工程の外")) for s in STAGES + [""] if s in stages],
             "top": top, "repeated": [g for g in top if g["count"] >= 3],
@@ -1085,6 +1113,10 @@ def retro_text(r, share=False):
     c = r["counts"]
     lines = [f"振り返り（直近{r['days']}日" + (f"・{r['floor']}" if r["floor"] and not share else "") + f"）：動いた記事 {r['articles']}・完了 {r['done']}・いま保留 {len(r['held_now'])}",
              f"やり直し：1記事あたり平均 {r['redo_per_article']} 回（機械の検査で不合格 {c['fail']}・上司の差し戻し {c['review_return']}・検品の差し戻し {c['inspect_return']}）｜保留にした回数 {c['hold']}｜合格 {r['passes']}"]
+    dropped = sum(r["drops"].values())
+    if dropped:
+        lines.append(f"見送り：{dropped}（" + "・".join(f"{DROP_KINDS[k]} {v}" for k, v in r["drops"].items() if v) + "）"
+                     + ("｜見送りが多い。キーワードを足す前に、同じ検索意図の記事がないか・公式ページで確かめられるかを確かめる（rules/genre-keyword.md）" if dropped >= 3 and dropped * 3 >= r["articles"] else ""))
     if r["stages"]:
         lines.append("工程ごと：" + "｜".join(f"{s['label']} 不合格{s['fail']}・差し戻し{s['review_return'] + s['inspect_return']}" + (f"・保留{s['hold']}" if s["hold"] else "") for s in r["stages"]))
     if r["top"]:
@@ -2027,11 +2059,13 @@ def review_plan(job, d, stage, basis):
                 claim=f"担当の記録：{text_of(data['screenshot_shortfall'].get('reason'))[:60]}。上司がこの公式ページを自分で開き、画面を撮れるか試す。撮れたら captured を true にして差し戻す",
                 opened=None, captured=None, seen="")
         samples = style_samples(d.parent, job["floor_id"])
+        no_official = job.get("assets") == "no_official"   # 指示文（asset_line）と同じ設定で確かめる。指示と検査を食い違わせない
         questions = [{"id": "taste", "q": ("デザイン見本（" + "、".join(samples[:3]) + "）と同じテイストか（色づかい・人物・余白・文字の量）" if samples else
                                            "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
-                     {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。商品の写真かロゴが入っているか", "answer": None, "note": ""},
+                     {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。" + ("正式名称が入り、何の商品の話かがひと目で分かるか" if no_official else "商品の写真かロゴが入っているか"), "answer": None, "note": ""},
                      {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか", "answer": None, "note": ""},
-                     {"id": "logo", "q": "アイキャッチと本文のすべての画像に、商品の写真かロゴと正式名称が入っているか。文字とアイコンだけの画像が1枚でもあれば差し戻す", "answer": None, "note": ""}]
+                     {"id": "logo", "q": ("アイキャッチと本文のすべての画像に、正式名称が入っているか。このサイトは公式の商品写真・ロゴを使わない設定なので、写真・ロゴがないことは差し戻しの理由にしない。文字だけで、何の商品か分からない画像が1枚でもあれば差し戻す"
+                                          if no_official else "アイキャッチと本文のすべての画像に、商品の写真かロゴと正式名称が入っているか。文字とアイコンだけの画像が1枚でもあれば差し戻す"), "answer": None, "note": ""}]
     return items, questions
 
 
@@ -2285,7 +2319,7 @@ def asset_line(job):
 def brief(job, d):
     stage = job["stage"]
     if job["state"] == "held":
-        return f"この作業票は保留中です（理由：{job.get('hold_reason', '')}）。再開するときは resume を実行します。"
+        return f"この作業票は{hold_label(job)[1]}です（理由：{job.get('hold_reason', '')}）。再開するときは resume を実行します。"
     if stage == "done":
         return "この作業票は完了しています。次の記事の作業票を start で作ってください。"
     me = f"python3 {Path(__file__).resolve()}"
@@ -2548,7 +2582,7 @@ HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自�
 
 def status_line(job, d=None):
     if job["state"] == "held":
-        where = f"保留（{job.get('hold_reason', '')[:30]}）"
+        where = f"{hold_label(job)[1]}：{job.get('hold_reason', '')[:30]}"
     elif job["stage"] == "done":
         where = "完了（下書きまで）" if job["state"] == "done_draft" else "完了"
     else:
@@ -2827,10 +2861,32 @@ def cmd_hold(a):
     job = load_job(d)
     if len(a.reason.strip()) < 8:
         sys.exit("--reason に、保留にする理由と次に確かめることを書いてください")
-    job.update(state="held", hold_reason=a.reason.strip(), held_at=now(), updated_at=now())
-    log(job, "hold", reasons=[a.reason.strip()])
+    job.update(state="held", hold_kind=a.kind, hold_reason=a.reason.strip(), held_at=now(), updated_at=now())
+    job.pop("drop_kind", None)
+    log(job, "hold", reasons=[a.reason.strip()], hold_kind=a.kind)
     write_json(d / "job.json", job)
-    print("保留にしました。この記事は公開せず、次の記事へ進みます。\n" + status_line(job))
+    print(("保留にしました（本人待ち）。本人にしかできない操作・判断を、社長室へ1件にまとめて出します。" if a.kind == "owner"
+           else "保留にしました（次の起動で見直す）。本人の指示は待ちません。次の起動の today に出るので、理由が解消できれば resume、作らないと決めたら drop にします。")
+          + "この記事は公開せず、次の記事へ進みます。\n" + status_line(job))
+    print("\n" + write_board(d.parent))
+    return 0
+
+
+def cmd_drop(a):
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    if job["stage"] == "done":
+        sys.exit("完了した作業票は、見送りにできません")
+    if len(a.reason.strip()) < 8:
+        sys.exit("--reason に、作らないと決めた理由を書いてください（同じ意図の記事があるなら、その記事が何に答えているか）")
+    if a.kind == "duplicate" and not is_url(a.existing_url):
+        sys.exit("--existing-url に、同じ検索意図に答えている既存の記事のURLを書いてください")
+    job.update(state="held", hold_kind="dropped", drop_kind=a.kind, hold_reason=a.reason.strip() + (f"（既存の記事：{a.existing_url}）" if is_url(a.existing_url) else ""), held_at=now(), updated_at=now())
+    log(job, "drop", reasons=[a.reason.strip()], drop_kind=a.kind)
+    write_json(d / "job.json", job)
+    print(f"見送りにしました（{DROP_KINDS[a.kind]}）。この記事は作りません。保留の数には入らず、本人の指示も待ちません。\n" + status_line(job))
+    if a.kind == "duplicate":
+        print("既存の記事が答えを担当しているので、新規にはしません。その記事を更新候補として台帳に載せます（rules/genre-keyword.md）。")
     print("\n" + write_board(d.parent))
     return 0
 
@@ -2892,8 +2948,18 @@ def cmd_resume(a):
     d = Path(a.job).expanduser().resolve()
     job = load_job(d)
     job.update(state="working", updated_at=now())
-    log(job, "resume")
+    for key in ("hold_kind", "drop_kind"):
+        job.pop(key, None)
+    # ノルマ表の設定（公式素材を使うか・公開か下書きか）が変わっていたら、再開のときに今の設定へ合わせる
+    site = load_plan(d.parent)["sites"].get(job["floor_id"])
+    changed = [(k, job.get(k), site[k]) for k in ("assets", "publish_mode") if isinstance(site, dict) and site.get(k) in {"assets": ("official_ok", "no_official"), "publish_mode": ("auto", "draft_only")}[k] and site[k] != job.get(k)]
+    for key, _, new in changed:
+        job[key] = new
+    log(job, "resume", **({"settings": {k: new for k, _, new in changed}} if changed else {}))
     write_json(d / "job.json", job)
+    names = {"assets": "公式素材", "publish_mode": "公開の設定", "official_ok": "使う（本人が許可済み）", "no_official": "使わない", "auto": "公開まで", "draft_only": "下書きまで"}
+    for key, old, new in changed:
+        print(f"ノルマ表の今の設定に合わせました：{names[key]} {names.get(old, old)} → {names[new]}\n")
     print(brief(job, d))
     print("\n" + write_board(d.parent))
     return 0
@@ -2975,6 +3041,24 @@ def cmd_today(a):
         print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")
         for e in open_troubles[:6]:
             print(f"  {e.get('id', '')}｜{TROUBLE_KINDS.get(e.get('kind'), TROUBLE_KINDS['other'])}｜{text_of(e.get('floor')) or 'オフィス全体'}｜{text_of(e.get('note'))[:80]}")
+    held = [(j, d) for j, d in jobs if j["state"] == "held" and (j.get("hold_kind") or "retry") != "dropped"]
+    review = sorted((x for x in held if (x[0].get("hold_kind") or "retry") == "retry"), key=lambda x: x[0].get("held_at", ""))
+    if review:
+        print(f"\n保留の見直し（{len(review)}件。本人の指示を待たずに、1件ずつどれかに決める）\n"
+              "  理由が解消できる → resume --job <作業票>　｜　作らないと決めた（同じ検索意図の記事がある・根拠が足りない）→ drop --job <作業票> --kind <duplicate|evidence|other> --reason \"…\"\n"
+              "  本人にしかできない操作・判断が要る → hold --job <作業票> --kind owner --reason \"…\"　｜　決まりどうしが食い違っている → trouble --kind policy に書いて、依存しない記事を進める")
+        print("  いまは解消できないものは、そのままにして次の起動でもう一度見直す。保留のまま2日を超えたら、drop か hold --kind owner のどちらかに決める。")
+        for j, d in review[:8]:
+            try:
+                days = (datetime.now(timezone.utc) - datetime.fromisoformat(j.get("held_at") or j["updated_at"])).days
+            except (TypeError, ValueError):
+                days = 0
+            print(f"  {d}｜{j['keyword']}｜工程{STAGES.index(j['stage']) + 1}/7｜保留から{days}日｜{text_of(j.get('hold_reason'))[:70]}")
+        if len(review) > 8:
+            print(f"  ほか{len(review) - 8}件（status --open で全件）")
+    owner = [j for j, _ in held if j.get("hold_kind") == "owner"]
+    if owner:
+        print(f"\n本人待ちの保留：{len(owner)}件（1日のまとめに、まとめて1回だけ載せる。返事を待つあいだも、ほかの記事を進める）")
     conns = load_connections(base)
     for c in planned:
         if not conns.get(c["floor"]):
@@ -3003,8 +3087,12 @@ def cmd_today(a):
     elif any(c["room"] and c["waiting"] for c in planned):
         print("\n2. 同時に進める上限に達しています。途中の作業票が完了・保留になったら、もう一度 today を実行します。")
     short = [c for c in planned if c["left_today"] and not c["waiting"]]
-    for c in short:
-        print(f"\n注意：{c['floor']} はキーワードが足りません（今日あと{c['left_today']}記事分）。台帳や記事リストから補えるなら plan --floor \"{c['floor']}\" --add で足す。補えなければ、本人に聞かずに1日のまとめへ書く。")
+    for c in planned:
+        if len(c["waiting"]) < max(1, c["daily"]):
+            print(f"\n注意：{c['floor']} はキーワードが足りません（着手予定の残り{len(c['waiting'])}本・1日の最低ライン{c['daily']}本" + (f"・今日あと{c['left_today']}記事分" if c in short else "") + "）。"
+                  f"本人に聞かずに、rules/genre-keyword.md の手順で次のキーワードを選び、plan --floor \"{c['floor']}\" --add で足す。"
+                  "足す前に、(1) 同じ検索意図に答えている記事がサイトにない、(2) 公式・販売店のページを開いて確かめられる、の2つを確かめる。"
+                  "既存の記事が答えを担当しているキーワードは、新規にせず、更新候補として台帳に載せる。選べなかったときだけ、理由を1日のまとめへ書く。")
     for c in planned:
         if c["daily"] and c["done_today"] >= c["daily"]:
             more = "" if c["pace"] == "daily" or not c["had"] else f"（最低ラインは達成。着手予定があと{c['had']}件あるので続ける）"
@@ -3020,7 +3108,7 @@ def cmd_today(a):
         if any(c["pace"] == "daily" and c["waiting"] for c in planned):
             print("\n1日の記事数で止める設定のサイトは、今日の分が終わりました。日付が変わったら、続きをすぐ始めます。")
         else:
-            print("\n着手予定の記事は、すべて終わりました。新しいキーワードが登録されたら、時間帯を問わずすぐ始めます。" if not short else "\nいま進められる記事はここまでです（キーワード待ち）。")
+            print("\n着手予定の記事は、すべて終わりました。上の注意のとおりキーワードを補充したら、時間帯を問わず、すぐにもう一度 today を実行します。" if not short else "\nいま進められる記事はここまでです（キーワードの補充が先。上の注意）。")
     else:
         print(agent_note(plan))
         print("\n表示された作業が終わったら、すぐにもう一度 today を実行します。昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します。合格を報告しただけで止まりません。次の定期実行を待ちません。")
@@ -3102,7 +3190,14 @@ def main(argv=None):
     s = sub.add_parser("hold")
     s.add_argument("--job", required=True)
     s.add_argument("--reason", required=True)
+    s.add_argument("--kind", choices=list(HOLD_KINDS), default="retry", help="owner＝本人にしかできない操作・判断を待つ。retry＝次の起動で運営Dotが見直す（標準）")
     s.set_defaults(fn=cmd_hold)
+    s = sub.add_parser("drop")
+    s.add_argument("--job", required=True)
+    s.add_argument("--kind", choices=list(DROP_KINDS), required=True)
+    s.add_argument("--reason", required=True)
+    s.add_argument("--existing-url", default="", help="同じ検索意図に答えている既存の記事（--kind duplicate のとき）")
+    s.set_defaults(fn=cmd_drop)
     s = sub.add_parser("connect")
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--floor", default="", help="サイト名（フロア）。省くと全サイトの一覧を表示する")

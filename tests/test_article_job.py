@@ -600,7 +600,9 @@ class ArticleJobTests(unittest.TestCase):
         starts = [line for line in out.splitlines() if " start --jobs-dir " in line]
         self.assertEqual([line.split("：")[0].strip() for line in starts], ["サイトA", "サイトB", "サイトC", "サイトA"])
         self.assertIn('--floor "サイトB" --site https://b.example.com --keyword "B1" --publish-mode draft_only --assets official_ok', out)
-        self.assertIn("注意：サイトB はキーワードが足りません（今日あと1記事分）", out)
+        self.assertIn("注意：サイトB はキーワードが足りません（着手予定の残り0本・1日の最低ライン2本・今日あと1記事分）", out)
+        self.assertIn("本人に聞かずに、rules/genre-keyword.md の手順で次のキーワードを選び、plan --floor \"サイトB\" --add で足す", out)
+        self.assertIn("(1) 同じ検索意図に答えている記事がサイトにない、(2) 公式・販売店のページを開いて確かめられる", out)
         for floor, kw, extra in (("サイトA", "A1", []), ("サイトB", "B1", ["--publish-mode", "draft_only"]), ("サイトC", "C1", ["--assets", "no_official"]), ("サイトA", "A2", [])):
             run(["start", "--jobs-dir", jobs, "--floor", floor, "--keyword", kw, "--supervise", "off"] + extra)
         code, out = run(["today", "--jobs-dir", jobs])
@@ -612,7 +614,7 @@ class ArticleJobTests(unittest.TestCase):
         code, out = run(["today", "--jobs-dir", jobs])  # 保留はノルマに数えず、空いた枠で次の記事を始める
         self.assertIn('--floor "サイトA" --site https://a.example.com --keyword "A3"', out)
         page = (Path(jobs) / "progress.html").read_text(encoding="utf-8")
-        for text in ("今日のノルマ 0/6記事", '<table class="ov">', "今日 0/3・進行中2・保留0・完了0・キーワード残り2", "保留の記事が1件あります"):
+        for text in ("今日のノルマ 0/6記事", '<table class="ov">', "今日 0/3・進行中2・保留0・完了0・キーワード残り2", "保留1件は、運営Dotが次の起動で見直します"):
             self.assertIn(text, page)
 
     def test_work_continues_past_the_daily_minimum_while_keywords_remain(self):
@@ -637,7 +639,10 @@ class ArticleJobTests(unittest.TestCase):
         for d in Path(jobs).iterdir():
             if d.is_dir() and (d / "job.json").is_file() and json.loads((d / "job.json").read_text(encoding="utf-8"))["stage"] != "done":
                 run(["hold", "--job", str(d), "--reason", "公式ページが開けず確認できないため保留"])
-        self.assertIn("着手予定の記事は、すべて終わりました。新しいキーワードが登録されたら、時間帯を問わずすぐ始めます", run(["today", "--jobs-dir", jobs])[1])
+        out = run(["today", "--jobs-dir", jobs])[1]
+        self.assertIn("着手予定の記事は、すべて終わりました。上の注意のとおりキーワードを補充したら、時間帯を問わず、すぐにもう一度 today を実行します", out)
+        self.assertIn("注意：floor-1 はキーワードが足りません（着手予定の残り0本・1日の最低ライン1本）", out)
+        self.assertIn("保留の見直し（2件。本人の指示を待たずに、1件ずつどれかに決める）", out)
 
     def test_sub_agents_are_named_with_their_model_and_recorded_when_they_take_a_job(self):
         j = Job(self, supervise="on")
@@ -2002,3 +2007,115 @@ class RetroTests(unittest.TestCase):
         self.assertIn("振り返り（直近14日）：やり直しは1記事あたり平均", board)
         self.assertIn("保守の実施の記録はありません", board)
         self.assertIn("retro", json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8")))
+
+
+class HoldAndDropTests(unittest.TestCase):
+    """保留（本人待ち／次の起動で見直す）と、見送り（作らないと決めた）を分ける。"""
+
+    def board(self, j):
+        return (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+
+    def test_plain_hold_is_reviewed_by_dot_and_does_not_ask_the_owner(self):
+        j = Job(self)
+        out = run(["hold", "--job", str(j.dir), "--reason", "公式ページが一時的に開けず、価格を確認できない"])[1]
+        self.assertIn("保留にしました（次の起動で見直す）。本人の指示は待ちません", out)
+        self.assertEqual(j.job["hold_kind"], "retry")
+        board = self.board(j)
+        self.assertIn("保留1件は、運営Dotが次の起動で見直します", board)
+        self.assertNotIn("Dotに指示してください", board)
+        self.assertIn("保留（次の起動で見直す）", board)
+        today = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("保留の見直し（1件。本人の指示を待たずに、1件ずつどれかに決める）", today)
+        self.assertIn("｜ケノン 口コミ｜工程1/7｜保留から0日｜公式ページが一時的に開けず", today)
+        self.assertIn("保留のまま2日を超えたら、drop か hold --kind owner のどちらかに決める", today)
+
+    def test_owner_hold_is_the_only_hold_that_asks_the_owner(self):
+        j = Job(self)
+        out = run(["hold", "--job", str(j.dir), "--kind", "owner", "--reason", "アフィリエイトの提携申請が未承認で、本人の申請操作が要る"])[1]
+        self.assertIn("保留にしました（本人待ち）", out)
+        board = self.board(j)
+        self.assertIn("本人の操作・判断を待っている保留が1件あります。理由を読んで、Dotに指示してください", board)
+        self.assertIn("保留の理由：アフィリエイトの提携申請が未承認", board)
+        today = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("本人待ちの保留：1件", today)
+        self.assertNotIn("保留の見直し", today)
+        self.assertIn("保留（本人待ち）", run(["status", "--job", str(j.dir)])[1])
+
+    def test_dropped_article_leaves_the_hold_count_and_needs_a_reason_and_the_existing_url(self):
+        j = Job(self)
+        with self.assertRaises(SystemExit):
+            run(["drop", "--job", str(j.dir), "--kind", "duplicate", "--reason", "同じ検索意図の記事がすでにある"])
+        with self.assertRaises(SystemExit):
+            run(["drop", "--job", str(j.dir), "--kind", "evidence", "--reason", "短い"])
+        out = run(["drop", "--job", str(j.dir), "--kind", "duplicate", "--reason", "解約方法と締切に答える記事がすでにある", "--existing-url", "https://example.com/kenon-cancel/"])[1]
+        self.assertIn("見送りにしました（同じ検索意図の記事がある）。この記事は作りません。保留の数には入らず、本人の指示も待ちません", out)
+        self.assertIn("その記事を更新候補として台帳に載せます", out)
+        job = j.job
+        self.assertEqual((job["state"], job["hold_kind"], job["drop_kind"]), ("held", "dropped", "duplicate"))
+        board = self.board(j)
+        self.assertIn("見送りにした記事（1件。作らないと決めたもの）", board)
+        self.assertIn("見送り（同じ検索意図の記事がある）", board)
+        self.assertIn("https://example.com/kenon-cancel/", board)
+        self.assertNotIn("Dotに指示してください", board)
+        self.assertNotIn("運営Dotが次の起動で見直します", board)
+        data = json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["totals"]["held"], data["totals"]["dropped"], data["totals"]["articles"]), (0, 1, 1))
+        today = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertNotIn("保留の見直し", today)
+        self.assertIn("見送り（同じ検索意図の記事がある）", run(["status", "--job", str(j.dir)])[1])
+        self.assertIn("見送り：1（同じ検索意図の記事がある 1）", run(["retro", "--jobs-dir", j.tmp.name])[1])
+        # 見送りは取り消せる（事情が変わったら resume）
+        run(["resume", "--job", str(j.dir)])
+        self.assertEqual(j.job["state"], "working")
+        self.assertNotIn("drop_kind", j.job)
+
+    def test_many_drops_point_at_checking_keywords_before_adding_them(self):
+        j = Job(self)
+        dirs = [j.dir]
+        for kw in ("B 解約", "C 解約"):
+            run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", kw, "--supervise", "off"])
+        dirs = [p for p in Path(j.tmp.name).iterdir() if p.is_dir()]
+        for d in dirs:
+            run(["drop", "--job", str(d), "--kind", "evidence", "--reason", "公式ページがなく、条件を確かめられない"])
+        retro = run(["retro", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("見送り：3（根拠が足りない 3）｜見送りが多い。キーワードを足す前に", retro)
+        with self.assertRaises(SystemExit):
+            done = Job(self)
+            done.through(None)
+            run(["drop", "--job", str(done.dir), "--kind", "other", "--reason", "完了した記事は見送りにできない"])
+
+    def test_resume_applies_the_floor_setting_that_was_changed_after_the_job_started(self):
+        j = Job(self)
+        run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "イクダム 効果", "--supervise", "off", "--assets", "no_official"])
+        d = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and p != j.dir)
+        load = lambda: json.loads((d / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(load()["assets"], "no_official")
+        run(["hold", "--job", str(d), "--reason", "公式素材を使わない設定と画像の確認が食い違う"])
+        out = run(["resume", "--job", str(d)])[1]
+        self.assertNotIn("ノルマ表の今の設定に合わせました", out)          # ノルマ表がなければ、作業票の設定のまま
+        self.assertEqual(load()["assets"], "no_official")
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "3", "--assets", "official_ok"])
+        run(["hold", "--job", str(d), "--reason", "公式素材を使わない設定と画像の確認が食い違う"])
+        out = run(["resume", "--job", str(d)])[1]
+        self.assertIn("ノルマ表の今の設定に合わせました：公式素材 使わない → 使う（本人が許可済み）", out)
+        self.assertEqual(load()["assets"], "official_ok")
+        self.assertEqual(load()["events"][-1]["settings"], {"assets": "official_ok"})
+
+    def test_image_review_does_not_ask_for_logos_on_a_floor_that_does_not_use_official_assets(self):
+        for assets, wanted, unwanted in (("no_official", "写真・ロゴがないことは差し戻しの理由にしない", "商品の写真かロゴが入っているか"),
+                                         ("official_ok", "商品の写真かロゴと正式名称が入っているか", "差し戻しの理由にしない")):
+            j = Job(self, supervise="on")
+            job = j.job
+            job["assets"] = assets
+            j.put("job.json", job)
+            j.through("images")
+            brief = run(["next", "--job", str(j.dir)])[1]
+            self.assertIn("公式素材：このサイトでは使わない設定" if assets == "no_official" else "公式素材：本人が使用を許可済み", brief)
+            j.do_images()
+            data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+            j.put("images.json", dict(data, style_refs=[], style_shortfall={"reason": "画像つきの記事がまだ1本もないサイト", "tried": ["記事一覧を開いて確かめた"]}))
+            code, out = j.submit("boss-1", "maker-1")
+            self.assertEqual(code, 2, out)
+            asked = " ".join(q["q"] for q in json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))["questions"])
+            self.assertIn(wanted, asked)
+            self.assertNotIn(unwanted, asked)
