@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import article_job as aj
 
+# テストでは外のサイトへつながない。公開の確認は、保存した公開ページ（published.html）との照合で行う。
+aj.fetch_public = lambda url: (None, "テストでは外へつなぎません")
+
 ARTICLE = """<!-- wp:paragraph -->
 <p>ケノンは公式ショップで買うのが一番お得です。</p>
 <!-- /wp:paragraph -->
@@ -208,6 +211,7 @@ class Job:
 
     def do_publish(self):
         self.put("publish.json", {"is_template": False, "post_id": 123, "status": "publish", "url": "https://example.com/kenon-kuchikomi/", "verified": True, "verified_at": "2026-12-11T11:00:00+09:00"})
+        self.put("published.html", public_page((self.dir / "article_final.html").read_text(encoding="utf-8")))
 
     def through(self, stage):
         for name in aj.STAGES:
@@ -220,6 +224,12 @@ class Job:
                 self.review(name)
                 code, out = self.submit(*who)
             assert code == 0, out
+
+
+def public_page(article, url="https://example.com/kenon-kuchikomi/"):
+    """テーマの枠に入った公開ページ。WordPressが引用符を書き換えた状態もまねる。"""
+    return (f'<!doctype html><html><head><title>記事</title><link rel="canonical" href="{url}"><style>h2{{color:red}}</style></head><body><header>サイトの名前</header>'
+            f'<main>{article.replace(chr(34) + "ケノン", "“ケノン")}</main><footer>運営者情報</footer><script>var h2="<h2>うその見出し</h2>";</script></body></html>')
 
 
 def run(args):
@@ -1714,3 +1724,281 @@ class PublishGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConnectionTests(unittest.TestCase):
+    """どの接続で下書き・画像・公開をするかを、フロアごとに登録して照合する。"""
+
+    def connect(self, j, *extra):
+        return run(["connect", "--jobs-dir", j.tmp.name, "--floor", "floor-1", *extra])
+
+    def test_floor_without_a_connection_list_only_gets_a_note(self):
+        j = Job(self)
+        j.through("draft")
+        j.do_draft()
+        self.assertEqual(j.submit()[0], 0)
+        self.assertTrue(any("接続の一覧が未登録" in f for f in j.job["passes"][-1]["flags"]))
+        self.assertIn("まだ登録されていません", run(["connect", "--jobs-dir", j.tmp.name])[1])
+
+    def test_draft_must_name_a_connection_registered_for_saving_drafts(self):
+        j = Job(self)
+        j.through("draft")
+        out = self.connect(j, "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "draft,media,publish", "--verified")[1]
+        self.assertIn("WordPress.com連携（WordPress.comの連携（Jetpack））：下書き保存・画像のアップロード・公開・予約", out)
+        self.assertIn("鍵・パスワード・トークンの値は、ここにも台帳にも書きません", out)
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("使う接続", brief)
+        self.assertIn("その名前を via に書く", brief)
+        j.do_draft()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("wordpress.json の via に、下書き保存に使った接続の名前を書いてください（登録済み：WordPress.com連携）", out)
+        j.put("wordpress.json", dict(WP, via="中継"))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("「中継」は、下書き保存に使う接続として登録されていません", out)
+        j.put("wordpress.json", dict(WP, via="WordPress.com連携"))
+        self.assertEqual(j.submit()[0], 0)
+
+    def test_publish_must_use_a_connection_registered_for_publishing(self):
+        j = Job(self)
+        j.through("publish")
+        self.connect(j, "--name", "中継", "--kind", "relay", "--ops", "draft,media")
+        self.connect(j, "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "publish,update")
+        self.assertIn("中継", run(["connect", "--jobs-dir", j.tmp.name])[1])
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("WordPress.com連携", brief.split("使う接続")[1])
+        self.assertNotIn("中継（", brief.split("使う接続")[1])
+        j.do_publish()
+        pub = json.loads((j.dir / "publish.json").read_text(encoding="utf-8"))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("publish.json の via に、公開・予約に使った接続の名前を書いてください（登録済み：WordPress.com連携）", out)
+        j.put("publish.json", dict(pub, via="中継"))
+        self.assertIn("「中継」は、公開・予約に使う接続として登録されていません", j.submit()[1])
+        j.put("publish.json", dict(pub, via="WordPress.com連携"))
+        self.assertEqual(j.submit()[0], 0)
+        self.assertTrue(any("関所の拒否テストをした記録がない" in f for f in j.job["passes"][-1]["flags"]))
+
+    def test_gate_test_is_recorded_only_on_a_publishing_connection(self):
+        j = Job(self)
+        self.connect(j, "--name", "中継", "--kind", "relay", "--ops", "draft,media")
+        with self.assertRaises(SystemExit):
+            self.connect(j, "--name", "中継", "--gate-blocked")
+        self.connect(j, "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "publish")
+        out = self.connect(j, "--name", "WordPress.com連携", "--gate-blocked")[1]
+        self.assertIn("関所の拒否テスト 20", out)
+        saved = json.loads((Path(j.tmp.name) / "connections.json").read_text(encoding="utf-8"))["floors"]["floor-1"]
+        self.assertEqual([c["name"] for c in saved], ["中継", "WordPress.com連携"])
+        self.assertNotIn("gate_checked_at", saved[0])
+        self.assertTrue(saved[1]["gate_checked_at"])
+        self.assertFalse(any(k in json.dumps(saved) for k in ("password", "token", "secret")))
+
+    def test_two_connections_for_one_operation_are_called_out_and_new_ones_need_kind_and_ops(self):
+        j = Job(self)
+        with self.assertRaises(SystemExit):
+            self.connect(j, "--name", "名前だけ")
+        with self.assertRaises(SystemExit):
+            self.connect(j, "--name", "A", "--kind", "wpcom", "--ops", "publish,delete")
+        self.connect(j, "--name", "A", "--kind", "wpcom", "--ops", "publish")
+        out = self.connect(j, "--name", "B", "--kind", "app_password", "--ops", "draft,publish")[1]
+        self.assertIn("公開・予約に使う接続が2つ以上あります（B、A）。使う接続を1つに決め", out)
+        self.assertIn("画像のアップロードに使う接続が登録されていません", out)
+        self.connect(j, "--name", "B", "--remove")
+        self.assertNotIn("B（", run(["connect", "--jobs-dir", j.tmp.name])[1])
+
+
+class PublicCheckTests(unittest.TestCase):
+    """公開できたかを、担当の申告ではなく、公開ページそのもので確かめる。"""
+
+    def setUp(self):
+        self.addCleanup(setattr, aj, "fetch_public", aj.fetch_public)
+
+    def ready(self):
+        j = Job(self)
+        j.through("publish")
+        j.do_publish()
+        return j
+
+    def test_job_opens_the_public_url_itself_and_compares_it_with_the_inspected_article(self):
+        j = self.ready()
+        (j.dir / "published.html").unlink()
+        calls = []
+        aj.fetch_public = lambda url: (calls.append(url), (200, public_page(FINAL)))[1]
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertRegex(calls[0], r"^https://example\.com/kenon-kuchikomi/\?aiocheck=\d+$")
+        summary = j.job["passes"][-1]["summary"]
+        self.assertEqual(summary["public_check"], "作業票が公開URLを開いて照合")
+        self.assertRegex(summary["public_h2"], r"^(\d+)/\1$")
+
+    def test_missing_page_or_another_article_is_not_accepted_even_when_the_worker_says_verified(self):
+        j = self.ready()
+        aj.fetch_public = lambda url: (404, "")
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("公開URLを開くと 404（ページがありません）でした", out)
+        aj.fetch_public = lambda url: (200, public_page("<h2>別の記事の見出し</h2><p>これは別の記事の本文です。同じURLに、検品した記事は載っていません。</p>"))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("公開ページの中身が、検品した本文（article_final.html）と合いません（見出し 0/", out)
+        self.assertEqual(j.job["stage"], "publish")
+
+    def test_when_the_job_cannot_reach_the_site_it_checks_the_saved_public_page(self):
+        j = self.ready()
+        (j.dir / "published.html").unlink()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("作業票から公開URLを開けませんでした（この実行環境からは外へつなげません", out)
+        self.assertIn("published.html に保存してください", out)
+        j.put("published.html", public_page(FINAL, url="https://example.com/another-post/"))
+        self.assertIn("published.html の中に、この記事のURLが見当たりません", j.submit()[1])
+        j.put("published.html", public_page("<h2>別の記事</h2><p>別の本文です。</p>"))
+        self.assertIn("合いません", j.submit()[1])
+        j.put("published.html", public_page(FINAL))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["passes"][-1]["summary"]["public_check"], "保存した公開ページ（published.html）と照合")
+        self.assertIn("published.html", j.job["passes"][-1]["files"])
+
+    def test_blocked_fetch_falls_back_to_the_saved_page(self):
+        j = self.ready()
+        aj.fetch_public = lambda url: (403, "")
+        self.assertEqual(j.submit()[0], 0)
+        (j.dir / "published.html").unlink()
+
+    def test_permit_line_left_in_the_public_page_is_refused(self):
+        j = self.ready()
+        aj.fetch_public = lambda url: (200, public_page(FINAL + "\n<!-- aio-permit:aio1.abc -->"))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("許可証の1行（aio-permit）が残っています", out)
+
+    def test_url_on_another_site_is_refused_before_anything_is_fetched(self):
+        j = self.ready()
+        pub = json.loads((j.dir / "publish.json").read_text(encoding="utf-8"))
+        j.put("publish.json", dict(pub, url="https://other.example.org/kenon-kuchikomi/"))
+        aj.fetch_public = lambda url: self.fail("別のサイトは開かない")
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("url（other.example.org）が、作業票のサイト（example.com）と違います", out)
+
+    def test_scheduled_post_is_noted_and_not_fetched(self):
+        j = self.ready()
+        pub = json.loads((j.dir / "publish.json").read_text(encoding="utf-8"))
+        j.put("publish.json", dict(pub, status="future", scheduled_for="2026-12-20T10:00:00+09:00"))
+        aj.fetch_public = lambda url: self.fail("予約投稿は開かない")
+        self.assertEqual(j.submit()[0], 0)
+        self.assertTrue(any("予約投稿のため、公開ページの照合は未実施" in f for f in j.job["passes"][-1]["flags"]))
+
+    def test_wordpress_rewriting_quotes_and_dashes_does_not_break_the_comparison(self):
+        article = '<h2>"ケノン"の価格は 69,800円 -- 公式ショップ</h2><p>ケノンは公式ショップで買うと、保証が3年付きます。価格は69,800円で、送料はかかりません。</p>'
+        page = "<html><body><h2>“ケノン”の価格は 69,800円 – 公式ショップ</h2><p>ケノンは公式ショップで買うと、<strong>保証が3年</strong>付きます。価格は69,800円で、送料はかかりません。</p></body></html>"
+        m = aj.public_match(article, page)
+        self.assertEqual((m["h2"], m["h2_found"], m["sample"], m["sample_found"], m["permit_left"]), (1, 1, 1, 1, False))
+
+
+class RetroTests(unittest.TestCase):
+    """つまずき（不合格・差し戻し・保留）と、作業票の外の詰まり・保守を、記録から集計する。"""
+
+    def test_retro_groups_the_same_message_and_counts_returns_and_holds(self):
+        j = Job(self)
+        for n in (3, 7):
+            j.do_research(youtube=n)
+            self.assertEqual(j.submit()[0], 1)
+        run(["hold", "--job", str(j.dir), "--reason", "公式のキャンペーンページが開けず、条件を確認できない"])
+        code, out = run(["retro", "--jobs-dir", j.tmp.name])
+        self.assertEqual(code, 0)
+        self.assertIn("動いた記事 1・完了 0・いま保留 1", out)
+        self.assertIn("機械の検査で不合格 2", out)
+        self.assertIn("保留にした回数 1", out)
+        self.assertRegex(out, r"1\. \[リサーチ・機械の検査で不合格\] ×2（1記事）YouTubeが一覧7件")
+        self.assertIn("[リサーチ・保留] ×1（1記事）最新の例：公式のキャンペーンページが開けず", out)
+        data = json.loads(run(["retro", "--jobs-dir", j.tmp.name, "--json"])[1])
+        self.assertEqual(data["counts"], {"fail": 2, "review_return": 0, "inspect_return": 0, "hold": 1})
+        self.assertEqual(data["redo_per_article"], 2.0)
+        self.assertEqual(run(["retro", "--jobs-dir", j.tmp.name, "--floor", "別のサイト"])[1].count("×"), 0)
+
+    def test_repeated_trouble_points_at_what_is_missing_not_at_trying_harder(self):
+        j = Job(self)
+        for n in (3, 4, 5):
+            j.do_research(youtube=n)
+            j.submit()
+        out = run(["retro", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("同じつまずきが3回以上", out)
+        self.assertIn("資料・道具・完成条件・役割・記録・権限のどれが足りないか", out)
+        run(["board", "--jobs-dir", j.tmp.name])
+        self.assertIn("同じつまずきが3回以上：2種類", (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8"))
+
+    def test_share_version_leaves_out_keywords_urls_and_free_text(self):
+        j = Job(self)
+        j.do_research(youtube=3)
+        j.submit()
+        run(["hold", "--job", str(j.dir), "--reason", "ケノンの公式 https://example.com/campaign が開けず、条件を確認できない"])
+        run(["trouble", "--jobs-dir", j.tmp.name, "--kind", "connection", "--floor", "floor-1", "--note", "example.com の画像アップロードが 403 になり、アイキャッチを設定できない"])
+        out = run(["retro", "--jobs-dir", j.tmp.name, "--share"])[1]
+        for secret in ("ケノン", "example.com", "floor-1", "アイキャッチを設定できない"):
+            self.assertNotIn(secret, out)
+        self.assertIn("（内容は記事ごとに違うため、件数だけを載せる）", out)
+        self.assertIn("YouTubeが一覧N件・深読みN件です", out)
+        self.assertIn("T001", out)
+        self.assertIn("キーワード・URL・サイト名・自由記述の理由は載せていません", out)
+
+    def test_trouble_outside_a_job_is_recorded_shown_and_resolved(self):
+        j = Job(self)
+        with self.assertRaises(SystemExit):
+            run(["trouble", "--jobs-dir", j.tmp.name, "--note", "短い"])
+        out = run(["trouble", "--jobs-dir", j.tmp.name, "--kind", "connection", "--floor", "floor-1", "--note", "公開に使う接続から関所の入口を呼べず、拒否テストができない"])[1]
+        self.assertIn("詰まりを記録しました（T001・接続・道具）", out)
+        self.assertIn("未解決の詰まり：1件", out)
+        today = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("作業票の外の詰まり（未解決 1件", today)
+        self.assertIn("T001｜接続・道具｜floor-1｜公開に使う接続から関所の入口を呼べず", today)
+        board = (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+        self.assertIn("作業票の外で詰まっていることが1件あります", board)
+        with self.assertRaises(SystemExit):
+            run(["trouble", "--jobs-dir", j.tmp.name, "--resolve", "T009"])
+        self.assertIn("未解決の詰まり：0件", run(["trouble", "--jobs-dir", j.tmp.name, "--resolve", "T001", "--note", "関所を新しい版に入れ替えた"])[1])
+        self.assertNotIn("作業票の外の詰まり", run(["today", "--jobs-dir", j.tmp.name])[1])
+        self.assertIn("この期間に解決したもの：1件", run(["retro", "--jobs-dir", j.tmp.name])[1])
+        self.assertNotIn("作業票の外で詰まっていること", (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8"))
+
+    def aged(self, j, days):
+        job = j.job
+        job["updated_at"] = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        j.put("job.json", job)
+
+    def test_upkeep_that_is_due_is_announced_until_it_is_recorded(self):
+        j = Job(self)
+        j.through(None)
+        self.assertNotIn("保守（期日が来ています", run(["today", "--jobs-dir", j.tmp.name])[1])
+        self.aged(j, 10)
+        today = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("保守（期日が来ています。記事の作業は止めず", today)
+        self.assertIn("floor-1：週1本の抜き取り再確認がまだ1回も行われていません", today)
+        with self.assertRaises(SystemExit):
+            run(["upkeep", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--kind", "weekly_recheck", "--note", "見た"])
+        out = run(["upkeep", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--kind", "weekly_recheck", "--keyword", "ケノン 口コミ", "--note", "価格と保証を公式で照合し直した。変更なし"])[1]
+        self.assertIn("保守を記録しました（U001・週1本の抜き取り再確認・floor-1）", out)
+        self.assertNotIn("抜き取り再確認が", run(["today", "--jobs-dir", j.tmp.name])[1])
+        self.aged(j, 25)
+        self.assertIn("公開から3〜4週たった記事の検索語チェックが1本あります（例：ケノン 口コミ）", run(["today", "--jobs-dir", j.tmp.name])[1])
+        run(["upkeep", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--kind", "query_check", "--keyword", "ケノン 口コミ", "--note", "検索語を見て、返品の条件をよくある質問に足した"])
+        self.assertNotIn("検索語チェックが", run(["today", "--jobs-dir", j.tmp.name])[1])
+        retro = run(["retro", "--jobs-dir", j.tmp.name, "--days", "40"])[1]
+        self.assertIn("保守の最後の実施", retro)
+        self.assertIn("公開3〜4週後の検索語チェック", retro)
+        self.assertIn("週1本の抜き取り再確認", (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8"))
+
+    def test_board_shows_the_retro_and_a_floor_without_connections_is_named_on_today(self):
+        j = Job(self)
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "3"])
+        today = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("注意：floor-1 は接続の一覧が未登録です", today)
+        run(["connect", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "draft,media,publish"])
+        self.assertNotIn("接続の一覧が未登録", run(["today", "--jobs-dir", j.tmp.name])[1])
+        run(["board", "--jobs-dir", j.tmp.name])
+        board = (Path(j.tmp.name) / "progress.html").read_text(encoding="utf-8")
+        self.assertIn("振り返り（直近14日）：やり直しは1記事あたり平均", board)
+        self.assertIn("保守の実施の記録はありません", board)
+        self.assertIn("retro", json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8")))

@@ -15,6 +15,10 @@
   board   進行ボード（progress.html）を作り直す。置き場所を --out-dir で覚えさせる
   plan    ノルマ表（サイトごとの1日の記事数とキーワード）を登録・表示する
   today   今日のノルマに対して、先に進める作業票と、新しく始める記事のコマンドを出す
+  connect  サイトごとの接続の一覧（どの接続で下書き・画像・公開をするか）を登録・表示する
+  trouble  作業票の外で起きた詰まり（接続がない、決まりが矛盾している等）を記録する・解決済みにする
+  upkeep   保守（抜き取り再確認・検索語チェック・鮮度の棚卸しなど）を行った記録を残す
+  retro    振り返り。不合格・差し戻し・保留を集計し、つまずきの多い順に出す
 
 作業票が動くたびに、できごと（開始・不合格・上司の確認待ち・差し戻し・合格・保留）を job.json に記録し、
 全サイト・全記事の進み具合を1枚にまとめた進行ボード（progress.html）を自動で作り直す。
@@ -46,7 +50,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-15a"
+BUILD = "2026-12-15b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -728,7 +732,13 @@ def board_data(base):
     ordered = sorted(floors.values(), key=lambda f: f["updated_at"], reverse=True)
     ordered.sort(key=lambda f: f["counts"]["working"] + f["counts"]["review"] + f["counts"]["redo"] == 0)
     planned = [f["today"] for f in ordered if f.get("today", {}).get("planned")]
-    return {"generated_at": now(), "build": BUILD, "day": today, "floors": ordered,
+    r = retro_data(base)
+    retro = {"days": r["days"], "articles": r["articles"], "counts": r["counts"], "redo_per_article": r["redo_per_article"], "repeated": len(r["repeated"]),
+             "top": [{"stage": g["stage_label"] or "工程の外", "label": g["label"], "count": g["count"], "jobs": g["jobs"], "example": g["example"][:140]} for g in r["top"][:5]],
+             "troubles": [{"id": e.get("id", ""), "kind": TROUBLE_KINDS.get(e.get("kind"), TROUBLE_KINDS["other"]), "floor": text_of(e.get("floor")), "note": text_of(e.get("note"))[:140], "at": text_of(e.get("at"))}
+                          for e in r["troubles_open"][:10]],
+             "upkeep": r["upkeep"][:6]}
+    return {"generated_at": now(), "build": BUILD, "day": today, "floors": ordered, "retro": retro,
             "quota": {"sites": len(planned), "daily": sum(t["daily"] for t in planned), "done": sum(t["done"] for t in planned)},
             "totals": dict({k: sum(f["counts"][k] for f in ordered) for k in keys + ("waiting", "taken", "doing")}, sites=len(ordered),
                            articles=sum(len(f["articles"]) + f["archive_total"] for f in ordered))}
@@ -890,6 +900,20 @@ def board_html(data):
     qt = data["quota"]
     quota_line = f'　｜　今日のノルマ {qt["done"]}/{qt["daily"]}記事' if qt["sites"] else ""
     held_note = f'<p class="stalled">保留の記事が{t["held"]}件あります。理由を読んで、Dotに指示してください。</p>' if t["held"] else ""
+    r = data.get("retro") or {}
+    if r.get("troubles"):
+        held_note += (f'<p class="stalled">作業票の外で詰まっていることが{len(r["troubles"])}件あります。'
+                      + "　".join(f'{esc(e["id"])}（{esc(e["kind"])}{"・" + esc(e["floor"]) if e["floor"] else ""}）{esc(e["note"])}' for e in r["troubles"]) + "</p>")
+    retro = ""
+    if r:
+        c = r["counts"]
+        rows = "".join(f'<p class="arc">{i}. ［{esc(g["stage"])}・{esc(g["label"])}］×{g["count"]}（{g["jobs"]}記事）　{esc(g["example"])}</p>' for i, g in enumerate(r["top"], 1))
+        upkeep = "".join(f'<p class="arc">{esc(u["label"])}：{esc(when(u["at"]))}{"（" + esc(u["floor"]) + "）" if u["floor"] else ""}</p>' for u in r["upkeep"])
+        again = f'<p class="note redo">同じつまずきが3回以上：{r["repeated"]}種類。資料・道具・完成条件・役割・記録・権限のどれが足りないかを見直します。</p>' if r["repeated"] else ""
+        retro = (f'<details><summary>振り返り（直近{r["days"]}日）：やり直しは1記事あたり平均{r["redo_per_article"]}回</summary>'
+                 f'<p class="note">機械の検査で不合格 {c["fail"]}・上司の差し戻し {c["review_return"]}・検品の差し戻し {c["inspect_return"]}・保留にした回数 {c["hold"]}（動いた記事 {r["articles"]}）</p>'
+                 + again + (rows or '<p class="note">つまずきの記録はありません。</p>')
+                 + '<p class="note" style="margin-top:8px">保守の最後の実施</p>' + (upkeep or '<p class="note">保守の実施の記録はありません。</p>') + "</details>")
     body = floors or '<p class="empty">作業票はまだありません</p>'
     return ('<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<meta name="robots" content="noindex"><title>記事の進行ボード</title><style>{BOARD_CSS}</style></head><body><main>'
@@ -898,7 +922,7 @@ def board_html(data):
             '「受け取り待ち」は、担当がまだその工程の指示を受け取っていない状態。「未着手」は、受け取ったあと保存ファイルがまだ動いていない状態。'
             '「作業中」は、保存ファイルが動いた跡がある状態です。受け取りは担当が next を実行した記録、着手はファイルの更新時刻から読み取ります。</p>'
             '<p class="stalled" id="stalled" hidden>30分以上動きのない記事があります。Dotに「続けて」と送ると、途中の記事から再開します。</p>'
-            f'{held_note}<div class="totals">{totals}</div><nav class="nav">{nav}</nav>{overview}{body}</main>{BOARD_JS}</body></html>\n')
+            f'{held_note}<div class="totals">{totals}</div>{retro}<nav class="nav">{nav}</nav>{overview}{body}</main>{BOARD_JS}</body></html>\n')
 
 
 def write_board(base, out_dir=None):
@@ -923,6 +947,352 @@ def write_board(base, out_dir=None):
         return f"進行ボード：{targets[-1] / 'progress.html'}（更新済み。{data['totals']['sites']}サイト・{data['totals']['articles']}記事）"
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return f"進行ボードを更新できませんでした（記事の作業は続けられます）：{exc}"
+
+
+# ---------- 接続の一覧・作業票の外の記録・振り返り ----------
+
+OPS = {"draft": "下書き保存", "media": "画像のアップロード", "update": "公開済みの更新", "publish": "公開・予約", "server": "サーバー内の作業"}
+CONNECTION_KINDS = {"wpcom": "WordPress.comの連携（Jetpack）", "app_password": "アプリケーションパスワード（REST API）", "relay": "中継（自分で用意したもの）",
+                    "ssh": "SSH・WP-CLI", "other": "そのほか"}
+TROUBLE_KINDS = {"connection": "接続・道具", "policy": "決まり・方針", "evidence": "資料・根拠", "access": "権限・本人の操作", "other": "そのほか"}
+UPKEEP_KINDS = {"weekly_recheck": "週1本の抜き取り再確認", "query_check": "公開3〜4週後の検索語チェック", "freshness": "鮮度の棚卸し",
+                "structure": "構造・内部リンクの点検", "deadline": "期限・キャンペーンの再確認"}
+RETRO_KINDS = {"fail": "機械の検査で不合格", "review_return": "上司の差し戻し", "inspect_return": "検品の差し戻し", "hold": "保留"}
+RETRO_DAYS = 14
+
+
+def json_file(path, default):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    return data if isinstance(data, type(default)) else default
+
+
+def load_connections(base):
+    """フロアごとの接続の一覧（connections.json）。鍵やパスワードの値は入れない。名前・種類・使い道・確かめた日だけを持つ。"""
+    floors = json_file(Path(base) / "connections.json", {}).get("floors")
+    floors = floors if isinstance(floors, dict) else {}
+    return {k: [c for c in v if isinstance(c, dict) and text_of(c.get("name"))] for k, v in floors.items() if isinstance(v, list)}
+
+
+def connection_lines(conns):
+    return "\n".join(f"  ・{c['name']}（{CONNECTION_KINDS.get(c.get('kind'), CONNECTION_KINDS['other'])}）：" + ("・".join(OPS[o] for o in c.get("operations", []) if o in OPS) or "使い道が未登録")
+                     + (f"｜関所の拒否テスト {c['gate_checked_at'][:10]}" if text_of(c.get("gate_checked_at")) else "") for c in conns)
+
+
+def via_check(job, d, data, op, label, errors, flags):
+    """使った接続が、フロアの接続の一覧にあるかを確かめる。一覧が未登録のフロアでは、注意にとどめる。"""
+    conns = load_connections(d.parent).get(job["floor_id"], [])
+    if not conns:
+        flags.append("接続の一覧が未登録（connect で、このサイトの接続と使い道を登録する）")
+        return None
+    able = [c for c in conns if op in c.get("operations", [])]
+    via = text_of((data or {}).get("via"))
+    hit = next((c for c in able if c["name"] == via), None)
+    if hit is None:
+        errors.append(f"{label} の via に、{OPS[op]}に使った接続の名前を書いてください（登録済み：{'、'.join(c['name'] for c in able) or 'なし。connect で登録してください'}）"
+                      + (f"。「{via[:40]}」は、{OPS[op]}に使う接続として登録されていません" if via else ""))
+    return hit
+
+
+def load_office_log(base):
+    return [e for e in json_file(Path(base) / "office_log.json", []) if isinstance(e, dict)]
+
+
+def add_office_log(base, kind_of, **fields):
+    entries = load_office_log(base)
+    prefix = {"trouble": "T", "upkeep": "U"}[kind_of]
+    entry = {"id": f"{prefix}{sum(1 for e in entries if e.get('type') == kind_of) + 1:03d}", "type": kind_of, "at": now()}
+    entry.update({k: v for k, v in fields.items() if v not in (None, "")})
+    write_json(Path(base) / "office_log.json", entries + [entry])
+    return entry
+
+
+def reason_key(text):
+    """同じ内容の指摘を1つにまとめるための形。数字・かぎかっこの中身・URLをならす。"""
+    text = re.sub(r"https?://\S+", "URL", text_of(text))
+    text = re.sub(r"「[^」]{0,80}」", "「…」", text)
+    return re.sub(r"[0-9０-９]+(?:[.,][0-9]+)?", "N", text)
+
+
+def retro_data(base, days=RETRO_DAYS, floor=None):
+    """作業票の記録から、つまずき（不合格・差し戻し・保留）を集計する。担当や上司の感想ではなく、コマンドの結果だけを数える。"""
+    base, since = Path(base), datetime.now(timezone.utc) - timedelta(days=days)
+
+    def recent(value):
+        try:
+            return datetime.fromisoformat(value) >= since
+        except (TypeError, ValueError):
+            return False
+
+    jobs = []
+    for p in sorted(base.glob("*/job.json")):
+        job = json_file(p, {})
+        if job.get("job_id") and (not floor or job.get("floor_id") == floor):
+            jobs.append(job)
+    counts, stages, groups, touched, passes = {k: 0 for k in RETRO_KINDS}, {}, {}, set(), 0
+    for job in jobs:
+        for e in job.get("events", []):
+            if not isinstance(e, dict) or not recent(e.get("at")):
+                continue
+            touched.add(job["job_id"])
+            kind, stage = e.get("kind"), text_of(e.get("stage"))
+            passes += kind == "pass"
+            if kind not in RETRO_KINDS:
+                continue
+            counts[kind] += 1
+            stages.setdefault(stage, {k: 0 for k in RETRO_KINDS})[kind] += 1
+            for r in e.get("reasons") or ["（理由の記入なし）"]:
+                text = r if isinstance(r, str) else json.dumps(r, ensure_ascii=False)
+                # 機械の検査は同じ文面で出るので、文面ごとにまとめる。上司・検品・保留の理由は1件ずつ違うので、工程ごとにまとめる
+                key = (kind, stage, reason_key(text)[:36] if kind == "fail" else "")
+                g = groups.setdefault(key, {"kind": kind, "stage": stage, "count": 0, "jobs": set(), "example": text[:200], "at": e["at"]})
+                g["count"] += 1
+                g["jobs"].add(job["job_id"])
+                if e["at"] >= g["at"]:
+                    g["at"], g["example"] = e["at"], text[:200]
+    top = sorted(sorted(groups.values(), key=lambda g: g["at"], reverse=True), key=lambda g: -g["count"])
+    top = [dict(g, jobs=len(g["jobs"]), label=RETRO_KINDS[g["kind"]], stage_label=SHORT.get(g["stage"], "")) for g in top]
+    log_entries = [e for e in load_office_log(base) if not floor or e.get("floor") in (None, "", floor)]
+    troubles = [e for e in log_entries if e.get("type") == "trouble"]
+    upkeep = {}
+    for e in log_entries:
+        if e.get("type") == "upkeep":
+            key = (text_of(e.get("floor")), text_of(e.get("kind")))
+            if key not in upkeep or text_of(e.get("at")) > upkeep[key]["at"]:
+                upkeep[key] = {"floor": key[0], "kind": key[1], "label": UPKEEP_KINDS.get(key[1], key[1]), "at": text_of(e.get("at")), "note": text_of(e.get("note"))[:120]}
+    redo = counts["fail"] + counts["review_return"] + counts["inspect_return"]
+    return {"days": days, "floor": floor or "", "generated_at": now(), "articles": len(touched),
+            "done": sum(1 for j in jobs if j.get("stage") == "done" and recent(j.get("updated_at"))),
+            "held_now": [{"keyword": j.get("keyword", ""), "floor": j.get("floor_id", ""), "reason": text_of(j.get("hold_reason"))[:120]} for j in jobs if j.get("state") == "held"],
+            "counts": counts, "passes": passes, "redo": redo, "redo_per_article": round(redo / len(touched), 1) if touched else 0.0,
+            "stages": [dict(stages[s], stage=s, label=SHORT.get(s, s or "工程の外")) for s in STAGES + [""] if s in stages],
+            "top": top, "repeated": [g for g in top if g["count"] >= 3],
+            "troubles_open": [e for e in troubles if not e.get("resolved_at")],
+            "troubles_resolved": sum(1 for e in troubles if e.get("resolved_at") and recent(e.get("resolved_at"))),
+            "upkeep": sorted(upkeep.values(), key=lambda u: u["at"], reverse=True)}
+
+
+def retro_text(r, share=False):
+    """振り返りを文章にする。share=True は講師へ渡す用で、キーワード・URL・サイト名・自由記述の理由を載せない。"""
+    def when(value):
+        try:
+            return datetime.fromisoformat(value).astimezone(JST).strftime("%m/%d")
+        except (TypeError, ValueError):
+            return ""
+
+    c = r["counts"]
+    lines = [f"振り返り（直近{r['days']}日" + (f"・{r['floor']}" if r["floor"] and not share else "") + f"）：動いた記事 {r['articles']}・完了 {r['done']}・いま保留 {len(r['held_now'])}",
+             f"やり直し：1記事あたり平均 {r['redo_per_article']} 回（機械の検査で不合格 {c['fail']}・上司の差し戻し {c['review_return']}・検品の差し戻し {c['inspect_return']}）｜保留にした回数 {c['hold']}｜合格 {r['passes']}"]
+    if r["stages"]:
+        lines.append("工程ごと：" + "｜".join(f"{s['label']} 不合格{s['fail']}・差し戻し{s['review_return'] + s['inspect_return']}" + (f"・保留{s['hold']}" if s["hold"] else "") for s in r["stages"]))
+    if r["top"]:
+        lines.append("\nつまずきの多い順（同じ内容をまとめた回数）")
+        for i, g in enumerate(r["top"][:8], 1):
+            free = g["kind"] != "fail"
+            example = "（内容は記事ごとに違うため、件数だけを載せる）" if share and free else reason_key(g["example"])[:110] if share else g["example"][:110]
+            lines.append(f"  {i}. [{g['stage_label'] or '工程の外'}・{g['label']}] ×{g['count']}（{g['jobs']}記事）{'最新の例：' if free and not share else ''}{example}")
+    else:
+        lines.append("\nつまずきの記録はありません。")
+    if r["repeated"]:
+        lines.append(f"\n同じつまずきが3回以上：{len(r['repeated'])}種類。「もっと注意する」では直らない。資料・道具・完成条件・役割・記録・権限のどれが足りないかを見直す（rules/learning-log.md）。")
+    if r["troubles_open"]:
+        lines.append(f"\n作業票の外の詰まり（未解決 {len(r['troubles_open'])}件）")
+        for e in r["troubles_open"][:8]:
+            lines.append(f"  {e['id']}（{when(e.get('at'))}・{TROUBLE_KINDS.get(e.get('kind'), TROUBLE_KINDS['other'])}）" + ("" if share else f"{'［' + e['floor'] + '］' if e.get('floor') else ''}{text_of(e.get('note'))[:110]}"))
+    if r["troubles_resolved"]:
+        lines.append(f"作業票の外の詰まりのうち、この期間に解決したもの：{r['troubles_resolved']}件")
+    if r["upkeep"]:
+        lines.append("\n保守の最後の実施")
+        for u in r["upkeep"][:8]:
+            lines.append(f"  {u['label']}：{when(u['at'])}" + ("" if share or not u["floor"] else f"（{u['floor']}）"))
+    else:
+        lines.append("\n保守の実施の記録はありません（rules/maintenance.md。行ったら upkeep で残す）。")
+    if share:
+        lines.append(f"\n（作業票の版 {BUILD}。キーワード・URL・サイト名・自由記述の理由は載せていません）")
+    return "\n".join(lines)
+
+
+def upkeep_due(base, jobs):
+    """保守のうち、期日が来ているものを知らせる。記事の作業は止めない。"""
+    entries = [e for e in load_office_log(base) if e.get("type") == "upkeep"]
+    today, out = datetime.now(timezone.utc), []
+
+    def age(value):
+        try:
+            return (today - datetime.fromisoformat(value)).days
+        except (TypeError, ValueError):
+            return None
+
+    published = [j for j, _ in jobs if j.get("stage") == "done" and j.get("state") != "done_draft"]
+    for floor in dict.fromkeys(j["floor_id"] for j in published):
+        mine = [j for j in published if j["floor_id"] == floor]
+        if any(j.get("review_level", "standard") == "standard" for j in mine) and max((age(j["updated_at"]) or 0) for j in mine) >= 7:
+            last = max((text_of(e.get("at")) for e in entries if e.get("kind") == "weekly_recheck" and e.get("floor") == floor), default="")
+            if not last or (age(last) or 0) >= 8:
+                out.append(f"{floor}：週1本の抜き取り再確認が" + (f"{age(last)}日前から行われていません" if last else "まだ1回も行われていません") + "。直近に公開した記事を1本選び、別の実行で事実を照合し直す")
+        checked = {text_of(e.get("keyword")) for e in entries if e.get("kind") == "query_check" and e.get("floor") == floor}
+        waiting = [j["keyword"] for j in mine if 21 <= (age(j["updated_at"]) or 0) <= 60 and j["keyword"] not in checked]
+        if waiting:
+            out.append(f"{floor}：公開から3〜4週たった記事の検索語チェックが{len(waiting)}本あります（例：{'、'.join(waiting[:3])}）。Search Consoleで来ている検索語を見て、記事が答えていない条件を拾う")
+    return out
+
+
+def fetch_public(url):
+    """ログインしていない状態で、公開URLを開く。(HTTPの状態, 本文) を返す。この実行環境から外へつなげないときは (None, 理由)。"""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; AIOfficeArticleJob/1.0)", "Accept": "text/html,application/xhtml+xml", "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as res:
+            return res.status, res.read(4_000_000).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except Exception as exc:  # 外へつなげない実行環境・名前解決の失敗・時間切れなど
+        return None, type(exc).__name__
+
+
+def loose(text):
+    """照らし合わせ用に、タグ・記号・空白を取り除く（WordPressが引用符やダッシュを書き換えても合うようにする）。"""
+    return re.sub(r"[\W_]+", "", html_lib.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+def public_match(article, page):
+    """公開ページに、検品した本文が載っているかを確かめる。全部のH2と、本文から等間隔に抜き取った段落の書き出しを探す。"""
+    body = loose(re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", "", page))
+    heads = [h for h in (loose(h) for h in h2_list(article)) if len(h) >= 4]
+    paras = [p[:40] for p in (loose(p) for p in re.findall(r"(?is)<p\b[^>]*>(.*?)</p>", article)) if len(p) >= 30]
+    sample = paras[::max(1, len(paras) // 5)][:5]
+    return {"h2": len(heads), "h2_found": sum(1 for h in heads if h in body), "sample": len(sample), "sample_found": sum(1 for p in sample if p in body),
+            "permit_left": "aio-permit:" in page}
+
+
+def verify_public(job, d, pub, errors, flags):
+    """公開できたかを、担当の申告ではなく、公開ページそのもので確かめる。作業票が開けないときは、担当が保存した公開ページ（published.html）を照合する。"""
+    url, article = pub["url"], read_text(d / "article_final.html")
+    status, page = fetch_public(url + ("&" if "?" in url else "?") + f"aiocheck={int(datetime.now(timezone.utc).timestamp())}")
+    how = "作業票が公開URLを開いて照合"
+    if status in (404, 410):
+        errors.append(f"公開URLを開くと {status}（ページがありません）でした。公開できていないか、url が違います。接続先で投稿の状態とURLを確かめてください")
+        return {}
+    if status != 200:
+        saved, why = d / "published.html", f"HTTP {status}" if status else f"この実行環境からは外へつなげません：{page}"
+        if not saved.is_file():
+            errors.append(f"作業票から公開URLを開けませんでした（{why}）。ログインしていない状態で公開URLを開き、ページのHTMLをそのまま published.html に保存してください。作業票が、検品した本文と照らし合わせます")
+            return {}
+        page, how = read_text(saved), "保存した公開ページ（published.html）と照合"
+        if re.sub(r"^https?://", "", url).rstrip("/") not in page:
+            errors.append("published.html の中に、この記事のURLが見当たりません。別のページを保存していないか確かめ、公開URLのページを保存し直してください")
+            return {}
+    m = public_match(article, page)
+    if m["permit_left"]:
+        errors.append("公開ページの本文に、許可証の1行（aio-permit）が残っています。関所の入っていないサイトでは、許可証を本文に足しません。本文から取り除いてください")
+    # 見出しは8割以上、本文の抜き取りは6割以上が公開ページにあること。照らし合わせる材料が1つもない本文は、合格にしない
+    if m["h2"] + m["sample"] == 0 or m["h2_found"] * 5 < m["h2"] * 4 or m["sample_found"] * 5 < m["sample"] * 3:
+        errors.append(f"公開ページの中身が、検品した本文（article_final.html）と合いません（見出し {m['h2_found']}/{m['h2']}、本文の抜き取り {m['sample_found']}/{m['sample']}）。"
+                      "別の記事のURLを書いていないか、保存した内容が違っていないか、古いキャッシュが残っていないかを確かめてください")
+    return {"public_check": how, "public_h2": f"{m['h2_found']}/{m['h2']}"}
+
+
+def cmd_connect(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    path = base / "connections.json"
+    data = json_file(path, {})
+    if not isinstance(data.get("floors"), dict):
+        data["floors"] = {}
+    floors = data["floors"]
+    if a.name:
+        if not a.floor:
+            sys.exit("--floor に、サイト名（フロア）を指定してください")
+        conns = [c for c in floors.get(a.floor, []) if isinstance(c, dict)]
+        cur = next((c for c in conns if c.get("name") == a.name), None)
+        if a.remove:
+            floors[a.floor] = [c for c in conns if c is not cur]
+            write_json(path, data)
+            print(f"接続「{a.name}」を、{a.floor} の一覧から外しました。")
+        else:
+            ops = [o.strip() for o in (a.ops or "").split(",") if o.strip()]
+            bad = [o for o in ops if o not in OPS]
+            if bad:
+                sys.exit(f"--ops に使えるのは {'、'.join(OPS)} です（指定：{'、'.join(bad)}）")
+            if cur is None and (not a.kind or not ops):
+                sys.exit("新しい接続は、--kind（種類）と --ops（使い道）を付けて登録してください")
+            if cur is None:
+                cur = {"name": a.name}
+                conns.append(cur)
+            if a.kind:
+                cur["kind"] = a.kind
+            if ops:
+                cur["operations"] = ops
+            if a.note:
+                cur["note"] = a.note.strip()[:200]
+            if a.verified:
+                cur["verified_at"] = now()
+            if a.gate_blocked:
+                if "publish" not in cur.get("operations", []):
+                    sys.exit("関所の拒否テストは、公開に使う接続で行います。この接続の使い道に publish がありません")
+                cur["gate_checked_at"] = now()
+            floors[a.floor] = conns
+            # 同じ使い道を2つの接続に持たせると、どちらで行ったかが分からなくなる
+            for op in cur.get("operations", []):
+                twins = [c["name"] for c in conns if c is not cur and op in c.get("operations", [])]
+                if twins:
+                    print(f"注意：{OPS[op]}に使う接続が2つ以上あります（{a.name}、{'、'.join(twins)}）。使う接続を1つに決め、もう一方の使い道から外してください。")
+            write_json(path, data)
+            print(f"接続を登録しました（{a.floor}）。鍵・パスワード・トークンの値は、ここにも台帳にも書きません。")
+    shown = {k: v for k, v in load_connections(base).items() if not a.floor or k == a.floor}
+    if not any(shown.values()):
+        print("接続の一覧は、まだ登録されていません。\n例：connect --jobs-dir <作業票の保存先> --floor \"<サイト名>\" --name \"WordPress.com連携\" --kind wpcom --ops draft,media,update,publish --verified")
+        return 0
+    for floor, conns in shown.items():
+        if conns:
+            print(f"\n{floor} の接続\n" + connection_lines(conns))
+            missing = [OPS[o] for o in ("draft", "media", "publish") if not any(o in c.get("operations", []) for c in conns)]
+            if missing:
+                print(f"  注意：{'・'.join(missing)}に使う接続が登録されていません。")
+    return 0
+
+
+def cmd_trouble(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    if a.resolve:
+        entries = load_office_log(base)
+        hit = next((e for e in entries if e.get("id") == a.resolve and e.get("type") == "trouble"), None)
+        if hit is None:
+            sys.exit(f"{a.resolve} という詰まりの記録はありません")
+        hit.update(resolved_at=now(), resolved_note=(a.note or "").strip()[:300])
+        write_json(base / "office_log.json", entries)
+        print(f"{a.resolve} を解決済みにしました。")
+    elif a.note:
+        if len(a.note.strip()) < 12:
+            sys.exit("--note に、何をしようとして、何が起きて、何が足りないかを書いてください")
+        e = add_office_log(base, "trouble", kind=a.kind, floor=a.floor, note=a.note.strip()[:400])
+        print(f"詰まりを記録しました（{e['id']}・{TROUBLE_KINDS[a.kind]}）。この操作だけを止めて、依存しない仕事を進めます。解決したら trouble --resolve {e['id']} で閉じます。")
+    open_now = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
+    print(f"\n未解決の詰まり：{len(open_now)}件" + "".join(f"\n  {e['id']}｜{TROUBLE_KINDS.get(e.get('kind'), TROUBLE_KINDS['other'])}｜{text_of(e.get('floor')) or 'オフィス全体'}｜{text_of(e.get('note'))[:90]}" for e in open_now))
+    print("\n" + write_board(base))
+    return 0
+
+
+def cmd_upkeep(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    if len(a.note.strip()) < 12:
+        sys.exit("--note に、何を確かめて、どうだったか（直した内容か、直さなかった理由）を書いてください")
+    e = add_office_log(base, "upkeep", kind=a.kind, floor=a.floor, keyword=a.keyword, url=a.url if is_url(a.url) else "", note=a.note.strip()[:400])
+    print(f"保守を記録しました（{e['id']}・{UPKEEP_KINDS[a.kind]}・{a.floor}）。")
+    print("\n" + write_board(base))
+    return 0
+
+
+def cmd_retro(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    r = retro_data(base, max(1, a.days), a.floor or None)
+    if a.json:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    else:
+        print(retro_text(r, share=a.share))
+    return 0
 
 
 # ---------- 各工程の検査 ----------
@@ -1407,6 +1777,7 @@ def check_draft(job, d, run_id=None):
             errors.append("楽天・Amazon・Yahoo!ショッピングのレビューへのリンクが本文にあります。削除してください")
     wp = read_json(d / "wordpress.json", errors, "WordPressの保存結果")
     if wp is not None:
+        via_check(job, d, wp, "draft", "wordpress.json", errors, flags)
         if not isinstance(wp.get("post_id"), int) or wp["post_id"] <= 0:
             errors.append("wordpress.json の post_id に、保存した投稿のIDを入れてください")
         if wp.get("status") != "draft":
@@ -1503,11 +1874,24 @@ def check_publish(job, d, run_id=None):
         errors.append("status は publish（公開）か future（予約）にしてください")
     if pub.get("status") == "future" and not text_of(pub.get("scheduled_for")):
         errors.append("予約投稿のときは scheduled_for に公開予定の日時を書いてください")
+    site = text_of(job.get("site_url"))
     if not is_url(pub.get("url")):
         errors.append("url に、記事のURLを書いてください")
+    elif URL.match(site) and host_of(pub["url"]) != host_of(site):
+        errors.append(f"url（{host_of(pub['url'])}）が、作業票のサイト（{host_of(site)}）と違います")
     if not text_of(pub.get("verified_at")) or pub.get("verified") is not True:
         errors.append("公開（予約）後に投稿の状態・本文・画像を読み直し、verified を true、verified_at に日時を書いてください")
-    return errors, flags, {"status": pub.get("status"), "url": pub.get("url")}, files
+    conn = via_check(job, d, pub, "publish", "publish.json", errors, flags)
+    if conn is not None and not text_of(conn.get("gate_checked_at")):
+        flags.append("この接続で関所の拒否テストをした記録がない（関所を入れたサイトでは rules/publish-gate.md の手順で確かめ、connect --gate-blocked で残す）")
+    summary = {"status": pub.get("status"), "url": pub.get("url")}
+    if not errors and pub["status"] == "publish":
+        # 担当の「読み直した」という申告だけで合格にしない。公開ページそのものを、検品した本文と照らし合わせる
+        summary.update(verify_public(job, d, pub, errors, flags))
+        files = files + (["published.html"] if (d / "published.html").is_file() else [])
+    elif not errors:
+        flags.append("予約投稿のため、公開ページの照合は未実施（公開時刻のあとに公開URLを開いて確かめる）")
+    return errors, flags, summary, files
 
 
 CHECKS = {"research": check_research, "write": check_write, "finish": check_finish, "images": check_images,
@@ -2004,7 +2388,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 保存するもの（{d}/）
   article_final.html  WordPressに保存した最終の本文
-  wordpress.json      投稿ID、状態（draft）、アイキャッチのメディアID、読み直した日時とH2の数""",
+  wordpress.json      投稿ID、状態（draft）、アイキャッチのメディアID、読み直した日時とH2の数、使った接続の名前（via）""",
         "inspect": f"""制作と別の実行で行う。制作時の会話を引き継がず、この作業票のフォルダにある成果物だけを読む。
 同じ実行しか使えないときは、ここで止めて次の記事の作業票へ進む（次回の起動で検品する）。
 
@@ -2035,9 +2419,17 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   許可証のない公開は、関所が止める（公開の操作がエラーになり、理由が返る。投稿は下書きのまま）。止まったら、表示された理由を直す。
   関所を外す・止める・避ける操作（ファイルの削除、設定やデータベースの書き換えなど）はしない（rules/publish-gate.md）。
 公開後に、投稿の状態・公開URL・本文・画像を読み直す。委任が未記録のフロアでは公開せず、完成稿として残して hold する。
+公開できたかは、作業票が公開URLを自分で開き、検品した本文（全部のH2と、本文の抜き取り）と照らし合わせて確かめる。
+作業票が公開URLを開けない実行環境では、submit がそう表示する。そのときは、ログインしていない状態で公開URLを開き、ページのHTMLをそのまま published.html に保存してから、もう一度 submit する。
 
 保存するもの（{d}/）
-  publish.json  投稿ID、状態（publish／future）、予約日時、URL、読み直した日時"""}[stage]
+  publish.json  投稿ID、状態（publish／future）、予約日時、URL、読み直した日時、使った接続の名前（via）"""}[stage]
+    if stage in ("draft", "publish"):
+        conns = load_connections(d.parent).get(job["floor_id"], [])
+        op = "draft" if stage == "draft" else "publish"
+        able = [c for c in conns if op in c.get("operations", [])]
+        body += "\n\n使う接続\n" + (connection_lines(able) + f"\n  {OPS[op]}は、この一覧の接続で行い、その名前を via に書く。ほかの接続で行わない。" if able
+                                    else f"  このサイトの{OPS[op]}に使う接続が、まだ登録されていません。{me} connect --jobs-dir {d.parent} で一覧を見て、使う接続を登録する（rules/access-keys.md の6節）。")
     if stage == "write":
         voices = voice_samples(d.parent)
         body += """
@@ -2578,6 +2970,15 @@ def cmd_today(a):
                     key=lambda x: (x[0], x[1]))
     print(f"今日（{today[5:7]}/{today[8:]}）：{len(planned)}サイト｜1日の最低ライン 合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
           f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜同時に進めるのは{limit}件まで｜時間帯を問わず、着手予定がある限り続ける")
+    open_troubles = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
+    if open_troubles:
+        print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")
+        for e in open_troubles[:6]:
+            print(f"  {e.get('id', '')}｜{TROUBLE_KINDS.get(e.get('kind'), TROUBLE_KINDS['other'])}｜{text_of(e.get('floor')) or 'オフィス全体'}｜{text_of(e.get('note'))[:80]}")
+    conns = load_connections(base)
+    for c in planned:
+        if not conns.get(c["floor"]):
+            print(f"\n注意：{c['floor']} は接続の一覧が未登録です。どの接続で下書き保存・画像・公開をするかを、connect で登録します（rules/access-keys.md の6節）。")
     if active:
         print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順。記事ごとに別の担当を立てて並行で進めてよい）")
         for _, _, j, d in active:
@@ -2608,6 +3009,11 @@ def cmd_today(a):
         if c["daily"] and c["done_today"] >= c["daily"]:
             more = "" if c["pace"] == "daily" or not c["had"] else f"（最低ラインは達成。着手予定があと{c['had']}件あるので続ける）"
             print(f"\n達成：{c['floor']} 今日 {c['done_today']}/{c['daily']}{more}")
+    due = upkeep_due(base, jobs)
+    if due:
+        print("\n保守（期日が来ています。記事の作業は止めず、手の空いた担当で行い、終わったら upkeep で記録する。rules/maintenance.md）")
+        for line in due[:6]:
+            print("  " + line)
     if not planned:
         print("\nノルマ表がありません。plan でサイトと1日の記事数を登録してください。")
     elif not active and not picks and not any(c["room"] and c["waiting"] for c in planned):
@@ -2697,6 +3103,39 @@ def main(argv=None):
     s.add_argument("--job", required=True)
     s.add_argument("--reason", required=True)
     s.set_defaults(fn=cmd_hold)
+    s = sub.add_parser("connect")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", default="", help="サイト名（フロア）。省くと全サイトの一覧を表示する")
+    s.add_argument("--name", default="", help="接続の呼び名（例：WordPress.com連携）。作業票の via に書く名前になる")
+    s.add_argument("--kind", choices=list(CONNECTION_KINDS), default=None)
+    s.add_argument("--ops", default="", help="使い道をカンマ区切りで（draft,media,update,publish,server）")
+    s.add_argument("--note", default="")
+    s.add_argument("--verified", action="store_true", help="この接続で、実際に読み取りか小さな操作を1回行って確かめた")
+    s.add_argument("--gate-blocked", action="store_true", help="この接続で関所の拒否テストを行い、許可証なしの公開が止まることを確かめた")
+    s.add_argument("--remove", action="store_true")
+    s.set_defaults(fn=cmd_connect)
+    s = sub.add_parser("trouble")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--kind", choices=list(TROUBLE_KINDS), default="other")
+    s.add_argument("--floor", default="")
+    s.add_argument("--note", default="", help="何をしようとして、何が起きて、何が足りないか")
+    s.add_argument("--resolve", default="", help="解決済みにする記録の番号（例：T001）")
+    s.set_defaults(fn=cmd_trouble)
+    s = sub.add_parser("upkeep")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", required=True)
+    s.add_argument("--kind", choices=list(UPKEEP_KINDS), required=True)
+    s.add_argument("--keyword", default="", help="対象の記事のキーワード（1本の記事を確かめたとき）")
+    s.add_argument("--url", default="")
+    s.add_argument("--note", required=True, help="何を確かめて、どうだったか")
+    s.set_defaults(fn=cmd_upkeep)
+    s = sub.add_parser("retro")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--days", type=int, default=RETRO_DAYS)
+    s.add_argument("--floor", default="")
+    s.add_argument("--share", action="store_true", help="講師へ渡す用。キーワード・URL・サイト名・自由記述の理由を載せない")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_retro)
     a = p.parse_args(argv)
     if a.cmd == "status" and not (a.job or a.jobs_dir):
         p.error("status には --job か --jobs-dir が必要です")
