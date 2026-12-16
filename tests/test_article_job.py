@@ -430,8 +430,9 @@ class ArticleJobTests(unittest.TestCase):
 
     def test_supervisor_gets_the_brief_to_hand_over_and_must_check_after_machine_pass(self):
         j = Job(self, supervise="on")
-        for text in ("【上司（運営Dot本体）がすること】", "―― 担当への指示（ここから）――", "担当が自分で実行する（機械の検査）", "submit --job " + str(j.dir) + " --run-id <担当の実行ID>\n",
-                     "運営Dot本体へ「工程1：上司の確認待ち」とだけ返す", "確認の記録（reviews/）は、担当が書かない", "--worker-id <担当の実行ID>", "同じ担当に次の工程を続けさせる"):
+        for text in ("【運営Dot本体がすること】この工程は、調べる係（新しいサブエージェント）に任せる", "運営Dot本体は、資料や本文を読まない・成果物を作らない", "―― 担当への指示（ここから）――",
+                     "担当が自分で実行する（機械の検査）", "submit --job " + str(j.dir) + " --run-id <担当の実行ID>\n", "運営Dot本体へ「工程1：上司の確認待ち」とだけ返す", "確認の記録（reviews/）は、担当が書かない",
+                     "確かめる係（担当とは別の、新しいサブエージェント）を立てて実行させる", "--run-id <確かめる係の実行ID> --worker-id <担当の実行ID>", "読んだそばから research.json に書き足す"):
             self.assertIn(text, j.out)
         j.do_research()
         code, out = j.submit("boss-1", "maker-1")
@@ -606,11 +607,11 @@ class ArticleJobTests(unittest.TestCase):
         run(["plan", "--jobs-dir", jobs, "--floor", "サイトA", "--site", "https://a.example.com", "--daily", "3", "--add", "A1", "--add", "A2", "--add", "A3", "--add", "A4"])
         run(["plan", "--jobs-dir", jobs, "--floor", "サイトB", "--site", "https://b.example.com", "--daily", "2", "--publish-mode", "draft_only", "--add", "B1"])
         code, out = run(["plan", "--jobs-dir", jobs, "--floor", "サイトC", "--daily", "1", "--assets", "no_official", "--assets-reason", "本人の指示「このサイトは公式の写真とロゴを使わないで」", "--add", "C1", "--add", "C1", "--parallel", "4"])
-        for text in ("サブエージェントは同時に4つまで＝4サイトを並列", "サイトA｜1日3記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事以上（着手予定がある限り続ける）｜下書きまで", "サイトC｜1日1記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使わない（画像は図解だけ。スクリーンショット・写真・ロゴなし）｜キーワード残り1件"):
+        for text in ("ノルマ表（サブエージェントの枠は4つ｜", "サイトA｜1日3記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事以上（着手予定がある限り続ける）｜下書きまで", "サイトC｜1日1記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使わない（画像は図解だけ。スクリーンショット・写真・ロゴなし）｜キーワード残り1件"):
             self.assertIn(text, out)
         code, out = run(["today", "--jobs-dir", jobs])
-        self.assertIn("3サイト｜1日の最低ライン 合計6記事｜完了0・進行中0・着手予定6｜サブエージェントは同時に4つまで（4サイトを並列）｜時間帯を問わず、着手予定がある限り続ける", out)
-        self.assertIn("2. 新しく始める記事（4件。start を実行したら、記事ごとに担当のサブエージェントを立てて、同時に渡す）", out)
+        self.assertIn("3サイト｜1日の最低ライン 合計6記事｜完了0・進行中0・着手予定6｜サブエージェントの枠は4つ（空いたらすぐ次を配る）｜時間帯を問わず、着手予定がある限り続ける", out)
+        self.assertIn("2. 新しく始める記事（4件。start を実行したら、記事ごとに調べる係（新しいサブエージェント）を立てて、同時に渡す）", out)
         starts = [line for line in out.splitlines() if " start --jobs-dir " in line]
         self.assertEqual([line.split("：")[0].strip() for line in starts], ["サイトA", "サイトB", "サイトC", "サイトA"])
         self.assertIn('--floor "サイトB" --site https://b.example.com --keyword "B1" --publish-mode draft_only --assets official_ok', out)
@@ -665,11 +666,12 @@ class ArticleJobTests(unittest.TestCase):
         self.assertIn("サブエージェントは GPT-6.3 Astra・推論レベル Extra High", out)
         for cmd in (["today", "--jobs-dir", jobs], ["status", "--open", "--jobs-dir", jobs]):
             out = run(cmd)[1]
-            for word in ("サブエージェントは同時に5つまで。1つのサブエージェントに、1サイトの1記事を、リサーチ → 執筆 → 仕上げ → 画像 → 下書き保存まで通して任せ、5サイトを並列で進める",
-                         "同じサイトで同時に進めるのは1記事", "運営Dot本体の仕事は、配る（today・start）、上司の確認、公開、本人への報告", "枠が空いたら、その場ですぐ次のサイトの記事を配る",
-                         "担当は、保存したら自分で submit を実行して機械の検査を通す", "検品は、担当とも上司とも別のサブエージェントが行う", "その作業だけ運営Dot本体が代わりに行う",
-                         "サブエージェントは「GPT-6.3 Astra・推論レベル Extra High」で起動する",
-                         "指定にいちばん近い、使える組み合わせで進め", "指定より上の推論レベルへ、勝手に上げない", "別のサブエージェントを立てるのは、枠が空いているときだけ", "同じ投稿の編集と公開は、1人ずつ", '--model "<使ったモデル・推論レベル>"'):
+            for word in ("サブエージェントの枠は5つ。役割は工程で分けるが、サブエージェントを役割に固定しない", "仕事1つごとに新しいサブエージェントを立て、終わったら枠を空ける",
+                         "調べる係＝リサーチと分析（工程1）｜書く係＝執筆と装飾（工程2・3）｜撮る係＝公式画面のスクリーンショット（執筆と同時に進める）｜確かめる係＝工程ごとの上司の確認と、検品（工程6）",
+                         "画像（工程4）は、運営Dot本体が新規チャットで1枚ずつ生成する", "下書き保存と公開（工程5・7）は、WordPressの接続を使える新規チャットで行う", "どちらもサブエージェントの枠を使わない",
+                         "運営Dot本体は、配るだけにする", "資料や本文を読まない・成果物を作らない・確認もしない", "枠が1つ空いたら、ほかの担当の完了を待たずに today を実行して", "仕事ごとに時間の目安がある",
+                         "サブエージェントは「GPT-6.3 Astra・推論レベル Extra High」で起動する", "指定にいちばん近い、使える組み合わせで進め", "指定より上の推論レベルへ、勝手に上げない",
+                         "同じ投稿の編集と公開は、1人ずつ", '--model "<使ったモデル・推論レベル>"'):
                 self.assertIn(word, out)
         self.assertIn("サブエージェントに分けて並列で進めてよい", run(["next", "--job", str(j.dir)])[1])
         run(["next", "--job", str(j.dir), "--run-id", "maker-1", "--model", "GPT-6.3 Astra・Extra High"])
@@ -3100,12 +3102,23 @@ class BackTests(unittest.TestCase):
         self.assertEqual(j.job["stage"], "write")
 
 
-class ParallelSitesTests(unittest.TestCase):
-    """標準の進め方：サブエージェントは同時に5つまで。1つに1サイトの1記事を任せ、5サイトを並列で進める。"""
+def backdate(job_dir, minutes):
+    """作業票のできごとを、指定した分だけ前の時刻にする（時間の目安の表示を確かめるため）。"""
+    path = Path(job_dir) / "job.json"
+    job = json.loads(path.read_text(encoding="utf-8"))
+    shift = lambda v: (datetime.fromisoformat(v) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+    for e in job.get("events", []):
+        e["at"] = shift(e["at"])
+    job["created_at"] = shift(job["created_at"])
+    path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+
+
+class PoolTests(unittest.TestCase):
+    """標準の進め方：サブエージェントの枠は5つ。役割は工程で分け、仕事1つごとに新しいサブエージェントを立てる。運営Dot本体は配るだけ。"""
 
     def plan(self, jobs, sites, *extra):
         for name, kws in sites:
-            args = ["plan", "--jobs-dir", jobs, "--floor", name, "--site", f"https://{name.lower()}.example.com", "--daily", "2"]
+            args = ["plan", "--jobs-dir", jobs, "--floor", name, "--site", "https://example.com", "--daily", "2"]
             for kw in kws:
                 args += ["--add", kw]
             run(args)
@@ -3115,83 +3128,207 @@ class ParallelSitesTests(unittest.TestCase):
     def starts(self, out):
         return [line.split("：")[0].strip() for line in out.splitlines() if " start --jobs-dir " in line]
 
-    def test_five_sites_get_one_article_each_before_any_site_gets_a_second(self):
+    def at_stage(self, jobs, floor, kw, stage):
+        run(["start", "--jobs-dir", jobs, "--floor", floor, "--keyword", kw, "--supervise", "off"])
+        d = next(p for p in Path(jobs).iterdir() if p.is_dir() and json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"] == kw)
+        job = json.loads((d / "job.json").read_text(encoding="utf-8"))
+        job["stage"] = stage
+        (d / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        return d
+
+    def test_new_articles_go_to_sites_that_have_none_in_progress(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.plan(tmp.name, [(n, [n + "1", n + "2"]) for n in "ABCDEF"])
         out = run(["today", "--jobs-dir", tmp.name])[1]
-        self.assertIn("サブエージェントは同時に5つまで（5サイトを並列）", out)
+        self.assertIn("サブエージェントの枠は5つ（空いたらすぐ次を配る）", out)
         self.assertEqual(self.starts(out), ["A", "B", "C", "D", "E"])
-        for word in ("5サイトを並列で進める", "記事ごとに担当のサブエージェントを立てて、同時に渡す", "GPT-6.3 Astra・推論レベル Extra High"):
-            self.assertIn(word, out)
-
-    def test_a_site_with_an_article_in_progress_waits_until_the_other_sites_have_one(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.plan(tmp.name, [("A", ["A1", "A2", "A3"]), ("B", ["B1", "B2"]), ("C", ["C1"])], "--parallel", "4")
-        run(["start", "--jobs-dir", tmp.name, "--floor", "A", "--keyword", "A1", "--supervise", "off"])
-        out = run(["today", "--jobs-dir", tmp.name])[1]
+        self.assertIn("記事ごとに調べる係（新しいサブエージェント）を立てて、同時に渡す", out)
+        tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp2.cleanup)
+        self.plan(tmp2.name, [("A", ["A1", "A2", "A3"]), ("B", ["B1", "B2"]), ("C", ["C1"])], "--parallel", "4")
+        run(["start", "--jobs-dir", tmp2.name, "--floor", "A", "--keyword", "A1", "--supervise", "off"])
+        out = run(["today", "--jobs-dir", tmp2.name])[1]
         self.assertEqual(self.starts(out), ["B", "C", "A"])  # 枠は4つ。進行中のAは、BとCに配ったあとの余りの枠で2本目
-        self.assertIn("並列で進める。順番に1本ずつ進めない", out)
+        self.assertIn("順番に1本ずつ進めない", out)
 
     def test_the_site_with_the_fewest_articles_done_today_goes_first(self):
         j = Job(self)
-        jobs = j.tmp.name
-        self.plan(jobs, [("floor-1", ["ケノン 口コミ", "K2"]), ("B", ["B1"])], "--parallel", "1")
+        self.plan(j.tmp.name, [("floor-1", ["ケノン 口コミ", "K2"]), ("B", ["B1"])], "--parallel", "1")
         j.through(None)
-        out = run(["today", "--jobs-dir", jobs])[1]
+        out = run(["today", "--jobs-dir", j.tmp.name])[1]
         self.assertEqual(self.starts(out), ["B"])
-        self.assertIn("同時に進める記事は1本", out)
-        self.assertNotIn("サイトを並列で進める", out)
+        self.assertIn("サブエージェントの枠は1つ", out)
 
-    def test_an_article_waiting_to_be_published_does_not_hold_a_sub_agent_slot(self):
-        j = Job(self)
-        jobs = j.tmp.name
-        self.plan(jobs, [("floor-1", ["ケノン 口コミ", "K2"]), ("B", ["B1"])], "--parallel", "1")
-        j.through("publish")
-        out = run(["today", "--jobs-dir", jobs])[1]
-        self.assertIn("運営Dot本体が公開する（1記事ずつ）", out)
-        self.assertEqual(self.starts(out), ["B"])
+    def test_each_task_names_who_does_it_and_whether_it_uses_a_slot(self):
+        wants = {"research": "［枠］調べる係（新しいサブエージェント）が実行する", "write": "［枠］書く係（新しいサブエージェント）が実行する",
+                 "finish": "［枠］書く係が実行する（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係",
+                 "images": "［枠］撮る係（新しいサブエージェント）が、公式画面のスクリーンショットを先に撮る",
+                 "draft": "［枠なし］WordPressの係＝新規チャットで下書き保存する（同じサイトでは1件ずつ", "inspect": "［枠］確かめる係（検品。担当とも上司とも別の、新しいサブエージェント）が実行する",
+                 "publish": "［枠なし］WordPressの係＝新規チャットで公開する（1記事ずつ）"}
+        for stage, want in wants.items():
+            j = Job(self)
+            j.through(stage)
+            out = run(["status", "--open", "--jobs-dir", j.tmp.name])[1]
+            self.assertIn(want, out, stage)
+            self.assertIn("まだ受け取られていない（0分）", out)
+            self.assertEqual("＋ ［枠］同時に、撮る係（新しいサブエージェント）が公式画面のスクリーンショットを撮る" in out, stage in ("write", "finish"), stage)
+        j.put("images/shot-01.png", noisy_png(640, 360))  # publish まで進んだ記事ではなく、画像の工程で、もう撮ってある記事
         k = Job(self)
-        self.plan(k.tmp.name, [("floor-1", ["ケノン 口コミ", "K2"]), ("B", ["B1"])], "--parallel", "1")
-        k.through("inspect")
-        out = run(["today", "--jobs-dir", k.tmp.name])[1]
-        self.assertIn("検品担当（担当とも上司とも別のサブエージェント）を、空いた枠で立てて実行させる", out)
-        self.assertIn("--run-id <検品担当の実行ID>", out)
-        self.assertIn("2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら", out)
+        k.through("images")
+        k.put("images/shot-01.png", noisy_png(640, 360))
+        out = run(["status", "--open", "--jobs-dir", k.tmp.name])[1]
+        self.assertIn("［枠なし］画像の係＝運営Dot本体が、新規チャットで生成する", out)
+        self.assertIn("--run-id <運営Dot本体の実行ID>", out)
+        n = Job(self, assets="no_official")  # 公式素材を使わないサイトでは、撮る仕事を出さない
+        n.through("write")
+        self.assertNotIn("撮る係", run(["status", "--open", "--jobs-dir", n.tmp.name])[1].split("担当の立て方")[0])
 
-    def test_the_worker_passes_the_machine_check_and_the_main_agent_reviews(self):
-        j = Job(self, supervise="on")
-        code, out = j.submit("maker-1")  # 担当が自分で実行する。不合格の文面は、担当がそのまま読む
+    def test_only_sub_agent_work_counts_against_the_slots(self):
+        for stage, picks in (("publish", ["B"]), ("draft", ["B"]), ("inspect", []), ("research", [])):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self.plan(tmp.name, [("A", ["A1", "A2"]), ("B", ["B1"])], "--parallel", "1")
+            self.at_stage(tmp.name, "A", "A1", stage)
+            out = run(["today", "--jobs-dir", tmp.name])[1]
+            self.assertEqual(self.starts(out), picks, stage)
+            if not picks:
+                self.assertIn("2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら（仕事が1つ終わった・保留にした）、ほかの担当を待たずに", out)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.plan(tmp.name, [("A", ["A1", "A2", "A3", "A4"]), ("B", ["B1"])], "--parallel", "2")
+        d = self.at_stage(tmp.name, "A", "A1", "write")   # 書く係（1枠）と、同時に撮る係（1枠）で、2枠とも使う
+        self.assertEqual(self.starts(run(["today", "--jobs-dir", tmp.name])[1]), [])
+        job = json.loads((d / "job.json").read_text(encoding="utf-8"))
+        job["sides"] = {"shots": {"at": job["created_at"], "run_id": "cam-1", "files": []}}
+        (d / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(self.starts(run(["today", "--jobs-dir", tmp.name])[1]), ["B"])
+        for kw in ("A2", "A3", "A4"):                        # 画像・下書き保存・公開の待ちがたまったら、新しい記事を始めない
+            self.at_stage(tmp.name, "A", kw, "publish")
+        out = run(["today", "--jobs-dir", tmp.name])[1]
+        self.assertEqual(self.starts(out), [])
+        self.assertIn("2. 画像・下書き保存・公開の待ちが3件たまっています。新しい記事は始めず、先にその仕事（［枠なし］）を進めます", out)
+
+    def test_articles_nearer_the_end_are_listed_first(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.plan(tmp.name, [("A", ["A1", "A2", "A3"])])
+        for kw, stage in (("A1", "research"), ("A2", "inspect"), ("A3", "write")):
+            self.at_stage(tmp.name, "A", kw, stage)
+        out = run(["today", "--jobs-dir", tmp.name])[1]
+        self.assertLess(out.index("｜A2｜"), out.index("｜A3｜"))
+        self.assertLess(out.index("｜A3｜"), out.index("｜A1｜"))
+
+    def test_a_camera_agent_takes_the_official_screens_while_the_writer_writes(self):
+        j = Job(self)
+        with self.assertRaises(SystemExit):   # リサーチが合格する前は、撮るページが決まっていない
+            run(["shots", "--job", str(j.dir), "--run-id", "cam-1"])
+        j.through("write")
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--model", "GPT-6.3 Astra・Extra High"])
+        self.assertEqual(code, 0)
+        for word in ("スクリーンショット（撮る係）", "書く係の執筆と同時に進める仕事。本文は書かない・読まない", "https://example.com/official", "アイキャッチに使う1枚",
+                     "情報を渡さない側を選ぶ", "ロボット確認（CAPTCHA）が出たページは、回避しない", "1ページに10分以上かけない", f"shots --job {j.dir} --run-id cam-1 --submit"):
+            self.assertIn(word, out)
+        self.assertTrue(json.loads((j.dir / "shots.json").read_text(encoding="utf-8"))["is_template"])
+        self.assertIn("受け取りから0分（目安25分）", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])
         self.assertEqual(code, 1)
+        j.put("images/shot-01.png", png(120, 90, 5))
+        j.put("shots.json", {"is_template": False, "shots": [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "shows": "ケノンの価格が載っている公式ショップの画面"}]})
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])
+        self.assertEqual(code, 1)
+        self.assertIn("小さすぎます", out)
+        j.put("images/shot-01.png", noisy_png(640, 360))
+        view = aj.article_view(j.job, j.dir)
+        self.assertEqual((view["status"], view["phase"]), ("working", "waiting"))  # 撮る係のファイルは、書く係の着手に数えない
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("スクリーンショット：1枚そろいました", out)
+        job = j.job
+        self.assertEqual(job["sides"]["shots"]["files"], ["images/shot-01.png"])
+        self.assertEqual(job["stage"], "write")
+        self.assertNotIn("撮る係（新しいサブエージェント）が公式画面", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+        self.assertIn("スクリーンショット：そろった", (j.dir.parent / "progress.html").read_text(encoding="utf-8"))
+        j.do_write()
+        self.assertEqual(j.submit()[0], 0)
+        j.do_finish()
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("撮る係が撮ったスクリーンショット（shots.json と images/shot-*.png）があれば、それを使う", out)
+        images = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))   # 画像の工程のひな形に、撮ったものが入っている
+        self.assertEqual((images["screenshots"][0]["file"], images["screenshots"][0]["source_url"], images["hero"]["inputs"]),
+                         ("images/shot-01.png", "https://example.com/official", ["images/shot-01.png"]))
+        self.assertIn("［枠なし］画像の係＝運営Dot本体が、新規チャットで生成する", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+
+    def test_screens_that_cannot_be_taken_are_recorded_and_the_work_goes_on(self):
+        j = Job(self)
+        j.through("write")
+        run(["shots", "--job", str(j.dir), "--run-id", "cam-1"])
+        j.put("shots.json", {"is_template": False, "shots": [], "shortfall": {"reason": "公式ページがロボット確認を出し、画面を開けなかった", "tried": []}})
+        self.assertEqual(run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])[0], 1)
+        j.put("shots.json", {"is_template": False, "shots": [], "shortfall": {"reason": "公式ページがロボット確認を出し、画面を開けなかった", "tried": ["通常の表示で開く", "スマホ表示で開く"]}})
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("スクリーンショットは撮れませんでした（理由を記録）", out)
+        j.do_write()
+        j.submit()
+        j.do_finish()
+        j.submit()
+        images = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        self.assertEqual((images["screenshots"], images["screenshot_shortfall"]["reason"]), ([], "公式ページがロボット確認を出し、画面を開けなかった"))
+        n = Job(self, assets="no_official")
+        n.through("write")
+        self.assertIn("スクリーンショットは撮りません", run(["shots", "--job", str(n.dir), "--run-id", "cam-1"])[1])
+
+    def test_a_fresh_checker_reviews_what_the_worker_passed_through_the_machine_check(self):
+        j = Job(self, supervise="on")
+        self.assertEqual(j.submit("maker-1")[0], 1)   # 担当が自分で実行する。不合格の文面は、担当がそのまま読む
         j.do_research()
         code, out = j.submit("maker-1")
         self.assertEqual(code, 2, out)
-        self.assertIn("担当へ：ここで手を止め、運営Dot本体（上司）へ「上司の確認待ち」と返す", out)
-        self.assertEqual(j.job["stage"], "research")
-        for cmd in (["today", "--jobs-dir", j.tmp.name], ["status", "--open", "--jobs-dir", j.tmp.name]):
-            if cmd[0] == "today":
-                run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "1", "--add", "K2"])
-            out = run(cmd)[1]
-            self.assertIn(f"上司（運営Dot本体）が確かめる：", out)
-            self.assertIn(f"submit --job {j.dir} --run-id <上司の実行ID> --worker-id <担当の実行ID>", out)
-            self.assertIn("reviews/research.json に記入して、もう一度実行する", out)
-        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)  # 上司が実行すると、確かめる対象が出る
-        j.review("research")
-        code, out = j.submit("boss-1", "maker-1")
+        self.assertIn("担当へ：ここで手を止め、運営Dot本体へ「上司の確認待ち」と返す。この先は、確かめる係（担当とは別の、新しいサブエージェント）の仕事", out)
+        out = run(["status", "--open", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("［枠］確かめる係（担当とは別の、新しいサブエージェント）が確かめる：", out)
+        self.assertIn(f"submit --job {j.dir} --run-id <確かめる係の実行ID> --worker-id <担当の実行ID>", out)
+        self.assertIn("まだ受け取られていない（0分）", out)
+        self.assertEqual(j.submit("checker-9", "maker-1")[0], 2)   # 確かめる係が実行すると、確かめる対象が出て、受け取りが記録される
+        self.assertEqual((j.job["events"][-1]["kind"], j.job["events"][-1].get("role"), j.job["events"][-1]["run_id"]), ("take", "supervisor", "checker-9"))
+        self.assertIn("受け取りから0分（目安20分）", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+        self.assertEqual(j.submit("checker-9", "maker-1")[0], 2)
+        self.assertEqual(sum(1 for e in j.job["events"] if e.get("role") == "supervisor"), 1)
+        j.review("research", run_id="checker-9")
+        code, out = j.submit("checker-9", "maker-1")
         self.assertEqual(code, 0, out)
         job = j.job
-        self.assertEqual(job["stage"], "write")
-        self.assertEqual((job["passes"][0]["supervisor"]["mode"], job["passes"][0]["supervisor"]["worker_run_id"]), ("separate", "maker-1"))
+        self.assertEqual((job["stage"], job["passes"][0]["supervisor"]["mode"], job["passes"][0]["supervisor"]["worker_run_id"]), ("write", "separate", "maker-1"))
 
-    def test_the_worker_saves_the_draft_and_hands_back_for_inspection(self):
+    def test_a_task_past_its_time_is_flagged_so_a_new_agent_can_pick_it_up(self):
+        j = Job(self)
+        backdate(j.dir, 15)
+        self.assertIn("まだ受け取られていない（15分）。渡したつもりで届いていない。担当を立てて、上のコマンドを実行させる", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+        run(["next", "--job", str(j.dir), "--run-id", "maker-1"])
+        self.assertIn("受け取りから0分（目安60分）", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+        backdate(j.dir, 70)
+        out = run(["status", "--open", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("受け取りから70分。目安の60分を超えています：実行がまだ動いているかを確かめ、止まっていれば新しい担当を立てて、同じコマンドから続ける", out)
+
+    def test_pictures_and_wordpress_are_done_in_new_chats_outside_the_slots(self):
         j = Job(self, supervise="on")
-        j.through("draft")
+        j.through("images")
         out = run(["next", "--job", str(j.dir)])[1]
-        for word in ("下書き保存は、この記事の担当が行う", "WordPressの接続を使えないときだけ、運営Dot本体が1記事ずつ代わりに行う", "担当が自分で実行する（機械の検査）",
-                     "運営Dot本体へ「下書き保存まで終わった。検品待ち」と返す"):
+        for word in ("【運営Dot本体がすること】この工程は、運営Dot本体が、新規チャットで行う（サブエージェントの枠は使わない）", "画像1枚ごとに新規チャットを開き", "1記事分をまとめて投げ、待つあいだにほかの仕事を配る",
+                     "文字・数字・ロゴが崩れていないかを確かめてから返させる", "新規チャットを使えない環境では、空いた枠のサブエージェントに", "確かめる係（担当とは別の、新しいサブエージェント）を立てて実行させる"):
+            self.assertIn(word, out)
+        k = Job(self, supervise="on")
+        k.through("draft")
+        out = run(["next", "--job", str(k.dir)])[1]
+        for word in ("【運営Dot本体がすること】この工程は、WordPressの接続を使える新規チャットに任せる（サブエージェントの枠は使わない）", "同じサイトでは1件ずつ行う（同じ投稿を2人が同時に触らない）",
+                     "担当が自分で実行する（機械の検査）", "運営Dot本体へ「下書き保存まで終わった。検品待ち」と返す", "確かめる係（検品。担当とも上司とも別の、新しいサブエージェント）を立てる"):
             self.assertIn(word, out)
         self.assertNotIn("上司の確認待ち", out)
+        f = Job(self, supervise="on")
+        f.through("finish")
+        self.assertIn("書く係に任せる（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係を立てる）", run(["next", "--job", str(f.dir)])[1])
 
     def test_many_agents_can_write_the_shared_files_at_the_same_time(self):
         import threading
@@ -3220,4 +3357,21 @@ class ParallelSitesTests(unittest.TestCase):
         results = [(p.wait(), p.communicate()[0].decode("utf-8")) for p in procs]
         self.assertTrue(all(code == 0 and "更新済み" in out for code, out in results), results)
         self.assertEqual([p.name for p in base.rglob("*.tmp")], [])
+
+
+class PoolSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, aj, "fetch_public", aj.fetch_public)
+        aj.fetch_public = FakeSite()
+
+    def test_new_chats_and_the_pool_size_are_checked_once_but_do_not_block_the_start(self):
+        j = Job(self)
+        base = j.tmp.name
+        doctor = lambda *extra: run(["doctor", "--jobs-dir", base, "--floor", "floor-1", *extra])
+        out = doctor()[1]
+        for line in ("△ サブエージェントを、枠の数だけ同時に起動できた", "△ 新規チャットで画像を1枚生成し、ファイルとして受け取れた", "△ 新規チャットから、WordPressの接続で下書きを保存できた",
+                     "まだ確かめていない（始められる）", "できなければ、その作業は空いた枠のサブエージェントに任せる"):
+            self.assertIn(line, out)
+        out = doctor("--confirm", "newchat_image", "--note", "新規チャットで1枚生成し、作業票のフォルダに保存できた")[1]
+        self.assertIn("○ 新規チャットで画像を1枚生成し、ファイルとして受け取れた", out)
 

@@ -12,6 +12,7 @@
   drop     見送りにする（作らないと決めた記事。同じ検索意図の記事がある・根拠が足りない等）。保留の数に入れず、本人の指示も待たない
   resume  保留を解く
   back    前の工程の成果物に誤りを見つけたとき、その工程へ戻してやり直す（合格の記録は消さずに残す）
+  shots   公式画面のスクリーンショットを、執筆と同時に別の担当（撮る係）が撮る。--submit で検査する
   permit  検品に合格した記事の「公開の許可証」を出す（サイトの関所に渡す1行）
   gate-zip  サイトの関所を、WordPressの管理画面からアップロードできるプラグインZIPにする
   board   進行ボード（progress.html）を作り直す。置き場所を --out-dir で覚えさせる
@@ -60,7 +61,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16m"
+BUILD = "2026-12-17a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -938,6 +939,8 @@ def handoff(job, d=None):
         floor_ts, times = datetime.fromisoformat(opened).timestamp() + 5, []  # 工程が開いた瞬間に作業票が置くひな形は数えない
         for path in Path(d).rglob("*"):
             rel = path.relative_to(d).parts
+            if job.get("stage") in ("write", "finish") and (path.name == "shots.json" or (rel[0] == "images" and path.name.startswith("shot-"))):
+                continue  # 撮る係が同時に撮っているスクリーンショットは、書く係の着手に数えない
             if path.is_file() and rel[0] != "reviews" and path.name not in ("job.json", "permit.txt", "permit_comment.txt") and not path.name.endswith(".tmp"):
                 m = path.stat().st_mtime
                 if m > floor_ts:
@@ -1018,6 +1021,10 @@ def load_plan(base):
 
 
 AGENT_DEFAULT = ("GPT-6.3 Astra", "Extra High")
+# サブエージェントの枠を使う工程。画像・下書き保存・公開は新規チャットで行うので、枠に数えない
+SLOT_STAGES = ("research", "write", "finish", "inspect")
+# 仕事1つの時間の目安（分。受け取ってから）。超えたら、実行が動いているかを確かめ、止まっていれば新しい担当で立て直す
+TIME_LIMIT = {"research": 60, "write": 40, "finish": 25, "images": 40, "draft": 20, "inspect": 25, "publish": 15, "review": 20, "shots": 25}
 
 
 def agent_spec(plan):
@@ -1029,17 +1036,16 @@ def agent_spec(plan):
 def agent_note(plan, limit=None):
     model, effort = agent_spec(plan)
     n = max(1, limit or plan.get("parallel") or 5)
-    lead = (f"サブエージェントは同時に{n}つまで。1つのサブエージェントに、1サイトの1記事を、リサーチ → 執筆 → 仕上げ → 画像 → 下書き保存まで通して任せ、{n}サイトを並列で進める。"
-            "同じサイトで同時に進めるのは1記事（ほかに配れるサイトがないときだけ、同じサイトに2本目を配る）。" if n > 1
-            else "同時に進める記事は1本。1つのサブエージェントに、1記事を、リサーチ → 執筆 → 仕上げ → 画像 → 下書き保存まで通して任せる。")
-    return (f"\n担当の立て方（標準）：{lead}"
+    return (f"\n担当の立て方（標準）：サブエージェントの枠は{n}つ。役割は工程で分けるが、サブエージェントを役割に固定しない。"
+            "仕事1つごとに新しいサブエージェントを立て、終わったら枠を空ける。受け渡しは、作業票のフォルダのファイルで行う。"
+            "\n  調べる係＝リサーチと分析（工程1）｜書く係＝執筆と装飾（工程2・3）｜撮る係＝公式画面のスクリーンショット（執筆と同時に進める）｜確かめる係＝工程ごとの上司の確認と、検品（工程6）"
+            "\n  画像（工程4）は、運営Dot本体が新規チャットで1枚ずつ生成する。下書き保存と公開（工程5・7）は、WordPressの接続を使える新規チャットで行う。どちらもサブエージェントの枠を使わない。"
+            "新規チャットを使えない環境では、空いた枠のサブエージェントに任せる（止めない）。"
             f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、指定にいちばん近い、使える組み合わせで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。指定より上の推論レベルへ、勝手に上げない。"
-            "\n運営Dot本体の仕事は、配る（today・start）、上司の確認、公開、本人への報告。運営Dot本体は、記事の成果物を作らない。枠が空いたら、その場ですぐ次のサイトの記事を配る（全員が終わるのを待たない）。"
-            "\n担当は、保存したら自分で submit を実行して機械の検査を通す。「上司の確認待ち」が出たら運営Dot本体へ返し、運営Dot本体が上司として自分で開いて確かめる。確認待ちが重なったら、待ちの長い順に片づける。そのあいだも、ほかの担当は止めない。"
-            "\n検品は、担当とも上司とも別のサブエージェントが行う。担当が下書き保存まで終えて空いた枠で立てる。"
-            "\nサブエージェントから画像の生成やWordPressの接続を使えないときは、その作業だけ運営Dot本体が代わりに行う（止めない）。同じ投稿の編集と公開は、1人ずつ。"
-            "\n調べる仕事（公式情報・検索結果・体験の声）のために別のサブエージェントを立てるのは、枠が空いているときだけにする。")
-
+            "\n運営Dot本体は、配るだけにする（today・start・受け渡し・本人への報告）。資料や本文を読まない・成果物を作らない・確認もしない。"
+            "\n枠が1つ空いたら、ほかの担当の完了を待たずに today を実行して、次の仕事を配る。順番に1本ずつ進めない。新しい記事は、進行中の記事がないサイトから始める。"
+            "\n仕事ごとに時間の目安がある（today に出る）。超えたら、実行がまだ動いているかを確かめ、止まっていれば新しい担当を立てて、同じコマンドから続ける（保存したファイルは残っている）。"
+            "\n同じ投稿の編集と公開は、1人ずつ。")
 
 def jst_day(value):
     return datetime.fromisoformat(value).astimezone(JST).strftime("%Y-%m-%d")
@@ -1217,6 +1223,7 @@ def board_html(data):
         title = {"start": "作業票を作成", "fail": f"{label}：不合格（{len(e.get('reasons', []))}件）", "review_wait": f"{label}：機械の検査に合格。上司の確認待ち",
                  "review_return": f"{label}：上司が差し戻し", "pass": f"{label}：合格", "inspect_return": f"検品で差し戻し（{LABELS.get(e.get('back'), '')}からやり直し）",
                  "self_return": f"{label}の途中で、前の工程の誤りを見つけて戻した（{LABELS.get(e.get('back'), '')}からやり直し）",
+                 "side_take": "スクリーンショット：撮る係が受け取った", "side_pass": "スクリーンショット：そろった", "side_fail": f"スクリーンショット：不合格（{len(e.get('reasons', []))}件）",
                  "hold": "保留にした", "resume": "再開した", "done": "完了", "permit": "公開の許可証を出した",
                  "take": f"{label}：{'上司' if e.get('role') == 'supervisor' else '担当'}が受け取った", "begin": f"{label}：着手（保存ファイルが動いた）"}.get(e.get("kind"), e.get("kind", ""))
         lines = [x for x in [e.get("line"), e.get("supervisor")] + list(e.get("reasons", [])) + [f"注意：{f}" for f in e.get("flags", [])] + [who] if x]
@@ -1716,6 +1723,10 @@ def cmd_retro(a):
 
 SETUP_ITEMS = {"image": "画像を1枚生成して、ファイルに保存できた", "subagent": "サブエージェントを、指定のモデルと推論レベルで起動できた",
                "research": "YouTubeの字幕・コメントと、Yahoo!知恵袋を開いて読めた"}
+# 確かめておくと速くなる項目。確かめていなくても、記事は始められる
+SETUP_OPTIONAL = {"pool": "サブエージェントを、枠の数だけ同時に起動できた（少なければ plan --parallel を、その数にする）",
+                  "newchat_image": "新規チャットで画像を1枚生成し、ファイルとして受け取れた（サブエージェントの枠を使わずに）",
+                  "newchat_wp": "新規チャットから、WordPressの接続で下書きを保存できた"}
 
 
 def stamp(value):
@@ -2150,6 +2161,10 @@ def doctor_checks(base, floor):
         rec = done.get(key)
         add("ok" if isinstance(rec, dict) else "ng", label, f"{text_of(rec.get('at'))[:10]}：{text_of(rec.get('note'))[:80]}" if isinstance(rec, dict)
             else f"まだ確かめていない。実際に1回行ってから doctor --jobs-dir {base} --floor \"{floor}\" --confirm {key} --note \"<何をして、どうなったか>\"")
+    for key, label in SETUP_OPTIONAL.items():
+        rec = done.get(key)
+        add("ok" if isinstance(rec, dict) else "note", label, f"{text_of(rec.get('at'))[:10]}：{text_of(rec.get('note'))[:80]}" if isinstance(rec, dict)
+            else f"まだ確かめていない（始められる）。1回試して、できたら --confirm {key} --note \"<どうなったか>\"。できなければ、その作業は空いた枠のサブエージェントに任せる")
     return rows
 
 
@@ -3107,7 +3122,7 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
 def supervisor_request(job, d, stage, info, line):
     """機械の検査に合格したあと、上司に確かめる対象を示す。"""
     out = [f"◆ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}：機械の検査は合格。上司の確認待ちです（まだ次の工程へは進めません）。",
-           "  担当へ：ここで手を止め、運営Dot本体（上司）へ「上司の確認待ち」と返す。この先は上司の仕事で、担当は確認の記録を書かない。"]
+           "  担当へ：ここで手を止め、運営Dot本体へ「上司の確認待ち」と返す。この先は、確かめる係（担当とは別の、新しいサブエージェント）の仕事で、担当は確認の記録を書かない。"]
     if line:
         out.append("  " + line)
     out.append("\n上司が自分で確かめること（担当の報告を信じて済ませない。対象は作業票が選んでいる）")
@@ -3206,6 +3221,7 @@ def seed(job, d, stage):
                             "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": "", "made": "", "inputs": [], "prompt": ""}],
                             "_書き方": {"made": "画像生成AIに1回の指示で1枚まるごと作ったら ai_one_shot。背景だけ作って、文字や素材をあとから重ねた画像は使わない",
                                      "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く"}})
+        carry_shots(d)
     elif stage == "draft":
         put("wordpress.json", {"is_template": True, "site": job.get("site_url") or "", "post_id": None, "status": "draft",
                                "featured_media": None, "edit_url": "", "categories": [], "slug": "", "internal_links_shortfall": "", "internal_links_checked": [], "verified_on": "", "change_note": "",
@@ -3261,10 +3277,20 @@ def brief(job, d):
     head = f"■ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}　｜　キーワード：{job['keyword']}　｜　作業票：{d}"
     done = f"\n終わったら\n  {me} submit --job {d} --run-id <この実行のID>\n合格すると次の工程の指示が出ます。不合格のときは、表示された不足を直して同じコマンドをもう一度実行します。"
     if supervised(job) and stage in PRODUCTION:
-        head += ("\n【上司（運営Dot本体）がすること】この工程は、この記事の担当（サブエージェント）に任せる。担当には作業票の場所と実行IDを渡し、担当自身に next を実行させる"
-                 "（指示を要約したり言い換えたりして渡さない）。上司は成果物を作らない。")
-        if stage == "draft":
-            head += "\n  下書き保存は、この記事の担当が行う。担当のサブエージェントからWordPressの接続を使えないときだけ、運営Dot本体が1記事ずつ代わりに行う（同じ投稿を2人が同時に触らない）。"
+        who = {"research": "調べる係（新しいサブエージェント）に任せる", "write": "書く係（新しいサブエージェント）に任せる",
+               "finish": "書く係に任せる（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係を立てる）",
+               "images": "運営Dot本体が、新規チャットで行う（サブエージェントの枠は使わない）",
+               "draft": "WordPressの接続を使える新規チャットに任せる（サブエージェントの枠は使わない）"}[stage]
+        head += f"\n【運営Dot本体がすること】この工程は、{who}。"
+        if stage == "images":
+            head += ("画像1枚ごとに新規チャットを開き、依頼文と素材（スクリーンショット・商品写真・ロゴ・デザイン見本）を渡して1枚まるごと生成させ、受け取ったファイルを保存する。"
+                     "1記事分をまとめて投げ、待つあいだにほかの仕事を配る。新規チャットには、できた画像を開いて、文字・数字・ロゴが崩れていないかを確かめてから返させる。"
+                     "\n  新規チャットを使えない環境では、空いた枠のサブエージェントに、作業票の場所と実行IDを渡して任せる。")
+        elif stage == "draft":
+            head += ("作業票の場所を渡し、下の指示のとおりに保存させる。同じサイトでは1件ずつ行う（同じ投稿を2人が同時に触らない）。"
+                     "\n  新規チャットを使えない環境では、接続を持つ1人（空いた枠のサブエージェントか、運営Dot本体）が行う。")
+        else:
+            head += "作業票の場所と実行IDを渡し、担当自身に next を実行させる（指示を要約したり言い換えたりして渡さない）。運営Dot本体は、資料や本文を読まない・成果物を作らない。"
         head += "\n\n―― 担当への指示（ここから）――"
         done = f"""
 保存が終わったら、担当が自分で実行する（機械の検査）
@@ -3273,11 +3299,10 @@ def brief(job, d):
 「上司の確認待ち」と表示されたら、そこで手を止め、運営Dot本体へ「工程{STAGES.index(stage) + 1}：上司の確認待ち」とだけ返す。確認の記録（reviews/）は、担当が書かない。
 ―― 担当への指示（ここまで）――
 
-担当が「上司の確認待ち」を返したら、上司（運営Dot本体）が実行する
-  {me} submit --job {d} --run-id <上司の実行ID> --worker-id <担当の実行ID>
-確かめる対象が表示される。自分で開いて確かめ、reviews/{stage}.json に記入して、同じコマンドをもう一度実行する。差し戻すときは、指摘を言い換えずに担当へ渡す。
-合格したら、同じ担当に次の工程を続けさせる（続けられないときは、新しい担当を立てて next から実行させる）。""" if stage in SUPERVISED else """
-合格したら、運営Dot本体へ「下書き保存まで終わった。検品待ち」と返す。
+担当が「上司の確認待ち」を返したら、運営Dot本体は、確かめる係（担当とは別の、新しいサブエージェント）を立てて実行させる
+  {me} submit --job {d} --run-id <確かめる係の実行ID> --worker-id <担当の実行ID>
+確かめる係は、表示された対象を自分で開いて確かめ、reviews/{stage}.json に記入して、同じコマンドをもう一度実行する。差し戻しの指摘は、言い換えずに次の担当へ渡す。""" if stage in SUPERVISED else """
+合格したら、運営Dot本体へ「下書き保存まで終わった。検品待ち」と返す。運営Dot本体は、確かめる係（検品。担当とも上司とも別の、新しいサブエージェント）を立てる。
 ―― 担当への指示（ここまで）――""")
     if stage in PRODUCTION[1:]:
         done += (f"\n前の工程の成果物（根拠・本文など）に誤りを見つけたら、この工程で取りつくろわない。その工程へ戻してやり直す（合格の記録は消えない）："
@@ -3290,7 +3315,9 @@ def brief(job, d):
     body = {
         "research": f"""この工程が合格するまで、本文を書かない。
 調べる仕事（例：公式情報／検索結果の上位と下位の差・LSI・PAA／YouTube・知恵袋などの体験の声）は、道具の呼び出しを並べて同時に進めてよい。
-サブエージェントの枠が空いているときだけ、サブエージェントに分けて並列で進めてよい（枠は、ほかのサイトの記事の担当が先に使う）。
+サブエージェントの枠が空いているときだけ、サブエージェントに分けて並列で進めてよい（枠は、ほかの記事の仕事が先に使う）。
+調べたものは、読んだそばから research.json に書き足す（最後にまとめて書かない）。途中で実行が止まっても、次の担当が続きから進められる。
+公式ページのうち、読者に画面を見せたいもの（手続きの画面、料金表、条件の表）は、official に必ず入れる。撮る係が、その一覧からスクリーンショットを撮る。
 分けたときも、1つにまとめて保存し submit するのは、この工程を受け取った担当1人が行う。
 
 読むもの（この3つ）
@@ -3513,7 +3540,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += f"""
 
 画像の作り方
-  ・公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
+  ・撮る係が撮ったスクリーンショット（shots.json と images/shot-*.png）があれば、それを使う。足りない画面だけ、追加で撮る。
+  ・なければ、公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
   ・画像は1枚ごとに、画像生成AIに1回の指示で、1枚まるごと作らせる。スクリーンショット・商品写真・ロゴ・デザイン見本は、素材（参照画像）として画像生成に渡し、画像の中に作らせる。
@@ -3570,18 +3598,55 @@ HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自�
                 "\n「受け取り待ち」「未着手」のまま動かない作業票は、渡したつもりで届いていない。待たずに、担当を立て直して next から実行させる。")
 
 
-def who_next(job, d, me):
-    """途中の作業票を、次にだれが進めるか。配る人（運営Dot本体）が読む。"""
+def task_of(job, d, me):
+    """途中の作業票の、次の仕事。だれが行うか・サブエージェントの枠を使うか・受け取るコマンド。配る人（運営Dot本体）が読む。"""
     stage = job["stage"]
-    take = f'{me} next --job {d} --run-id <{"検品担当" if stage == "inspect" else "担当"}の実行ID> --model "<使ったモデル・推論レベル>"'
+    take = lambda who: f'{me} next --job {d} --run-id <{who}の実行ID> --model "<使ったモデル・推論レベル>"'
     if article_view(job, d)["status"] == "review":
-        return (f"上司（運営Dot本体）が確かめる：{me} submit --job {d} --run-id <上司の実行ID> --worker-id <担当の実行ID>"
-                f"（確かめる対象が出る。reviews/{stage}.json に記入して、もう一度実行する）")
-    if stage == "publish":
-        return f"運営Dot本体が公開する（1記事ずつ）：{me} next --job {d} --run-id <運営Dot本体の実行ID>"
-    if stage == "inspect":
-        return f"検品担当（担当とも上司とも別のサブエージェント）を、空いた枠で立てて実行させる（受け取りの記録になる）：{take}"
-    return f"この記事の担当（サブエージェント）が実行する（受け取りの記録になる）：{take}"
+        return {"kind": "review", "slot": True, "line": f"確かめる係（担当とは別の、新しいサブエージェント）が確かめる：{me} submit --job {d} --run-id <確かめる係の実行ID> --worker-id <担当の実行ID>"
+                                                         f"（確かめる対象が出る。reviews/{stage}.json に記入して、もう一度実行する）"}
+    if stage == "images" and wants_shots(job, d):
+        return {"kind": "shots", "slot": True, "line": f"撮る係（新しいサブエージェント）が、公式画面のスクリーンショットを先に撮る：{me} shots --job {d} --run-id <撮る係の実行ID>"}
+    line = {"research": f"調べる係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
+            "write": f"書く係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
+            "finish": f"書く係が実行する（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係。受け取りの記録になる）：{take('担当')}",
+            "images": f"画像の係＝運営Dot本体が、新規チャットで生成する（受け取りの記録になる）：{take('運営Dot本体')}",
+            "draft": f"WordPressの係＝新規チャットで下書き保存する（同じサイトでは1件ずつ。受け取りの記録になる）：{take('担当')}",
+            "inspect": f"確かめる係（検品。担当とも上司とも別の、新しいサブエージェント）が実行する（受け取りの記録になる）：{take('検品担当')}",
+            "publish": f"WordPressの係＝新規チャットで公開する（1記事ずつ）：{me} next --job {d} --run-id <実行ID>"}[stage]
+    return {"kind": stage, "slot": stage in SLOT_STAGES, "line": line}
+
+
+def clock_note(job, kind):
+    """いまの仕事が、受け取られてから何分たったか。時間の目安を超えたら、立て直しを促す。"""
+    events = job.get("events") or []
+    if kind == "shots":
+        run = shots_running(job)
+        taken, m = run is not None, run or 0
+    elif kind == "review":
+        wait = next((e for e in reversed(events) if e.get("kind") == "review_wait" and e.get("stage") == job["stage"]), {"at": job.get("updated_at")})
+        take = next((e for e in reversed(events) if e.get("kind") == "take" and e.get("role") == "supervisor" and e.get("stage") == job["stage"] and e.get("at", "") >= wait["at"]), None)
+        taken, m = bool(take), minutes_since((take or wait)["at"])
+    else:
+        hand = handoff(job)
+        taken, m = bool(hand["take_at"]), minutes_since(hand["take_at"] or hand["opened_at"])
+    limit = TIME_LIMIT.get(kind, 30)
+    if not taken:
+        return f"まだ受け取られていない（{m}分）" + ("。渡したつもりで届いていない。担当を立てて、上のコマンドを実行させる" if m >= 10 else "")
+    if m > limit:
+        return (f"受け取りから{m}分。目安の{limit}分を超えています：実行がまだ動いているかを確かめ、止まっていれば新しい担当を立てて、同じコマンドから続ける"
+                "（保存したファイルは残っている。動いていれば、あと1回だけ待つ）")
+    return f"受け取りから{m}分（目安{limit}分）"
+
+
+def task_lines(job, d, me):
+    t = task_of(job, d, me)
+    out = [f"    → {'［枠］' if t['slot'] else '［枠なし］'}{t['line']}", f"      {clock_note(job, t['kind'])}"]
+    if job["stage"] in ("write", "finish") and wants_shots(job, d):
+        run = shots_running(job)
+        out.append(f"    ＋ ［枠］同時に、撮る係（新しいサブエージェント）が公式画面のスクリーンショットを撮る：{me} shots --job {d} --run-id <撮る係の実行ID>"
+                   + (f"\n      {clock_note(job, 'shots')}" if run is not None else ""))
+    return t, out
 
 
 def status_line(job, d=None):
@@ -3752,9 +3817,12 @@ def submit(a):
             state, found, review = check_supervisor(job, d, stage, run_id, a.worker_id, basis)
             if state == "pending":
                 job["attempts"][stage] -= 1
-                last_event = (job.get("events") or [{}])[-1]
-                if not (last_event.get("kind") == "review_wait" and last_event.get("stage") == stage):
+                waits = [e for e in job.get("events", []) if e.get("stage") == stage and e.get("kind") in ("review_wait", "pass", "fail", "review_return")]
+                if not (waits and waits[-1]["kind"] == "review_wait"):
                     log(job, "review_wait", stage, run_id=run_id, worker_run_id=a.worker_id.strip(), line=f"上司が確かめる対象 {review['items'] + review['questions']}項目")
+                elif run_id != text_of(waits[-1].get("run_id")) and not any(e.get("kind") == "take" and e.get("role") == "supervisor" and e.get("run_id") == run_id
+                                                                          and e.get("stage") == stage and e.get("at", "") >= waits[-1]["at"] for e in job["events"]):
+                    log(job, "take", stage, run_id=run_id, role="supervisor")  # 確かめる係が受け取った
                 write_json(d / "job.json", job)
                 line = research_line({"passes": [{"stage": "research", "summary": summary, "flags": flags}]}) if stage == "research" else ""
                 print(supervisor_request(job, d, stage, review, line))
@@ -3859,7 +3927,7 @@ def cmd_status(a):
         print(f"途中の作業票：{len(found)}件。新しい記事を始める前に、上から順に進めます（やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中）。")
         for _, _, j, d in found:
             print(status_line(j, d))
-            print(f"  → {who_next(j, d, me)}")
+            print("\n".join(task_lines(j, d, me)[1]))
         print(HANDOFF_NOTE)
         print(agent_note(load_plan(Path(a.jobs_dir).expanduser().resolve())))
         return 0
@@ -3890,6 +3958,134 @@ def cmd_hold(a):
            else "保留にしました（次の起動で見直す）。本人の指示は待ちません。次の起動の today に出るので、理由が解消できれば resume、作らないと決めたら drop にします。")
           + "この記事は公開せず、次の記事へ進みます。\n" + status_line(job))
     print("\n" + write_board(d.parent))
+    return 0
+
+
+def wants_shots(job, d):
+    """この記事で、公式画面のスクリーンショットを撮る仕事が残っているか。"""
+    if job.get("assets") == "no_official" or job["stage"] not in ("write", "finish", "images") or job["state"] == "held":
+        return False
+    if isinstance(job.get("sides"), dict) and job["sides"].get("shots"):
+        return False
+    return not (job["stage"] == "images" and any((Path(d) / "images").glob("shot-*")))  # 画像の工程で、もう撮ってあるものは撮り直さない
+
+
+def shots_running(job):
+    """撮る係が受け取ってからの分。受け取っていなければ None。"""
+    take = next((e for e in reversed(job.get("events", [])) if e.get("kind") in ("side_take", "side_pass")), None)
+    return minutes_since(take["at"]) if take and take["kind"] == "side_take" else None
+
+
+def minutes_since(value):
+    try:
+        return max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(value)).total_seconds() // 60))
+    except (TypeError, ValueError):
+        return 0
+
+
+def check_shots(job, d):
+    errors, files = [], []
+    data = json_file(d / "shots.json", {})
+    if data.get("is_template") is not False:
+        return ["shots.json を記入し、is_template を false にしてください"], files
+    for shot in rows(data.get("shots")):
+        rel = text_of(shot.get("file"))
+        target = (d / rel).resolve()
+        if not (rel and d.resolve() in target.parents and target.is_file() and image_size(target)):
+            errors.append(f"{rel or '（file が空）'}：画像ファイルがありません（images/shot-01.png のように、この作業票のフォルダに保存する）")
+        elif not is_url(shot.get("source_url")):
+            errors.append(f"{rel}：source_url に、撮ったページのURLを書いてください")
+        elif len(text_of(shot.get("shows"))) < 6:
+            errors.append(f"{rel}：shows に、何の画面で、読者に何を見せるかを書いてください")
+        else:
+            w, h = image_size(target)
+            if w * h < SHOT_AREA:
+                errors.append(f"{rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮ってください")
+            elif target.stat().st_size < w * h * 0.035:
+                errors.append(f"{rel} は、ほとんどが余白です。見せたい所が大きく写るように切り出してください")
+            else:
+                files.append(rel)
+    if not files and not errors and not shortfall_ok(data.get("shortfall"), True):
+        errors.append("スクリーンショットが1枚もありません。撮れないときは、shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます（止まらない）")
+    return errors, files
+
+
+def carry_shots(d):
+    """撮る係が撮ったものを、画像の工程の記録（まだひな形のとき）へ写す。"""
+    shots, images = json_file(d / "shots.json", {}), json_file(d / "images.json", {})
+    if images.get("is_template") is not True or shots.get("is_template") is not False:
+        return
+    listed = [{"file": text_of(x.get("file")), "source_url": text_of(x.get("source_url")), "used_in": "", "shows": text_of(x.get("shows"))} for x in rows(shots.get("shots")) if text_of(x.get("file"))]
+    if listed:
+        images["screenshots"] = listed
+        if isinstance(images.get("hero"), dict):
+            images["hero"]["inputs"] = [listed[0]["file"]]
+    elif shortfall_ok(shots.get("shortfall"), True):
+        images["screenshots"], images["screenshot_shortfall"] = [], shots["shortfall"]
+    write_json(d / "images.json", images)
+
+
+def cmd_shots(a):
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    me, run = f"python3 {Path(__file__).resolve()}", a.run_id.strip()
+    if job["stage"] == "done" or job["state"] == "held":
+        print("この作業票は、完了か保留です。スクリーンショットは撮りません。")
+        return 0
+    if job.get("assets") == "no_official":
+        print("このサイトは「公式素材を使わない」設定です。スクリーンショットは撮りません。")
+        return 0
+    if not any(p["stage"] == "research" and not p.get("superseded") for p in job["passes"]):
+        sys.exit("リサーチが合格してから実行してください（撮るページは、リサーチの記録から決めます）")
+    if not run:
+        sys.exit("--run-id に、この実行を区別できるIDを指定してください")
+    if a.submit:
+        errors, files = check_shots(job, d)
+        if errors:
+            log(job, "side_fail", "shots", run_id=run, reasons=[e[:300] for e in errors[:8]])
+            write_json(d / "job.json", job)
+            print(f"✗ スクリーンショット：不合格（{len(errors)}件）")
+            for e in errors:
+                print("  - " + e)
+            return 1
+        job.setdefault("sides", {})["shots"] = {"at": now(), "run_id": run, "files": files}
+        log(job, "side_pass", "shots", run_id=run, line=f"スクリーンショット {len(files)}枚" if files else "スクリーンショットなし（理由を記録）")
+        job["updated_at"] = now()
+        write_json(d / "job.json", job)
+        carry_shots(d)
+        print(f"✓ スクリーンショット：{len(files)}枚そろいました。" if files else "✓ スクリーンショットは撮れませんでした（理由を記録）。画像の工程は、スクリーンショットなしの型で進みます。")
+        print("運営Dot本体へ「スクリーンショットを撮り終えた」とだけ返す。\n\n" + write_board(d.parent))
+        return 0
+    if not (d / "shots.json").exists():
+        write_json(d / "shots.json", {"is_template": True, "shots": [{"file": "images/shot-01.png", "source_url": "", "shows": "何の画面で、読者に何を見せるか"}],
+                                      "shortfall": {"reason": "", "tried": []}})
+    if not any(e.get("kind") == "side_take" and e.get("run_id") == run for e in job.get("events", [])):
+        log(job, "side_take", "shots", run_id=run, model=text_of(a.model)[:60])
+        write_json(d / "job.json", job)
+    res = json_file(d / "research.json", {})
+    urls = list(dict.fromkeys([text_of(o.get("url")) for o in rows(res.get("official")) if is_url(o.get("url"))]
+                              + [text_of(f.get("source_url")) for f in rows(res.get("facts")) if f.get("class") == "official" and is_url(f.get("source_url"))]))
+    print(f"""■ スクリーンショット（撮る係）　｜　キーワード：{job['keyword']}　｜　作業票：{d}
+書く係の執筆と同時に進める仕事。本文は書かない・読まない。目安は{TIME_LIMIT['shots']}分。
+
+撮るもの
+  公式ページの画面のうち、読者に見せると一目で分かるもの（答えの根拠になる画面、手続きの各画面、料金表・条件の表）。
+  リサーチで開いた公式ページ（{d}/research.json の official と facts）から選ぶ：
+""" + "\n".join("    " + u for u in urls[:10]) + ("" if urls else "    （記録に公式ページのURLがありません。research.json の answer と facts の出典から探す）") + f"""
+
+守ること
+  ・ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲で撮る（目安：横600×縦340以上）。余白だらけにしない。
+  ・アイキャッチに使う1枚（答えが一番よく分かる画面）を、必ず入れる。手順の記事は、手順の順に撮る。
+  ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
+  ・ロボット確認（CAPTCHA）が出たページは、回避しない。撮れなかったページとして記録する。
+  ・1ページに10分以上かけない。2通りの方法で撮れないページは、shortfall の tried に試した方法を書いて、次のページへ進む（止まらない）。
+
+保存するもの
+  {d}/images/shot-01.png、shot-02.png …
+  {d}/shots.json（file・source_url＝撮ったページのURL・shows＝何の画面で、読者に何を見せるか。is_template を false に）
+
+終わったら
+  {me} shots --job {d} --run-id {run} --submit""")
     return 0
 
 
@@ -4103,7 +4299,7 @@ def cmd_plan(a):
     if changed:
         write_json(base / "plan.json", plan)
     _, counts, _ = day_counts(base, plan)
-    print(f"ノルマ表（サブエージェントは同時に{plan['parallel']}つまで＝{plan['parallel']}サイトを並列｜文体見本{len(voice_samples(base))}件｜サブエージェントは {'・推論レベル '.join(agent_spec(plan))}）")
+    print(f"ノルマ表（サブエージェントの枠は{plan['parallel']}つ｜文体見本{len(voice_samples(base))}件｜サブエージェントは {'・推論レベル '.join(agent_spec(plan))}）")
     if not plan["sites"]:
         print("  まだサイトがありません。plan --floor <サイト名> --site <URL> --daily <1日の記事数> --add \"<キーワード>\" で登録します。")
     for floor in plan["sites"]:
@@ -4122,9 +4318,9 @@ def cmd_today(a):
     today, counts, jobs = day_counts(base, plan)
     planned = [c for c in counts.values() if c["planned"]]
     active = sorted(((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, d) for j, d in jobs if j["stage"] != "done" and j["state"] != "held"),
-                    key=lambda x: (x[0], x[1]))
+                    key=lambda x: (x[0], -STAGES.index(x[2]["stage"]), x[1]))  # 同じ状態なら、進んだ工程の記事を先に（終わりに近い記事から片づける）
     print(f"今日（{today[5:7]}/{today[8:]}）：{len(planned)}サイト｜1日の最低ライン 合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
-          f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜サブエージェントは同時に{limit}つまで（{limit}サイトを並列）｜時間帯を問わず、着手予定がある限り続ける")
+          f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜サブエージェントの枠は{limit}つ（空いたらすぐ次を配る）｜時間帯を問わず、着手予定がある限り続ける")
     open_troubles = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
     if open_troubles:
         print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")
@@ -4187,14 +4383,21 @@ def cmd_today(a):
     for c in planned:
         if not conns.get(c["floor"]):
             print(f"\n注意：{c['floor']} は接続の一覧が未登録です。どの接続で下書き保存・画像・公開をするかを、connect で登録します（rules/access-keys.md の6節）。")
+    demand = backlog = 0
     if active:
-        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順。記事ごとに担当のサブエージェントを立て、並列で進める。順番に1本ずつ進めない）")
+        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順で、進んだ工程が先）"
+              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。［枠なし］の仕事は、枠と関係なく、すぐ進める。")
         for _, _, j, d in active:
+            t, lines = task_lines(j, d, me)
+            demand += t["slot"] + sum(1 for x in lines if x.startswith("    ＋ ［枠］"))
+            backlog += not t["slot"]
             print("  " + status_line(j, d))
-            print(f"    → {who_next(j, d, me)}")
+            print("\n".join(lines))
         print(HANDOFF_NOTE)
-    # サブエージェントの枠を使うのは、公開の手前までの記事。公開は運営Dot本体が行うので、枠に数えない
-    slots, picks = max(0, limit - sum(1 for _, _, j, _ in active if j["stage"] != "publish")), []
+    # 枠を使うのは、調べる・書く・撮る・確かめる仕事。画像・下書き保存・公開は新規チャットで行うので、枠に数えない。
+    # ただし、その待ちがたまっているときは、新しい記事を始めない（作りかけを増やさない）
+    jam = backlog >= max(3, limit)
+    slots, picks = (0 if jam else max(0, limit - demand)), []
     for c in planned:
         c["had"] = len(c["waiting"])  # 配る前の、着手予定の件数
         if c["floor"] in suspect or c["floor"] in nocat:
@@ -4217,12 +4420,13 @@ def cmd_today(a):
             if slots and c["room"] and c["waiting"]:
                 hand_out(c)
     if picks:
-        print(f"\n2. 新しく始める記事（{len(picks)}件。start を実行したら、記事ごとに担当のサブエージェントを立てて、同時に渡す）")
+        print(f"\n2. 新しく始める記事（{len(picks)}件。start を実行したら、記事ごとに調べる係（新しいサブエージェント）を立てて、同時に渡す）")
         for c, kw in picks:
             site = f" --site {c['site']}" if c["site"] else ""
             print(f"  {c['floor']}：{me} start --jobs-dir {base} --floor \"{c['floor']}\"{site} --keyword \"{kw}\" --publish-mode {c['publish_mode']} --assets {c['assets']}" + (f" --body-size {c['body_size']}" if c["body_size"] else ""))
     elif any(c["room"] and c["waiting"] for c in planned):
-        print("\n2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら（検品に合格して公開待ちになった・保留にした）、ほかの担当を待たずに、もう一度 today を実行します。")
+        print(f"\n2. 画像・下書き保存・公開の待ちが{backlog}件たまっています。新しい記事は始めず、先にその仕事（［枠なし］）を進めます。" if jam else
+              "\n2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら（仕事が1つ終わった・保留にした）、ほかの担当を待たずに、もう一度 today を実行します。")
     short = [c for c in planned if c["left_today"] and not c["waiting"]]
     for c in planned:
         if len(c["waiting"]) < max(1, c["daily"]):
@@ -4338,7 +4542,7 @@ def main(argv=None):
     s = sub.add_parser("doctor")
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--floor", required=True)
-    s.add_argument("--confirm", choices=list(SETUP_ITEMS), default=None, help="実際に1回行って確かめた項目を記録する")
+    s.add_argument("--confirm", choices=list(SETUP_ITEMS) + list(SETUP_OPTIONAL), default=None, help="実際に1回行って確かめた項目を記録する")
     s.add_argument("--note", default="", help="--confirm のとき：何をして、どうなったか")
     s.set_defaults(fn=cmd_doctor)
     s = sub.add_parser("reconcile")
@@ -4364,6 +4568,12 @@ def main(argv=None):
     s.add_argument("--from", dest="source", required=True, help="backup で作った写しのZIP")
     s.add_argument("--force", action="store_true", help="いまの保存先のほうが新しくても、写しの内容で上書きする")
     s.set_defaults(fn=cmd_restore)
+    s = sub.add_parser("shots")
+    s.add_argument("--job", required=True)
+    s.add_argument("--run-id", required=True)
+    s.add_argument("--model", default="")
+    s.add_argument("--submit", action="store_true", help="撮ったスクリーンショットを検査する")
+    s.set_defaults(fn=cmd_shots)
     s = sub.add_parser("back")
     s.add_argument("--job", required=True)
     s.add_argument("--to", required=True, choices=PRODUCTION, help="戻る先の工程（いまの工程より前）")
