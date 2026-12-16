@@ -2339,6 +2339,17 @@ class RecoverWithoutFolderTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run(["adopt", "--jobs-dir", self.base, "--floor", "floor-1", "--keyword", "ハホニコ 解約", "--url", self.link, "--reason", "作業票の保存先が古い状態へ戻った"])
 
+    def test_recorded_article_can_be_remade_from_research_on_the_same_post(self):
+        run(["adopt", "--jobs-dir", self.base, "--floor", "floor-1", "--keyword", "ハホニコ 解約", "--url", self.link, "--reason", "作業票の保存先が古い状態へ戻った"])
+        code, out = run(["start", "--jobs-dir", self.base, "--floor", "floor-1", "--site", "https://example.com", "--keyword", "ハホニコ 解約", "--redo", "--reuse-research"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("前回のリサーチは今の基準を満たしていないため、引き継げません", out)   # 調査の記録は戻っていない
+        self.assertIn(f"前回の記事は、公開だけを確かめて記録したものです（{self.link}）", out)
+        self.assertIn("投稿IDは、この公開URLの投稿を接続先で探して確かめます", out)
+        self.assertIn("リサーチからやり直し、下書き保存では前回と同じ投稿", out)
+        redo = [j for j, _ in aj.all_jobs(Path(self.base)) if j.get("redo_of")]
+        self.assertEqual([(j["stage"], j["assets"]) for j in redo], [("research", "official_ok")])
+
     def test_publish_made_outside_the_job_can_be_accepted_only_with_a_concrete_reason(self):
         with self.assertRaises(SystemExit):
             run(["reconcile", "--jobs-dir", self.base, "--floor", "floor-1", "--accept", "問題なし"])

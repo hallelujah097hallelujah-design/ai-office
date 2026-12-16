@@ -1616,7 +1616,7 @@ def cmd_adopt(a):
             key = hashlib.sha1((a.floor + "\n" + a.keyword.strip()).encode()).hexdigest()[:8]
             d = base / f"{datetime.now(timezone.utc):%Y%m%d}-{re.sub(r'[^A-Za-z0-9_-]', '-', a.floor)[:24]}-{key}"
             job = {"schema_version": 1, "job_id": d.name, "floor_id": a.floor, "site_url": site, "keyword": a.keyword.strip(), "review_level": "standard", "supervision": "off",
-                   "publish_mode": "publish", "assets": "official", "stage": "research", "state": "working", "created_at": now(), "updated_at": now(), "attempts": {s: 0 for s in STAGES}, "passes": []}
+                   "publish_mode": "publish", "assets": "official_ok", "stage": "research", "state": "working", "created_at": now(), "updated_at": now(), "attempts": {s: 0 for s in STAGES}, "passes": []}
             created = True
     if job["stage"] == "done":
         sys.exit("この作業票は、すでに完了しています")
