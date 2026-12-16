@@ -13,7 +13,7 @@
   "permissions": [],
   "protected_urls": [],
   "source_rules_version": null,
-  "image": {"hero": [1200, 630], "body": [1080, 1350], "every_h2": true, "brand_status": "unselected", "brand_approval_ref": null, "official_assets_ref": null},
+  "image": {"hero": [1200, 630], "body": [1200, 630], "every_h2": true, "brand_status": "unselected", "brand_approval_ref": null, "official_assets_ref": null},
   "wordpress": {"permalink": "post_name", "new_slug": "lowercase-alphanumeric-10-to-20-no-date", "theme_ref": null, "existing_slug_changes": false},
   "schedules": {"daily_id": null, "weekly_id": null, "monthly_id": null},
   "maintenance_enabled": true,

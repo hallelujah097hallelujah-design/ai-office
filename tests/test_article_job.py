@@ -33,7 +33,7 @@ ARTICLE = """<!-- wp:paragraph -->
 <p>※2026年12月11日時点の情報です。</p>
 <!-- /wp:paragraph -->
 <!-- wp:list -->
-<ul class="wp-block-list"><li><a href="#price">価格は69,800円</a></li><li><a href="#faq">保証は3年</a></li><li><a href="https://kenon.example.org/shop">公式ショップを開く</a></li></ul>
+<ul class="wp-block-list has-border -border01"><li><a href="#price">価格は69,800円</a></li><li><a href="#faq">保証は3年</a></li><li><a href="https://kenon.example.org/shop" target="_blank" rel="noopener">公式ショップを開く</a></li></ul>
 <!-- /wp:list -->
 <!-- wp:heading -->
 <h2 class="wp-block-heading" id="price">ケノンの価格は公式ショップで69,800円</h2>
@@ -45,6 +45,9 @@ MARK1
 <!-- wp:table -->
 <figure class="wp-block-table"><table><thead><tr><th>状況</th><th>やること</th></tr></thead><tbody><tr><th scope="row">保証を重視する人</th><td>公式ショップで買う</td></tr></tbody></table></figure>
 <!-- /wp:table -->
+<!-- wp:list {"className":"has-border -border01"} -->
+<ul class="wp-block-list has-border -border01"><li><strong>価格は69,800円</strong></li><li>保証は3年</li></ul>
+<!-- /wp:list -->
 <!-- wp:heading -->
 <h2 class="wp-block-heading" id="faq">よくある質問</h2>
 <!-- /wp:heading -->
@@ -67,7 +70,7 @@ FINISHED = (ARTICLE.replace("MARK1", "<!-- 画像：GPT依頼 No.2｜挿絵｜�
             .replace("価格は69,800円です", "価格は<strong>69,800円</strong>です").replace("一番お得です", "<strong>一番お得</strong>です").replace("保証が3年付きます", "<strong>保証が3年</strong>付きます"))
 IMG = '<!-- wp:image -->\n<figure class="wp-block-image"><img src="https://example.com/wp-content/uploads/{0}.png" alt="ケノンの{0}"/></figure>\n<!-- /wp:image -->'
 FINAL = ARTICLE.replace("MARK1", IMG.format("価格")).replace("MARK2", IMG.format("保証"))
-REQUESTS = "# 画像依頼リスト：ケノン\n\n## No.1 アイキャッチ（1200×630）\n- 依頼文：ケノンのアイキャッチ\n- 素材：https://example.com/official\n\n## No.2 挿絵（1080×1350）\n- 依頼文：ケノンの価格\n- 素材：https://example.com/official\n\n## No.3 挿絵（1080×1350）\n- 依頼文：ケノンの保証\n- 素材：https://example.com/official\n"
+REQUESTS = "# 画像依頼リスト：ケノン\n\n## No.1 アイキャッチ（1200×630）\n- 依頼文：ケノンのアイキャッチ\n- 素材：https://example.com/official\n\n## No.2 挿絵（1200×630）\n- 依頼文：ケノンの価格\n- 素材：https://example.com/official\n\n## No.3 挿絵（1200×630）\n- 依頼文：ケノンの保証\n- 素材：https://example.com/official\n"
 
 
 def noisy_png(width, height):
@@ -202,8 +205,8 @@ class Job:
 
     def do_images(self):
         self.put("images/hero.png", png(1200, 630, 1))
-        self.put("images/h2-01.png", png(1080, 1350, 2))
-        self.put("images/h2-02.png", png(1080, 1350, 3))
+        self.put("images/h2-01.png", png(1200, 630, 2))
+        self.put("images/h2-02.png", png(1200, 630, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
         self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
                                  "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
@@ -353,7 +356,7 @@ class ArticleJobTests(unittest.TestCase):
         j.put("images/h2-02.png", png(1080, 1080, 3))
         self.assertIn("寸法が1080×1080です", j.submit()[1])
         j.do_images()
-        j.put("images/h2-02.png", png(1080, 1350, 2))
+        j.put("images/h2-02.png", png(1200, 630, 2))
         self.assertIn("と同じ画像です", j.submit()[1])
         j.do_images()
         self.assertEqual(j.submit()[0], 0)
@@ -732,7 +735,7 @@ class ArticleJobTests(unittest.TestCase):
         j.through("images")
         self.assertIn("すべてのH2に1枚ずつ（1200×675）", run(["next", "--job", str(j.dir)])[1])
         j.do_images()
-        self.assertIn("寸法が1080×1350です。1200×675で作ってください", j.submit()[1])
+        self.assertIn("寸法が1200×630です。1200×675で作ってください", j.submit()[1])
         j.put("images/h2-01.png", png(1200, 675, 2))
         j.put("images/h2-02.png", png(1200, 675, 3))
         data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
@@ -1428,7 +1431,7 @@ class ArticleJobTests(unittest.TestCase):
         j = Job(self)
         j.through("write")
         brief = run(["next", "--job", str(j.dir)])[1]
-        for text in ("読者の状況に答える：リサーチの situations", "状況別の早見表（状況｜やること｜期限・費用）", "検索上位が評価されている点（research.json の serp_diff）"):
+        for text in ("読者の状況に答える：リサーチの situations", "状況別の早見（状況ごとに、やること・期限・費用が分かる箇条書きか表）", "検索上位が評価されている点（research.json の serp_diff）"):
             self.assertIn(text, brief)
         j.do_write()
         j.put("meta.json", dict(META, coverage=[c for c in META["coverage"] if c["q"] != SIT_Q[0]]))
@@ -1438,10 +1441,17 @@ class ArticleJobTests(unittest.TestCase):
         j.put("meta.json", dict(META, coverage=[dict(c, skip_reason="この記事では扱わない", heading="", quote="") if c["q"] == SIT_Q[0] else c for c in META["coverage"]]))
         self.assertEqual(j.submit()[0], 1)  # 読者の状況は、理由を書いても省けない
         j.put("meta.json", META)
-        j.put("article.html", re.sub(r"<!-- wp:table -->.*?<!-- /wp:table -->\n", "", DRAFT, flags=re.S))
+        no_table = re.sub(r"<!-- wp:table -->.*?<!-- /wp:table -->\n", "", DRAFT, flags=re.S)
+        j.put("article.html", re.sub(r"<!-- wp:list.*?<!-- /wp:list -->\n", "", no_table, flags=re.S))
         code, out = j.submit()
         self.assertEqual(code, 1)
-        self.assertIn("状況別の早見表がありません", out)
+        self.assertIn("状況別の早見がありません", out)
+        # 表は、見やすくなるときだけ使う。箇条書きで状況ごとの答えが分かれば足りる
+        k = Job(self)
+        k.through("write")
+        k.do_write()
+        k.put("article.html", no_table)
+        self.assertNotIn("状況別の早見がありません", k.submit()[1])
         j.put("article.html", DRAFT)
         self.assertEqual(j.submit()[0], 0)
         for name in ("finish", "images", "draft"):
@@ -2485,7 +2495,7 @@ class AssetSettingAndImageWeightTests(unittest.TestCase):
         j = Job(self)
         j.through("images")
         j.do_images()
-        heavy = noisy_png(1080, 1350)
+        heavy = noisy_png(1200, 630)
         self.assertGreater(len(heavy), aj.IMAGE_MAX_BYTES)
         j.put("images/h2-01.png", heavy)
         code, out = j.submit()
@@ -2902,3 +2912,80 @@ class ImageMethodTests(unittest.TestCase):
         k = Job(self)
         k.through("images")
         self.assertIn("できた画像のロゴを公式のロゴと見比べる", run(["next", "--job", str(k.dir)])[1])
+
+
+class DecorationTests(unittest.TestCase):
+    """装飾の決まり：強調は3つだけ、リストは線で囲う、1つのH2に強調と囲み、外部リンクは新しいタブ、段落の途中で改行しない。"""
+
+    JOB = {"site_url": "https://example.com", "floor_id": "floor-1", "keyword": "ケノン 口コミ"}
+    BOXED = '<ul class="wp-block-list has-border -border01"><li><strong>価格は69,800円</strong></li><li>保証は3年</li></ul>'
+
+    def test_emphasis_is_bold_or_red_bold_or_yellow_marker_bold(self):
+        self.assertEqual(aj.decor_check(self.JOB, FINISHED), [])
+        red = '<span class="swl-inline-color" style="color:#e60033">69,800円</span>'
+        thin = aj.decor_check(self.JOB, FINISHED.replace("<strong>69,800円</strong>", red))
+        self.assertTrue(any("太字になっていない所が1か所あります（「69,800円…」）" in e for e in thin), thin)
+        for good in ("<strong>" + red + "</strong>", red.replace("69,800円", "<strong>69,800円</strong>"),
+                     '<span class="swl-marker mark_yellow"><strong>69,800円</strong></span>', '<strong><span class="swl-marker mark_yellow">69,800円</span></strong>'):
+            self.assertEqual(aj.decor_check(self.JOB, FINISHED.replace("<strong>69,800円</strong>", good)), [], good)
+        other = aj.decor_check(self.JOB, FINISHED.replace("<strong>69,800円</strong>", '<strong><span class="swl-marker mark_blue">69,800円</span></strong>')
+                               .replace("<strong>一番お得</strong>", '<strong><span style="color:#0066cc">一番お得</span></strong>'))
+        self.assertTrue(any("黄色以外のマーカー1か所、赤以外の色文字1か所" in e for e in other), other)
+
+    def test_lists_are_boxed_and_each_h2_has_emphasis_and_a_box(self):
+        self.assertIn(self.BOXED, FINISHED)
+        bare = aj.decor_check(self.JOB, FINISHED.replace(self.BOXED, self.BOXED.replace(" has-border -border01", "")))
+        self.assertTrue(any("線で囲っていないリストが1個あります（リストは全部で2個）" in e for e in bare), bare)
+        self.assertTrue(any(e.startswith("H2「ケノンの価格は公式ショップで") and "」：囲みがありません" in e for e in bare), bare)
+        wrapped = '<div class="wp-block-group has-border-color" style="border-color:#cccccc;border-width:1px">' + self.BOXED.replace(" has-border -border01", "") + "</div>"
+        self.assertEqual(aj.decor_check(self.JOB, FINISHED.replace(self.BOXED, wrapped)), [])
+        flat = FINISHED.replace("<strong>69,800円</strong>", "69,800円").replace("<li><strong>価格は69,800円</strong></li>", "<li>価格は69,800円</li>")
+        self.assertTrue(any(e.startswith("H2「ケノンの価格は公式ショップで") and "」：文字の強調がありません" in e for e in aj.decor_check(self.JOB, flat)))
+
+    def test_external_links_open_in_a_new_tab_and_sentences_are_not_broken(self):
+        same = aj.decor_check(self.JOB, FINISHED.replace(' target="_blank" rel="noopener"', ""))
+        self.assertTrue(any("外部サイトへのリンク1本が、同じタブで開く設定です" in e for e in same), same)
+        self.assertIn("<p>ケノンの価格は公式ショップで69,800円です。</p>", FINISHED)
+        br = aj.decor_check(self.JOB, FINISHED.replace("<p>ケノンの価格は公式ショップで69,800円です。</p>", "<p>ケノンの価格は公式ショップで<br>69,800円です。</p>"))
+        self.assertTrue(any("段落の途中の改行（br）が1か所あります" in e for e in br), br)
+
+    def test_finish_stage_stops_an_article_that_breaks_the_decoration_rules(self):
+        j = Job(self)
+        j.through("finish")
+        j.do_finish()
+        j.put("article_finished.html", FINISHED.replace(self.BOXED, self.BOXED.replace(" has-border -border01", "")))
+        code, out = j.submit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("線で囲っていないリストが1個あります", out)
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("太字、赤文字＋太字、黄色マーカー＋太字の3つだけ", "注意事項は、背景が薄い黄色の囲みに入れる", "無理には使わない", "読者役のアイコンを左、教える案内役のアイコンを右"):
+            self.assertIn(text, brief)
+
+    def test_body_pictures_use_the_same_size_as_the_eyecatch(self):
+        self.assertEqual((aj.HERO_SIZE, aj.BODY_SIZE), ((1200, 630), (1200, 630)))
+        j = Job(self)
+        j.through("images")
+        self.assertIn("すべてのH2に1枚ずつ（1200×630）", run(["next", "--job", str(j.dir)])[1])
+
+    def test_reader_balloon_is_left_and_guide_balloon_is_right_on_the_public_page(self):
+        job = {"talk": {"reader": "ミナ", "guide": "コウ先生"}}
+        page = '<div class="c-balloon -bln-{}"></div><div class="c-balloon -bln-{}"></div>'
+        self.assertEqual(aj.balloon_sides(job, page.format("left", "right") * 2), [])
+        self.assertTrue(aj.balloon_sides(job, page.format("right", "left")))
+        self.assertEqual(aj.balloon_sides({}, page.format("right", "left")), [])
+
+
+class WritingManualTests(unittest.TestCase):
+    """ライティングマニュアル：調べて分かったことは言い切る。具体性・断定・比較・強調・根拠を確かめる。"""
+
+    def test_vague_endings_are_counted_and_the_writer_is_told_the_five_points(self):
+        firm = "".join(f"<p>ケノンの価格は公式ショップで69,800円です。保証は3年付くので、長く使う人ほど公式ショップが向いています（{i}）。</p>" for i in range(9))
+        self.assertFalse([e for e in aj.prose_check("<h2>a</h2>" + firm, ["ケノン"])[0] if "あいまいな言い方" in e])
+        soft = firm.replace("69,800円です。", "69,800円だと思います。", 3)
+        errors = aj.prose_check("<h2>a</h2>" + soft, ["ケノン"])[0]
+        self.assertTrue(any("あいまいな言い方が3文あります" in e and "言い切れない理由を同じ段落に書きます" in e for e in errors), errors)
+        j = Job(self)
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for text in ("具体性…", "断定……", "比較……", "強調……", "根拠……", "家族や親しい友人に説明するつもりで書く", "していない体験は書かない"):
+            self.assertIn(text, brief)

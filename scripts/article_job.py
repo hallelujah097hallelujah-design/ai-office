@@ -52,12 +52,13 @@ import subprocess
 import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16i"
+BUILD = "2026-12-16j"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -76,7 +77,7 @@ HOW = {
 # 前の工程の成果物（入力）。入力が変わったのに出力が同じままなら、反映漏れとして止める。
 INPUTS = {"finish": ("article.html", "article_finished.html"), "draft": ("article_finished.html", "article_final.html")}
 MIN = {"serp": 8, "competitors": {"pinpoint": 5, "roundup": 8}, "official": 1, "listed": 40, "deep": 5, "facts": 5}
-HERO_SIZE, BODY_SIZE = (1200, 630), (1080, 1350)
+HERO_SIZE, BODY_SIZE = (1200, 630), (1200, 630)   # 本文の画像も、アイキャッチと同じ寸法・比率（本人の指示）
 SHOT_AREA = 200_000  # スクリーンショットの最小の広さ（横×縦）。1行だけの切り抜きを通さない
 # リサーチにだけ使い、本文には引用もリンクもしないページ
 REVIEW_LINK = re.compile(r"review\.rakuten\.co\.jp|amazon\.co\.jp/[^\"'\s>]*(?:product-reviews|customer-reviews)|shopping\.yahoo\.co\.jp/[^\"'\s>]*(?:store_rating|review)"
@@ -115,6 +116,7 @@ PROSE = {"single": 0.45, "push": 0.10, "long": 0.28, "name_first": 0.25, "same_s
 DEFER = re.compile(r"(聞い|聞き|問い合わせ|お問い合わせ|相談し|ご相談)(て|ておき|てみ)?(ましょう|ください)|(聞く|問い合わせる|相談する)のが(先|確実|早い|安心|無難)")
 # 調べきれなかったことを、そのまま本文に書いた文
 HEDGE = re.compile(r"(確認|判断|断定)(は)?できません。")
+SOFT = re.compile(r"(と|だと|かと)思います|思われます|だそうです|みたいです|かもしれません|でしょう[。か]|おそらく|たぶん|検討してみるのも")
 MEMO = re.compile(r"本記事の根拠|根拠に含めて|だけでは判断できません|本記事では[^。]{0,24}(確認|検証)(できて|して)いません")
 
 
@@ -173,6 +175,11 @@ def prose_check(html, names, kind=""):
     if len(defer) > max(2, PROSE["defer"] * len(sents)):
         errors.append(f"読者に任せる文が多すぎます：「聞きましょう」「相談しましょう」「問い合わせてください」が{len(defer)}文（基準：2文、または全体の5%まで）。"
                       f"公式に書いてあることは記事で言い切り、問い合わせを勧めるのは公式に書かれていないことだけにして、何を聞けばよいかを具体的に書いてください。例：{show(defer)}")
+    soft = [x for x in sents if SOFT.search(x)]
+    stats["soft"] = len(soft)
+    if len(soft) > 2:
+        errors.append(f"あいまいな言い方が{len(soft)}文あります（〜と思います／〜だそうです／〜かもしれません／〜でしょう）。読者は、自分で決められなくて調べています。調べて分かったことは「〜です」と言い切ってください。"
+                      f"調べても言い切れない所だけ残し、言い切れない理由を同じ段落に書きます。例：{show(soft)}")
     if memo or len(hedge) > 1:
         errors.append(f"調べきれなかったことを本文に書いています（{len(hedge)}か所）。「確認できません」「判断できません」で終えず、公式に書かれていないなら「公式には書かれていません」と言い切り、"
                       f"読者が次に取る行動を書いてください。調査の限界や根拠の範囲は、本文ではなく作業票の不足欄に書きます。例：{show(hedge)}")
@@ -461,6 +468,124 @@ def intro_check(html, meta=None, decorated=False):
         errors.append("導入文が文章だけです。どんな人にどんな答えかを、囲み・箇条書き・表のどれかにして、自分はどれに当てはまるかが、流し読みでも目に入る形にしてください")
     if decorated and not DECORATION.search(intro):
         errors.append("導入文の結論に、装飾がありません。一番知りたい答えの一文を、赤太字か黄色マーカーで目立たせてください")
+    return errors
+
+
+BOX_LINE = re.compile(r"has-border|-border0\d|cap_box|swell-block-capbox|is-style-(border|kakko|big_kakko|dent_box|emboss_box|stitch)", re.I)
+BORDER_STYLE = re.compile(r"border(?!-radius)(-[a-z]+)*\s*:", re.I)
+NOT_BODY = re.compile(r"swell-block-faq|swell-block-balloon|c-balloon|p-toc|swell-block-step|faq_", re.I)
+VOID_TAGS = {"br", "img", "hr", "input", "meta", "link", "source", "wbr", "col", "area", "base", "embed", "param", "track"}
+
+
+def text_color(tag, cls, style):
+    """文字の色。赤なら red、赤以外の色なら other、色なし・判定できないときは空。"""
+    if tag not in ("span", "mark", "font"):
+        return ""
+    m = re.search(r"(?<![-\w])color\s*:\s*([^;\"']+)", style or "", flags=re.I)
+    if m:
+        value = m.group(1).strip().lower()
+        hexa = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6})", value)
+        if hexa:
+            h = hexa.group(1)
+            h = "".join(c * 2 for c in h) if len(h) == 3 else h
+            r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+            if max(r, g, b) - min(r, g, b) < 50:
+                return ""                    # 黒・灰色は、色の強調に数えない
+            return "red" if r >= 170 and g <= 110 and b <= 130 else "other"
+        return "red" if "deep01" in value or value == "red" else ""
+    if re.search(r"has-(swl-deep-01|vivid-red|red)-color", cls or ""):
+        return "red"
+    if re.search(r"has-swl-deep-0[2-4]-color|has-(vivid-cyan-blue|vivid-green-cyan|luminous-vivid-orange|vivid-purple)-color", cls or ""):
+        return "other"
+    return ""
+
+
+class DecorCount(HTMLParser):
+    """装飾の使い方を数える（リストの囲み、強調の組み合わせ、囲みの数、外部リンクの開き方、段落の途中の改行）。"""
+
+    def __init__(self, host=""):
+        super().__init__(convert_charrefs=True)
+        self.host, self.stack, self.thin = host, [], []
+        self.lists = self.unboxed = self.breaks = self.boxes = self.emph = self.other_marker = self.other_color = self.same_tab = 0
+
+    def outside(self):
+        return any(NOT_BODY.search(x["cls"]) or x["tag"] in ("table", "dl") for x in self.stack)
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        cls, style = a.get("class", ""), a.get("style", "")
+        if tag == "br":
+            self.breaks += any(x["tag"] == "p" for x in self.stack) and not self.outside()
+            return
+        if tag in VOID_TAGS:
+            return
+        lined = bool(BOX_LINE.search(cls) or BORDER_STYLE.search(style))
+        if tag in ("ul", "ol") and not self.outside() and not any(x["tag"] in ("ul", "ol") for x in self.stack):
+            self.lists += 1
+            self.unboxed += not (lined or any(x["lined"] for x in self.stack))
+        if lined or (tag in ("div", "p") and re.search(r"has-background|is-style-", cls)):
+            self.boxes += 1
+        if tag in ("strong", "b"):
+            self.emph += 1
+            for x in self.stack:
+                x["bold"] = True
+        mark = tag == "mark" or bool(re.search(r"swl-marker|\bmark_\w+", cls))
+        color = text_color(tag, cls, style)
+        self.emph += bool(mark or color)
+        self.other_marker += bool(re.search(r"\bmark_(orange|green|blue|pink|red)", cls))
+        self.other_color += color == "other"
+        if tag == "a":
+            href, target = a.get("href", ""), a.get("target", "")
+            there = re.sub(r"^www\.", "", host_of(href)) if re.match(r"https?://", href) else ""
+            self.same_tab += bool(there and self.host and there != self.host and target != "_blank")
+        self.stack.append({"tag": tag, "cls": cls, "lined": lined, "bold": False, "need": bool(mark or color), "text": ""})
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i]["tag"] == tag:
+                node = self.stack[i]
+                del self.stack[i:]
+                if node["need"] and not node["bold"] and not any(x["tag"] in ("strong", "b") for x in self.stack):
+                    self.thin.append(node["text"].strip()[:12])
+                return
+
+    def handle_data(self, data):
+        for x in self.stack:
+            if x["need"] and len(x["text"]) < 12:
+                x["text"] += data
+
+
+def decor_count(html, host=""):
+    c = DecorCount(host)
+    c.feed(html)
+    c.close()
+    return c
+
+
+def decor_check(job, html):
+    """装飾の決まり。文字の強調は、太字・赤文字＋太字・黄色マーカー＋太字の3つ。リストは線で囲う。1つのH2に強調と囲みを1つ以上。外部リンクは新しいタブ。段落の途中で改行しない。"""
+    errors = []
+    host = re.sub(r"^www\.", "", re.sub(r":\d+$", "", host_of(job.get("site_url"))))
+    whole = decor_count(html, host)
+    plain = re.sub(r"<!-- wp:loos/faq.*?<!-- /wp:loos/faq -->", "", TALK_BLOCK.sub("", html), flags=re.S)
+    body = decor_count(plain, host)
+    if whole.thin:
+        errors.append(f"赤い文字・黄色マーカーが太字になっていない所が{len(whole.thin)}か所あります（{'／'.join('「' + t + '…」' for t in whole.thin[:3])}）。"
+                      "文字の強調は、太字、赤文字＋太字、黄色マーカー＋太字の3つだけを使います")
+    if whole.other_marker or whole.other_color:
+        errors.append(f"決めた色以外の装飾があります（黄色以外のマーカー{whole.other_marker}か所、赤以外の色文字{whole.other_color}か所）。文字の強調は、太字、赤文字＋太字、黄色マーカー＋太字の3つだけを使います")
+    if body.unboxed:
+        errors.append(f"線で囲っていないリストが{body.unboxed}個あります（リストは全部で{body.lists}個）。箇条書き・番号つきリストは、枠線のある囲み（テーマのボックスや、枠線を付けたグループ）で囲ってください")
+    if body.breaks:
+        errors.append(f"段落の途中の改行（br）が{body.breaks}か所あります。文は途中で改行せず、話の区切りで段落を分けてください")
+    if whole.same_tab:
+        errors.append(f"外部サイトへのリンク{whole.same_tab}本が、同じタブで開く設定です。公式サイトや引用元など外部へのリンクは、新しいタブで開く設定（target=\"_blank\"）にしてください")
+    for text, inner in main_sections(plain):
+        sec = decor_count(inner, host)
+        lack = [name for name, n in (("文字の強調", sec.emph), ("囲み", sec.boxes)) if not n]
+        if lack:
+            errors.append(f"H2「{text[:18]}」：{'と'.join(lack)}がありません。1つのH2の中に、文字の強調（太字・赤文字＋太字・黄色マーカー＋太字）と、"
+                          "囲み（リストを線で囲う、注意事項を薄い黄色の囲みに入れる、など）を、1つ以上ずつ入れてください")
     return errors
 
 
@@ -1394,6 +1519,14 @@ def public_match(article, page):
             "permit_left": "aio-permit:" in page}
 
 
+def balloon_sides(job, page):
+    """会話の吹き出しの向き。質問する読者役は左、教える案内役は右。テーマが出力した向きを、公開ページで確かめる。"""
+    sides = re.findall(r"c-balloon\s+-bln-(left|right)", page)
+    if isinstance(job.get("talk"), dict) and sides and any(side != ("left", "right")[i % 2] for i, side in enumerate(sides)):
+        return ["会話の吹き出しの向きが決まりと違います。質問する読者役のアイコンは左、教える案内役のアイコンは右にしてください"]
+    return []
+
+
 def verify_public(job, d, pub, errors, flags):
     """公開できたかを、担当の申告ではなく、公開ページそのもので確かめる。作業票が開けないときは、担当が保存した公開ページ（published.html）を照合する。"""
     url, article = pub["url"], read_text(d / "article_final.html")
@@ -1411,6 +1544,7 @@ def verify_public(job, d, pub, errors, flags):
         if re.sub(r"^https?://", "", url).rstrip("/") not in page:
             errors.append("published.html の中に、この記事のURLが見当たりません。別のページを保存していないか確かめ、公開URLのページを保存し直してください")
             return {}
+    errors.extend(balloon_sides(job, page))
     m = public_match(article, page)
     if m["permit_left"]:
         errors.append("公開ページの本文に、許可証の1行（aio-permit）が残っています。関所の入っていないサイトでは、許可証を本文に足しません。本文から取り除いてください")
@@ -2294,8 +2428,8 @@ def check_write(job, d, run_id=None):
             errors += name_and_official_check(html, names, job["keyword"], meta, official_urls)
             flags += noted
             starts = [m.start() for m in re.finditer(r"<h2\b", html, flags=re.I)]
-            if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
-                errors.append("状況別の早見表がありません。導入文か最初のH2の中に、読者の状況ごとに「やること・期限・費用」がひと目で分かる表を置いてください"
+            if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b|<ul\b|<ol\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
+                errors.append("状況別の早見がありません。導入文か最初のH2の中に、読者の状況ごとに「やること・期限・費用」がひと目で分かる箇条書きか表を置いてください"
                               "（自分はどれに当てはまるかを、読者がすぐ見つけられるようにするため）")
             if REVIEW_WORDS.search(text):
                 errors.append("通販サイトのレビューを、出どころが分かる形で本文に書いています（「購入確認済み」「〇〇のレビュー」など）。レビューはリサーチにだけ使い、分かったことは出どころを書かずに事実として書きます")
@@ -2362,7 +2496,7 @@ def check_finish(job, d, run_id=None):
         errors.append("article_finished.html（装飾済みの本文）がありません")
     else:
         html = fin.read_text(encoding="utf-8", errors="replace")
-        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html) + decor_check(job, html)
         args = ["--file", str(fin), "--names", ",".join(names + job["keyword"].split()[:1])] + (["--requests", str(req)] if req.is_file() else [])
         run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
         if len(DECORATION.findall(html)) < 3:
@@ -2501,7 +2635,7 @@ def check_draft(job, d, run_id=None):
         for needle, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("GPT依頼", "画像依頼の目印"), ("画像候補", "画像候補の目印"), ("装飾候補", "装飾候補の目印")):
             if needle in html:
                 errors.append(f"{label}が本文に残っています。確認済みのものへ置き換えるか、削除してください")
-        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html) + decor_check(job, html)
         heads, imgs = len(pictured_h2(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
@@ -2736,6 +2870,8 @@ def review_plan(job, d, stage, basis):
                 claim=f"本文：{text_of(n['quote'])[:60]}。上司がこの公式ページを開いて探す。書かれていたら found を true にして差し戻す", opened=None, found=None, seen="")
         questions = [
             {"id": "lead", "q": "導入文（最初のH2より前）をながめて、(1) 結論 (2) どんな人にどんな答えか (3) 最後に公式サイトへのリンク、が読み込まなくても目に入るか。読者の悩みに寄り添う一言があるか。文章を読み込まないと答えが分からない導入文は差し戻す", "answer": None, "quote": ""},
+            {"id": "concrete", "q": "「高い」「安い」「お得」「簡単」「ややこしい」のような言葉だけで済ませず、金額・日数・回数・比べる相手を書いているか。おすすめや注意に理由（なぜ）が書かれているか。"
+                                             "読み終えて「なぜ？」「結局どうすればいい？」が残る段落はないか（残るなら差し戻す）", "answer": None, "note": ""},
             {"id": "original", "q": "検索上位の記事の言い換えだけになっていないか（上位記事にない情報が、導入文か見出しの近くの目立つ位置で使われているか）", "answer": None, "note": ""},
             {"id": "prose", "q": "声に出して読むつもりで最後まで通読し、人が書いた文章として自然か（1文ごとのぶつ切り、同じ言い回しの繰り返し、毎回商品名で始まる段落がなく、段落の中で話がつながっている。"
                                  + ("文体見本と読み比べる：" + "、".join(voice_samples(d.parent)[:3]) if voice_samples(d.parent) else "説明書の箇条書きを読み上げたような文章は差し戻す") + "）", "answer": None, "note": ""},
@@ -2763,7 +2899,7 @@ def review_plan(job, d, stage, basis):
             add("画像の計画", h2=h, quote="", match=None)
         questions = [
             {"id": "unchanged", "q": "結論・数値・CTAの位置が、執筆の成果物（article.html）から変わっていないか", "answer": None, "note": ""},
-            {"id": "decoration", "q": "装飾が赤太字・太字・黄色マーカーまでで、大事な所だけに付いているか", "answer": None, "note": ""}]
+            {"id": "decoration", "q": "文字の強調が、太字・赤文字＋太字・黄色マーカー＋太字までで、大事な所だけに付いているか。リストが線で囲まれ、注意事項が薄い黄色の囲みに入っているか。表が、表のほうが見やすい所だけに使われているか", "answer": None, "note": ""}]
     elif stage == "images":
         data = load("images.json")
         if isinstance(data.get("hero"), dict):
@@ -3245,9 +3381,19 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     ⑤公式サイト（申し込み・購入・手続き・アプリのダウンロードのページ。広告リンクがあればそのリンク）へのテキストリンクを、導入文の一番最後に置く。読者は、迷いが消えたら公式サイトへ進みたい。
     手順・使い方の記事は、公式の説明画面のスクリーンショットを導入文にも置く（撮れたとき）。
     ページ内リンクを使う：H2・H3に英数字の id（アンカー）を付け、導入文の「この記事でわかること」から各見出しへ2本以上、本文の途中やまとめから関係する見出しへ2本以上つなぐ。
+    文章の書き方（書き終えてから、次の5つを確かめる）：
+      具体性…「高い」「安い」「お得」「ややこしい」「詳細」のような言葉だけで済ませず、金額・日数・回数・手順の名前で書く。数字を出せば、「高い」と書かなくても伝わる。
+      断定……調べて分かったことは「〜です」と言い切る。「〜と思います」「〜だそうです」「〜かもしれません」「〜でしょう」は使わない。調べても言い切れない所だけ、言い切れない理由と一緒に書く。
+      比較……比べる相手と数字を並べる（Aは200円、Bは100円）。
+      強調……大事な注意は、守らないとどうなるかまで書く。
+      根拠……おすすめや注意には「なぜなら」を添える。読者が「なぜ？」と思う所に、先回りして答える。
+    家族や親しい友人に説明するつもりで書く。専門用語は言い換えるか、すぐ説明する。「こういう人はこれ」とはっきり示し、判断を読者に丸投げしない（「参考にしてください」「検討してみるのもよい」で終えない）。
+    書き終えたら、声に出して読むつもりで読み返す。1文が長くて息が続かない所、同じ語尾が続く所、読んで「なぜ？」「結局どうすればいい？」が残る所を直す。
+    していない体験は書かない。体験で強調したいときは、調べて見つけた実際の利用者の声として書く。
     出典や画像の説明は、記事の一番最後にまとめて書く。アイキャッチのすぐ下、画像のすぐ下、見出しの下、本文の途中には置かない（読者が知りたいのは答えで、出典ではない）。
   ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
-    導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
+    導入文か最初のH2の中に、状況別の早見（状況ごとに、やること・期限・費用が分かる箇条書きか表）を置く。「人によります」「場合によります」で終わらせない。
+    表は、比べる項目が2つ以上あって、表のほうが見やすく伝わるときに使う（商品や料金の説明、条件の比較）。無理には使わない。
   ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。
   ・見出しに結論を入れる：H2とH3は、質問や話題のままにせず、答えを入れる（「解約はいつまで？」→「解約は次回お届け予定日の10日前まで」、「解約方法」→「解約方法は電話のみ。受付は平日10〜18時」）。
     目次だけを読んでも、検索した人が答えを得られるようにする。よくある質問は、見出しではなくFAQブロックで作る。
@@ -3280,7 +3426,13 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += """
 
 装飾で守ること
-  ・読み飛ばしても大事な所が分かるように、結論・数字・期限・注意点へ、太字・赤太字・黄色マーカーを使う（使うのはこの3種類だけ。1つの段落に付けすぎない）。
+  ・文字の強調は、太字、赤文字＋太字、黄色マーカー＋太字の3つだけを使う（赤文字や黄色マーカーは、必ず太字と一緒に）。結論・数字・期限・注意点に付け、1つの段落に付けすぎない。
+  ・箇条書きと番号つきリストは、線で囲う（枠線のある囲みに入れる）。注意事項は、背景が薄い黄色の囲みに入れる。
+    囲みは、テーマのボックスか、グループのブロックで作る（線の囲み＝枠線1〜2pxの灰色。注意事項＝背景色を薄い黄色に。例：#fff9db）。
+  ・1つのH2の中に、文字の強調と囲みを1つ以上ずつ入れる。
+  ・表は、表のほうが見やすく伝わるときに使う（商品や料金の説明、条件の比較）。無理には使わない。
+  ・外部サイト（公式サイト、引用元）へのリンクは、新しいタブで開く設定にする。文は途中で改行せず、話の区切りで段落を分ける。
+  ・吹き出しは、質問する読者役のアイコンを左、教える案内役のアイコンを右にする。
   ・手順を説明する見出しには、公式の画面のスクリーンショットを置く計画を、画像依頼リストに入れる。"""
     if stage == "images":
         samples = style_samples(d.parent, job["floor_id"])
