@@ -296,16 +296,16 @@ CREDIT_LEAD = re.compile(r"(アイキャッチ|出典|画像の出典|写真の�
 
 
 def layout_check(html):
-    """本文の並びを確かめる。最初の段落は結論。よくある質問は、まとめの前に自分のH2で置く。"""
+    """本文の並びを確かめる。出典は記事の一番最後。よくある質問は、まとめの前に自分のH2で置く。"""
     errors = []
     body = TALK_BLOCK.sub("", html)
-    plain = re.sub(r"<figure\b.*?</figure>", "", body, flags=re.S | re.I)
-    first = re.search(r"<p\b[^>]*>(.*?)</p>", plain, flags=re.S | re.I)
-    lead = strip_tags(first.group(1)).strip() if first else ""
-    if CREDIT_LEAD.match(lead):
-        errors.append(f"本文の最初の段落が、画像の出典や注記になっています（{lead[:24]}…）。最初の段落は、検索した人への答え（結論）にしてください。"
-                      "説明文を個別に設定できないサイトでは、本文の先頭がそのまま検索結果の説明文に出ます。"
-                      "画像の出典は、その画像のすぐ下の1行（キャプション）に書き、アイキャッチの出典は記事の最後に小さな1行で書きます")
+    blocks = [(m.start(), m.group(1).lower(), strip_tags(m.group(2)).strip()) for m in re.finditer(r"<(p|figcaption)\b[^>]*>(.*?)</\1>", body, flags=re.S | re.I)]
+    prose = [pos for pos, tag, text in blocks if tag == "p" and len(text) >= 20 and not CREDIT_LEAD.match(text)]
+    early = [text for pos, tag, text in blocks if CREDIT_LEAD.match(text) and prose and pos < prose[-1]]
+    if early:
+        errors.append(f"出典や画像の説明が、本文の途中に{len(early)}か所あります（{early[0][:24]}…）。出典は、記事の一番最後にまとめて書いてください。"
+                      "アイキャッチのすぐ下、画像のすぐ下、見出しの下には置きません。読者が知りたいのは答えで、出典ではありません。"
+                      "説明文を個別に設定できないサイトでは、本文の先頭がそのまま検索結果の説明文にも出ます")
     faq = FAQ_BLOCK.search(body)
     heads = [(strip_tags(m.group(1)).strip(), m.start()) for m in re.finditer(r"<h2\b[^>]*>(.*?)</h2>", body, flags=re.S | re.I)]
     if faq and heads:
@@ -3121,7 +3121,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
     その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
-    本文の最初の段落を、画像の出典や注記にしない（本文の先頭は、検索結果の説明文にそのまま出ることがある）。
+    出典や画像の説明は、記事の一番最後にまとめて書く。アイキャッチのすぐ下、画像のすぐ下、見出しの下、本文の途中には置かない（読者が知りたいのは答え。本文の先頭は、検索結果の説明文にそのまま出ることもある）。
   ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
     導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
   ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。

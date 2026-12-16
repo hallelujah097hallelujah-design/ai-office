@@ -2710,15 +2710,17 @@ class LayoutTests(unittest.TestCase):
     FAQ = ('<!-- wp:loos/faq --><dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt>'
            '<dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div></dl><!-- /wp:loos/faq -->')
 
-    def test_first_paragraph_is_the_answer_not_an_image_credit(self):
+    def test_credits_go_to_the_very_end_of_the_article(self):
         credit = '<p class="has-small-font-size">アイキャッチ：出典：山崎実業公式ショッピングガイド「在庫について」</p>'
-        lead = "<p>山崎実業 towerの再入荷通知は、再入荷予定がある商品の公式商品ページから利用できます。</p><h2>通知は商品ページから使える</h2><p>本文です。</p>"
+        lead = "<p>山崎実業 towerの再入荷通知は、再入荷予定がある商品の公式商品ページから利用できます。</p><h2>通知は商品ページから使える</h2><p>本文です。通知は取り置きではありません。</p>"
         errors = aj.layout_check(credit + lead)
-        self.assertTrue(any("本文の最初の段落が、画像の出典や注記になっています" in e and "記事の最後に小さな1行" in e for e in errors), errors)
+        self.assertTrue(any("出典や画像の説明が、本文の途中に1か所あります" in e and "記事の一番最後にまとめて" in e for e in errors), errors)
         self.assertTrue(aj.layout_check("<p>出典：セブン‐イレブン公式「使い方ガイド」。写真・挿絵はイメージです。</p>" + lead))
-        # 図のすぐ下のキャプションと、記事の最後の1行は、出典を書く場所
+        # 画像のすぐ下のキャプションにも置かない
         caption = '<figure class="wp-block-image"><img src="a.webp" alt="山崎実業 towerの通知ボタン"/><figcaption>出典：山崎実業公式「在庫について」</figcaption></figure>'
-        self.assertEqual(aj.layout_check(caption + lead + credit), [])
+        self.assertTrue(aj.layout_check(lead.replace("<p>本文です。", caption + "<p>本文です。")))
+        # 記事の一番最後にまとめてあれば通る
+        self.assertEqual(aj.layout_check(lead + credit + "<p class=\"has-small-font-size\">出典：山崎実業公式ストア「折り畳み シリコーン アイロンマット タワー」</p>"), [])
 
     def test_faq_sits_under_its_own_h2_before_the_summary_and_needs_no_picture(self):
         top = "<p>ケノンの解約は次回お届けの10日前までです。</p><h2>解約は10日前まで</h2><p>本文です。</p>"
@@ -2738,4 +2740,4 @@ class LayoutTests(unittest.TestCase):
         j.put("article.html", '<!-- wp:paragraph -->\n<p class="has-small-font-size">出典：ケノン公式ショップ／説明用の画面例。写真・挿絵はイメージです。</p>\n<!-- /wp:paragraph -->\n' + DRAFT)
         code, out = j.submit()
         self.assertEqual(code, 1, out)
-        self.assertIn("本文の最初の段落が、画像の出典や注記になっています", out)
+        self.assertIn("出典や画像の説明が、本文の途中に1か所あります", out)
