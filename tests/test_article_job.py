@@ -43,15 +43,18 @@ MARK1
 <figure class="wp-block-table"><table><thead><tr><th>状況</th><th>やること</th></tr></thead><tbody><tr><th scope="row">保証を重視する人</th><td>公式ショップで買う</td></tr></tbody></table></figure>
 <!-- /wp:table -->
 <!-- wp:heading -->
+<h2 class="wp-block-heading">よくある質問</h2>
+<!-- /wp:heading -->
+<!-- wp:loos/faq -->
+<dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt><dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンはどこで買うのが安いですか</dt><dd class="faq_a"><p>ケノンは公式ショップが安いです。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div></dl>
+<!-- /wp:loos/faq -->
+<!-- wp:heading -->
 <h2 class="wp-block-heading">まとめ</h2>
 <!-- /wp:heading -->
 MARK2
 <!-- wp:paragraph -->
 <p>ケノンは公式ショップで買うと保証が3年付きます。</p>
 <!-- /wp:paragraph -->
-<!-- wp:loos/faq -->
-<dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt><dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンはどこで買うのが安いですか</dt><dd class="faq_a"><p>ケノンは公式ショップが安いです。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div></dl>
-<!-- /wp:loos/faq -->
 """
 DRAFT = ARTICLE.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->").replace("MARK2", "<!-- 画像候補：図解｜ケノンの保証 -->")
 FINISHED = (ARTICLE.replace("MARK1", "<!-- 画像：GPT依頼 No.2｜挿絵｜ケノンの価格 -->").replace("MARK2", "<!-- 画像：GPT依頼 No.3｜挿絵｜ケノンの保証 -->")
@@ -116,7 +119,7 @@ META = {"is_template": False, "title": "ケノンの口コミは本当？買う�
         "strong_claims": [], "spinoffs": [], "coverage": [{"q": q, "heading": "ケノンの価格は公式ショップで69,800円", "quote": "ケノンの価格は公式ショップで69,800円です。"} for q in QUESTIONS + PAA + aj.required_topics("ケノン 口コミ") + COND_Q + SIT_Q]}
 WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "status": "draft", "featured_media": 55, "categories": ["美容家電"], "slug": "kenon-kuchikomi",
       "internal_links_shortfall": "関連する記事がまだないサイト",
-      "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 2}}
+      "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 3}}
 SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ"}]
 
 
@@ -2699,3 +2702,40 @@ class BackupTests(unittest.TestCase):
             run(["restore", "--jobs-dir", str(base), "--from", str(evil)])
         self.assertIn("保存先の外へ書き出す名前があります", str(stop.exception))
         self.assertFalse((base.parent / "escape.txt").exists())
+
+
+class LayoutTests(unittest.TestCase):
+    """本文の並び：最初の段落は結論。よくある質問は、まとめの前に自分のH2で置く。"""
+
+    FAQ = ('<!-- wp:loos/faq --><dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt>'
+           '<dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div></dl><!-- /wp:loos/faq -->')
+
+    def test_first_paragraph_is_the_answer_not_an_image_credit(self):
+        credit = '<p class="has-small-font-size">アイキャッチ：出典：山崎実業公式ショッピングガイド「在庫について」</p>'
+        lead = "<p>山崎実業 towerの再入荷通知は、再入荷予定がある商品の公式商品ページから利用できます。</p><h2>通知は商品ページから使える</h2><p>本文です。</p>"
+        errors = aj.layout_check(credit + lead)
+        self.assertTrue(any("本文の最初の段落が、画像の出典や注記になっています" in e and "記事の最後に小さな1行" in e for e in errors), errors)
+        self.assertTrue(aj.layout_check("<p>出典：セブン‐イレブン公式「使い方ガイド」。写真・挿絵はイメージです。</p>" + lead))
+        # 図のすぐ下のキャプションと、記事の最後の1行は、出典を書く場所
+        caption = '<figure class="wp-block-image"><img src="a.webp" alt="山崎実業 towerの通知ボタン"/><figcaption>出典：山崎実業公式「在庫について」</figcaption></figure>'
+        self.assertEqual(aj.layout_check(caption + lead + credit), [])
+
+    def test_faq_sits_under_its_own_h2_before_the_summary_and_needs_no_picture(self):
+        top = "<p>ケノンの解約は次回お届けの10日前までです。</p><h2>解約は10日前まで</h2><p>本文です。</p>"
+        under_summary = top + "<h2>まとめ</h2><p>ケノンの解約は10日前までに電話で行います。</p><p>よくある質問</p>" + self.FAQ
+        errors = aj.layout_check(under_summary)
+        self.assertTrue(any("よくある質問のブロックが、H2「まとめ」の下にあります" in e and "まとめは、記事の最後のH2にします" in e for e in errors), errors)
+        after_summary = top + "<h2>まとめ</h2><p>ケノンの解約は10日前までです。</p><h2>よくある質問</h2>" + self.FAQ
+        self.assertTrue(aj.layout_check(after_summary))
+        good = top + "<h2>よくある質問</h2>" + self.FAQ + "<h2>まとめ</h2><p>ケノンの解約は10日前までに電話で行います。</p>"
+        self.assertEqual(aj.layout_check(good), [])
+        self.assertEqual(aj.pictured_h2(good), ["解約は10日前まで", "まとめ"])     # よくある質問のH2には画像を作らない
+
+    def test_writing_stage_stops_an_article_that_opens_with_a_credit_line(self):
+        j = Job(self)
+        j.through("write")
+        j.do_write()
+        j.put("article.html", '<!-- wp:paragraph -->\n<p class="has-small-font-size">出典：ケノン公式ショップ／説明用の画面例。写真・挿絵はイメージです。</p>\n<!-- /wp:paragraph -->\n' + DRAFT)
+        code, out = j.submit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("本文の最初の段落が、画像の出典や注記になっています", out)

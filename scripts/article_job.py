@@ -57,7 +57,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16d"
+BUILD = "2026-12-16e"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -290,6 +290,32 @@ def structure_check(html, meta=None):
     if long:
         errors.append(f"本文が800字を超えるのにH3で区切っていないH2が{len(long)}個あります（{'、'.join(f'{t[:16]}：{c}字' for t, c in long[:3])}）。話題の切れ目でH3を2つ以上入れてください")
     return errors, flags, {"h2": len(h2s), "h3": sum(h3 for _, h3, _ in sections)}
+
+
+CREDIT_LEAD = re.compile(r"(アイキャッチ|出典|画像の出典|写真の出典|図解の根拠|編集図解)")
+
+
+def layout_check(html):
+    """本文の並びを確かめる。最初の段落は結論。よくある質問は、まとめの前に自分のH2で置く。"""
+    errors = []
+    body = TALK_BLOCK.sub("", html)
+    plain = re.sub(r"<figure\b.*?</figure>", "", body, flags=re.S | re.I)
+    first = re.search(r"<p\b[^>]*>(.*?)</p>", plain, flags=re.S | re.I)
+    lead = strip_tags(first.group(1)).strip() if first else ""
+    if CREDIT_LEAD.match(lead):
+        errors.append(f"本文の最初の段落が、画像の出典や注記になっています（{lead[:24]}…）。最初の段落は、検索した人への答え（結論）にしてください。"
+                      "説明文を個別に設定できないサイトでは、本文の先頭がそのまま検索結果の説明文に出ます。"
+                      "画像の出典は、その画像のすぐ下の1行（キャプション）に書き、アイキャッチの出典は記事の最後に小さな1行で書きます")
+    faq = FAQ_BLOCK.search(body)
+    heads = [(strip_tags(m.group(1)).strip(), m.start()) for m in re.finditer(r"<h2\b[^>]*>(.*?)</h2>", body, flags=re.S | re.I)]
+    if faq and heads:
+        above = [t for t, pos in heads if pos < faq.start()]
+        owner = above[-1] if above else ""
+        closing = [pos for t, pos in heads if t.startswith("まとめ")]
+        if not re.fullmatch(r"(よくある質問|FAQ|Q&A|Q＆A)", owner, flags=re.I) or (closing and closing[0] < faq.start()):
+            errors.append(f"よくある質問のブロックが、{'H2「' + owner[:20] + '」の下' if owner else '最初のH2より前'}にあります。"
+                          "まとめの前に H2「よくある質問」（この文字だけ）を置き、その下にFAQブロックを入れてください。まとめは、記事の最後のH2にします")
+    return errors
 
 
 def voice_samples(base):
@@ -540,6 +566,14 @@ def strip_tags(html):
 
 def h2_list(html):
     return [strip_tags(m) for m in re.findall(r"<h2\b[^>]*>(.*?)</h2>", html, flags=re.S | re.I)]
+
+
+FAQ_HEAD = re.compile(r"\s*(よくある質問|FAQ|Q&A|Q＆A)\s*", re.I)
+
+
+def pictured_h2(html):
+    """画像を置くH2。よくある質問の入れ物のH2には、画像を作らない。"""
+    return [h for h in h2_list(html) if not FAQ_HEAD.fullmatch(h)]
 
 
 def image_size(path):
@@ -2166,7 +2200,7 @@ def check_write(job, d, run_id=None):
                 kind = ""
             errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
             found, noted, _ = structure_check(html, meta)
-            errors += found + heading_answers(html)
+            errors += found + heading_answers(html) + layout_check(html)
             official_urls = {text_of(o.get("url")).split("#")[0].rstrip("/") for o in research_rows(d, "official") if is_url(o.get("url"))}
             errors += name_and_official_check(html, names, job["keyword"], meta, official_urls)
             flags += noted
@@ -2239,6 +2273,7 @@ def check_finish(job, d, run_id=None):
         errors.append("article_finished.html（装飾済みの本文）がありません")
     else:
         html = fin.read_text(encoding="utf-8", errors="replace")
+        errors += layout_check(html)
         args = ["--file", str(fin), "--names", ",".join(names + job["keyword"].split()[:1])] + (["--requests", str(req)] if req.is_file() else [])
         run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
         if len(DECORATION.findall(html)) < 3:
@@ -2255,7 +2290,7 @@ def check_images(job, d, run_id=None):
     errors, flags, files = [], [], ["images.json"]
     data = read_json(d / "images.json", errors, "画像の一覧")
     fin = d / "article_finished.html"
-    heads = h2_list(fin.read_text(encoding="utf-8", errors="replace")) if fin.is_file() else []
+    heads = pictured_h2(fin.read_text(encoding="utf-8", errors="replace")) if fin.is_file() else []
     if data is None:
         return errors, flags, {}, files
     exception = len(text_of(data.get("size_exception"))) >= 10
@@ -2357,7 +2392,8 @@ def check_draft(job, d, run_id=None):
         for needle, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("GPT依頼", "画像依頼の目印"), ("画像候補", "画像候補の目印"), ("装飾候補", "装飾候補の目印")):
             if needle in html:
                 errors.append(f"{label}が本文に残っています。確認済みのものへ置き換えるか、削除してください")
-        heads, imgs = len(h2_list(html)), len(re.findall(r"<img\b", html, flags=re.I))
+        errors += layout_check(html)
+        heads, imgs = len(pictured_h2(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
         if isinstance(job.get("talk"), dict):
@@ -3002,7 +3038,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   {ROOT}/rules/image-production.md の3〜6節
 
 作るもの
-  アイキャッチ1枚（{HERO_SIZE[0]}×{HERO_SIZE[1]}）と、すべてのH2に1枚ずつ（{BODY_SIZE[0]}×{BODY_SIZE[1]}）。見出しごとに別の画像にする。
+  アイキャッチ1枚（{HERO_SIZE[0]}×{HERO_SIZE[1]}）と、すべてのH2に1枚ずつ（{BODY_SIZE[0]}×{BODY_SIZE[1]}）。見出しごとに別の画像にする。H2「よくある質問」には画像を作らない。
   画像には正式名称を入れ、文字で埋めない。作った画像は実際に開いて、文字の崩れと本文との一致を確かめる。
 
 保存するもの（{d}/）
@@ -3085,6 +3121,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
     その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
+    本文の最初の段落を、画像の出典や注記にしない（本文の先頭は、検索結果の説明文にそのまま出ることがある）。
   ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
     導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
   ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。
@@ -3102,6 +3139,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・楽天・Amazon・Yahoo!ショッピングのレビューは、本文に引用もリンクもしない。出どころ（動画のコメント、質問サイト等）を本文に書かない。
   ・LSIの語と、検索の目的に合うPAAの質問に、本文で答える。目的と違う質問は答えず、coverage の skip_reason に理由を書く（上司が、外してよい質問かを確かめる）。答えた見出しと、答えになっている本文の一文を coverage に、触れない語は理由を lsi_skip に書く。
     目的に合うPAAの質問は「よくある質問」として、テーマのFAQブロックで3問以上入れる（足りない分は読者の疑問から選ぶ。導入文と同じ内容の1問だけにしない）。
+    置く場所は、まとめの前。H2「よくある質問」（この文字だけ）を置き、その下に入れる。まとめを記事の最後のH2にする。
   ・公式の案内（日付の例、締め切り、金額）は、そのまま伝える。記事の側で計算し直して、公式と違うことを書かない。食い違って見えるときは、公式の例を紹介したうえで、安全な側の行動を1つだけ示す。
   ・解約や申し込みの記事では、電話や問い合わせで伝えること・用意するもの（会員情報など）と、聞かれること（理由を聞かれるか、引き止めがあるか）を書く。
   ・meta.json の coverage にある【必須】の話題（このキーワードの種類で、検索する人が必ず知りたがること）を、H2かH3の見出しにして答える（小さな話題は、関係するH2の下のH3にまとめる）。
