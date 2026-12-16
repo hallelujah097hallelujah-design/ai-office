@@ -54,7 +54,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-15e"
+BUILD = "2026-12-16a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -80,6 +80,7 @@ REVIEW_LINK = re.compile(r"review\.rakuten\.co\.jp|amazon\.co\.jp/[^\"'\s>]*(?:p
                          r"|://[^\"'\s>/]+/(?:[^\"'\s>]*/)?reviews?/", re.I)
 REVIEW_WORDS = re.compile(r"購入確認済み|購入者レビュー|ショップレビュー|(?:楽天|Amazon|アマゾン|Yahoo!?ショッピング)の(?:レビュー|口コミ)")
 NO_CATEGORY = ("", "未分類", "uncategorized")
+IMAGE_MAX_BYTES = 400 * 1024   # 記事に置く画像1枚の上限
 FAQ_BLOCK = re.compile(r"wp:loos/faq|swell-block-faq|FAQPage|faq-block", re.I)
 DECORATION = re.compile(r"<strong\b|swl-marker|mark_yellow|has-inline-color|<mark\b", re.I)
 STEPS = re.compile(r"手順|方法|流れ|やり方|使い方|申し込み|手続き")
@@ -729,6 +730,12 @@ def board_data(base):
     for name, q in quota.items():  # ノルマ表にあって、まだ記事を始めていないサイトも並べる
         floor = floors.setdefault(name, {"floor_id": name, "site_url": q["site"] if URL.match(q["site"]) else "", "articles": []})
         floor["today"] = {"daily": q["daily"], "done": q["done_today"], "open": q["open"], "waiting": len(q["waiting"]), "done_total": q["done_total"], "planned": q["planned"]}
+    sites = load_plan(base)["sites"]
+    for name, floor in floors.items():
+        conf = sites.get(name) if isinstance(sites.get(name), dict) else {}
+        if conf.get("assets") == "no_official":
+            floor["assets_note"] = ("このサイトは「公式素材を使わない」設定です。画像は図解だけになり、公式ページのスクリーンショット・商品写真・ロゴは入りません。"
+                                    + (f"設定した理由：{text_of(conf.get('assets_reason'))}" if text_of(conf.get("assets_reason")) else "設定した理由の記録がありません。本人の指示でなければ、plan --assets official_ok で戻します"))
     for floor in floors.values():
         # 終わった記事は増え続けるので、今日より前に完了したものは1行にまとめる（サイトが20〜30あっても開ける軽さを保つ）
         old = [a for a in floor["articles"] if a["status"] == "done" and jst_day(a["updated_at"]) != today]
@@ -912,7 +919,8 @@ def board_html(data):
                        + "".join(f'<p class="arc">{esc(when(a["updated_at"]))}　{esc(a["keyword"])}　{esc(a["label"])}　{esc(a["reason"])}</p>' for a in f["dropped"]) + "</details>") + archive
         empty = "" if f["articles"] or f["archive_total"] or f.get("dropped_total") else '<p class="note">まだ記事を始めていません</p>'
         floors += (f'<section class="floor" id="f{i}"><div class="floorhead"><h2>{esc(f["floor_id"])}</h2>'
-                   f'<span class="sub">{quota}進行中{active}・保留{c["held"]}{"・見送り" + str(c["dropped"]) if c.get("dropped") else ""}・完了{c["done"]}{left}</span></div>{site}{empty}'
+                   f'<span class="sub">{quota}進行中{active}・保留{c["held"]}{"・見送り" + str(c["dropped"]) if c.get("dropped") else ""}・完了{c["done"]}{left}</span></div>{site}'
+                   + (f'<p class="note">{esc(f["assets_note"])}</p>' if f.get("assets_note") else "") + f'{empty}'
                    + "".join(card(a) for a in f["articles"]) + archive + "</section>")
         met = q.get("planned") and q["daily"] and q["done"] >= q["daily"]
         overview += (f'<tr><td><a href="#f{i}">{esc(f["floor_id"])}</a></td>'
@@ -1227,6 +1235,10 @@ def verify_public(job, d, pub, errors, flags):
     if m["h2"] + m["sample"] == 0 or m["h2_found"] * 5 < m["h2"] * 4 or m["sample_found"] * 5 < m["sample"] * 3:
         errors.append(f"公開ページの中身が、検品した本文（article_final.html）と合いません（見出し {m['h2_found']}/{m['h2']}、本文の抜き取り {m['sample_found']}/{m['sample']}）。"
                       "別の記事のURLを書いていないか、保存した内容が違っていないか、古いキャッシュが残っていないかを確かめてください")
+    want = loose(text_of(json_file(d / "meta.json", {}).get("description")))[:24]
+    got = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)', page or "", flags=re.I)
+    if want and got and want not in loose(html_lib.unescape(got.group(1))):
+        flags.append("検索結果に出る説明文が、書いた説明文（meta.json の description）になっていません。本文の冒頭が自動で使われています。テーマやプラグインの説明文の欄へ入れる方法を確かめます")
     return {"public_check": how, "public_h2": f"{m['h2_found']}/{m['h2']}"}
 
 
@@ -2110,6 +2122,9 @@ def check_images(job, d, run_id=None):
             errors.append(f"{label}：寸法が{size[0]}×{size[1]}です。{expected[0]}×{expected[1]}で作ってください（本人が別の寸法を指定している場合は size_exception に出典を書く）")
         if len(text_of(item.get("alt"))) < 5:
             errors.append(f"{label}：alt（画像の説明）を書いてください")
+        if path.stat().st_size > IMAGE_MAX_BYTES:
+            errors.append(f"{label}：ファイルが{path.stat().st_size // 1024}KBあります。記事に置く画像は1枚{IMAGE_MAX_BYTES // 1024}KBまでにします（スマホで読み込みが遅くなるため）。"
+                          "寸法はそのままで、WebPかJPEGで保存し直してください")
 
     one(data.get("hero"), "アイキャッチ", HERO_SIZE)
     body = rows(data.get("body"))
@@ -3399,6 +3414,14 @@ def cmd_plan(a):
                 (style_dir(base, a.floor) / src.name).write_bytes(src.read_bytes())
             else:
                 print(f"見本に登録できません（PNG・JPEG・WebPの画像ファイルを指定してください）：{src}")
+        if a.assets == "no_official" and site.get("assets") != "no_official" and len(text_of(a.assets_reason).strip()) < 10:
+            sys.exit("「公式素材を使わない」設定にすると、画像は図解だけになり、公式ページのスクリーンショット・商品写真・ロゴが入りません。"
+                     "本人がそのサイトについて「公式素材を使わない」と指示したときだけ設定します。--assets-reason に、本人の指示の文面をそのまま書いてください。"
+                     "利用条件を確かめられない、という理由では設定しません（公式素材は、本人が使用を許可済みです）")
+        if a.assets == "no_official":
+            site["assets_reason"] = text_of(a.assets_reason).strip()[:200] or site.get("assets_reason", "")
+        elif a.assets == "official_ok":
+            site.pop("assets_reason", None)
         for key, value in (("site", a.site), ("daily", a.daily), ("publish_mode", a.publish_mode), ("assets", a.assets), ("body_size", a.body_size), ("pace", a.pace)):
             if value not in (None, ""):
                 site[key] = value
@@ -3415,7 +3438,7 @@ def cmd_plan(a):
         print("  まだサイトがありません。plan --floor <サイト名> --site <URL> --daily <1日の記事数> --add \"<キーワード>\" で登録します。")
     for floor in plan["sites"]:
         c = counts[floor]
-        print(f"  {floor}｜{'1日' + str(c['daily']) + '記事まで' if c['pace'] == 'daily' else '1日' + str(c['daily']) + '記事以上（着手予定がある限り続ける）'}｜{'下書きまで' if c['publish_mode'] == 'draft_only' else '公開まで'}｜公式素材を{'使わない' if c['assets'] == 'no_official' else '使う（本人が許可済み）'}"
+        print(f"  {floor}｜{'1日' + str(c['daily']) + '記事まで' if c['pace'] == 'daily' else '1日' + str(c['daily']) + '記事以上（着手予定がある限り続ける）'}｜{'下書きまで' if c['publish_mode'] == 'draft_only' else '公開まで'}｜公式素材を{'使わない（画像は図解だけ。スクリーンショット・写真・ロゴなし）' if c['assets'] == 'no_official' else '使う（本人が許可済み）'}"
               f"｜キーワード残り{len(c['waiting'])}件｜デザイン見本{len(style_samples(base, floor))}枚｜{c['site']}")
     print("\n" + write_board(base))
     return 0
@@ -3593,6 +3616,7 @@ def main(argv=None):
     s.add_argument("--daily", type=int, default=None, help="1日に作る記事数")
     s.add_argument("--publish-mode", choices=["auto", "draft_only"], default=None)
     s.add_argument("--assets", choices=["official_ok", "no_official"], default=None)
+    s.add_argument("--assets-reason", default="", help="--assets no_official のとき：本人の指示の文面")
     s.add_argument("--add", action="append", help="キーワードを足す（何回でも指定できる）")
     s.add_argument("--hints-file", default="", help="キーワードごとのLSI・PAAを書いたJSON（{\"キーワード\": {\"lsi\": [], \"paa\": [], \"source\": \"ラッコキーワード\"}}）")
     s.add_argument("--voice-add", action="append", help="本人が読みやすいと選んだ記事の本文（テキストかHTMLのファイル）を、文体見本として登録する（全サイト共通）")

@@ -591,8 +591,8 @@ class ArticleJobTests(unittest.TestCase):
         self.assertIn("ノルマ表がありません", run(["today", "--jobs-dir", jobs])[1])
         run(["plan", "--jobs-dir", jobs, "--floor", "サイトA", "--site", "https://a.example.com", "--daily", "3", "--add", "A1", "--add", "A2", "--add", "A3", "--add", "A4"])
         run(["plan", "--jobs-dir", jobs, "--floor", "サイトB", "--site", "https://b.example.com", "--daily", "2", "--publish-mode", "draft_only", "--add", "B1"])
-        code, out = run(["plan", "--jobs-dir", jobs, "--floor", "サイトC", "--daily", "1", "--assets", "no_official", "--add", "C1", "--add", "C1", "--parallel", "4"])
-        for text in ("同時に進める記事は4件まで", "サイトA｜1日3記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事以上（着手予定がある限り続ける）｜下書きまで", "サイトC｜1日1記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使わない｜キーワード残り1件"):
+        code, out = run(["plan", "--jobs-dir", jobs, "--floor", "サイトC", "--daily", "1", "--assets", "no_official", "--assets-reason", "本人の指示「このサイトは公式の写真とロゴを使わないで」", "--add", "C1", "--add", "C1", "--parallel", "4"])
+        for text in ("同時に進める記事は4件まで", "サイトA｜1日3記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使う（本人が許可済み）｜キーワード残り4件", "サイトB｜1日2記事以上（着手予定がある限り続ける）｜下書きまで", "サイトC｜1日1記事以上（着手予定がある限り続ける）｜公開まで｜公式素材を使わない（画像は図解だけ。スクリーンショット・写真・ロゴなし）｜キーワード残り1件"):
             self.assertIn(text, out)
         code, out = run(["today", "--jobs-dir", jobs])
         self.assertIn("3サイト｜1日の最低ライン 合計6記事｜完了0・進行中0・着手予定6｜同時に進めるのは4件まで｜時間帯を問わず、着手予定がある限り続ける", out)
@@ -2432,3 +2432,50 @@ class CategoryTests(unittest.TestCase):
         self.site.calls.clear()
         run(["today", "--jobs-dir", self.base])
         self.assertEqual([u for u in self.site.calls if "categories" in u], [])
+
+
+class AssetSettingAndImageWeightTests(unittest.TestCase):
+    """「公式素材を使わない」設定は本人の指示がないとできない。記事に置く画像には重さの上限がある。"""
+
+    def test_no_official_needs_the_owners_instruction_and_is_shown_on_the_board(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = tmp.name
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1", "--add", "ケノン 口コミ"])
+        with self.assertRaises(SystemExit) as stop:
+            run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--assets", "no_official"])
+        self.assertIn("利用条件を確かめられない、という理由では設定しません", str(stop.exception))
+        self.assertEqual(json.loads((Path(base) / "plan.json").read_text(encoding="utf-8"))["sites"]["floor-1"]["assets"], "official_ok")
+        out = run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--assets", "no_official", "--assets-reason", "本人の指示「このサイトは公式の写真とロゴを使わないで」"])[1]
+        self.assertIn("公式素材を使わない（画像は図解だけ。スクリーンショット・写真・ロゴなし）", out)
+        run(["today", "--jobs-dir", base])
+        board = (Path(base) / "progress.html").read_text(encoding="utf-8")
+        self.assertIn("このサイトは「公式素材を使わない」設定です。画像は図解だけになり", board)
+        self.assertIn("設定した理由：本人の指示「このサイトは公式の写真とロゴを使わないで」", board)
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--assets", "official_ok"])
+        run(["today", "--jobs-dir", base])
+        self.assertNotIn("公式素材を使わない", (Path(base) / "progress.html").read_text(encoding="utf-8"))
+
+    def test_image_heavier_than_the_limit_is_rejected(self):
+        j = Job(self)
+        j.through("images")
+        j.do_images()
+        heavy = noisy_png(1080, 1350)
+        self.assertGreater(len(heavy), aj.IMAGE_MAX_BYTES)
+        j.put("images/h2-01.png", heavy)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("記事に置く画像は1枚400KBまでにします", out)
+        self.assertIn("WebPかJPEGで保存し直してください", out)
+
+    def test_auto_generated_description_on_the_public_page_is_flagged(self):
+        j = Job(self)
+        j.through("publish")
+        j.do_publish()
+        desc = json.loads((j.dir / "meta.json").read_text(encoding="utf-8"))["description"]
+        page = (j.dir / "published.html").read_text(encoding="utf-8")
+        (j.dir / "published.html").write_text(page.replace("<head>", '<head><meta name="description" content="本文の冒頭がそのまま入った説明文です。">', 1), encoding="utf-8")
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("検索結果に出る説明文が、書いた説明文", out)
+        self.assertTrue(desc)
