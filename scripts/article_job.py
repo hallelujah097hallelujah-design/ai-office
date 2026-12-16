@@ -57,7 +57,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16f"
+BUILD = "2026-12-16g"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -89,7 +89,7 @@ FAQ_BLOCK = re.compile(r"wp:loos/faq|swell-block-faq|FAQPage|faq-block", re.I)
 TALK_BLOCK = re.compile(r"<!--\s*wp:[\w-]+/balloon\b.*?<!--\s*/wp:[\w-]+/balloon\s*-->|<!--\s*talk:(?:reader|guide)\s*-->.*?<!--\s*/talk\s*-->", re.S | re.I)
 TALK_MAX = {"reader": 80, "guide": 160}
 TALK_WARM = re.compile(r"(よ|ね|よね|な|か)[！!♪]*$|[！!♪]$")   # 話しかける語尾。説明文と同じ「〜です。」「〜ます。」だけの返事を見分ける
-VAGUE_ANSWER = re.compile(r"場合によ[るり]|人によ[るり]|商品によ[るり]|店舗?によ[るり]|とは限りません|わかりません|分かりません|不明です|未定です|公式(サイト|ページ)?で(ご)?確認")
+DEAD_END = re.compile(r"わかりません|分かりません|不明です|未定です|公式(サイト|ページ)?で(ご)?確認|問い合わせてください")
 NOT_MAIN = re.compile(r"まとめ|よくある質問|FAQ|Q&A|Q＆A", re.I)
 DECORATION = re.compile(r"<strong\b|swl-marker|mark_yellow|has-inline-color|<mark\b", re.I)
 STEPS = re.compile(r"手順|方法|流れ|やり方|使い方|申し込み|手続き")
@@ -305,8 +305,7 @@ def layout_check(html):
     early = [text for pos, tag, text in blocks if CREDIT_LEAD.match(text) and prose and pos < prose[-1]]
     if early:
         errors.append(f"出典や画像の説明が、本文の途中に{len(early)}か所あります（{early[0][:24]}…）。出典は、記事の一番最後にまとめて書いてください。"
-                      "アイキャッチのすぐ下、画像のすぐ下、見出しの下には置きません。読者が知りたいのは答えで、出典ではありません。"
-                      "説明文を個別に設定できないサイトでは、本文の先頭がそのまま検索結果の説明文にも出ます")
+                      "アイキャッチのすぐ下、画像のすぐ下、見出しの下には置きません。読者が知りたいのは答えで、出典ではありません")
     faq = FAQ_BLOCK.search(body)
     heads = [(strip_tags(m.group(1)).strip(), m.start()) for m in re.finditer(r"<h2\b[^>]*>(.*?)</h2>", body, flags=re.S | re.I)]
     if faq and heads:
@@ -432,11 +431,10 @@ def talk_decor(job, html):
 
 
 SCAN_BLOCK = re.compile(r"<ul\b|<ol\b|<table\b|has-background|is-style-|swell-block-capbox|cap_box|has-border", re.I)
-ACTION_LINK = re.compile(r"<a\b[^>]*href=[\"']https?://|AFF_LINK", re.I)
 
 
 def intro_check(html, meta=None, decorated=False):
-    """導入文（最初のH2より前）だけで、答えと次の行動が分かるか。忙しい読者が、読み込まなくても目に入る形か。"""
+    """導入文（最初のH2より前）で、結論と、どんな人にどんな答えかが、読み込まなくても目に入るか。公式サイトへのリンクが最後にあるか。"""
     meta = meta if isinstance(meta, dict) else {}
     body = TALK_BLOCK.sub("", html)
     cut = re.search(r"<h2\b", body, flags=re.I)
@@ -444,21 +442,25 @@ def intro_check(html, meta=None, decorated=False):
         return []
     errors, intro = [], body[:cut.start()]
     loose_part = re.sub(r"<(ul|ol|table|figure|dl)\b.*?</\1>", "", intro, flags=re.S | re.I)
-    long = [p for p in (strip_tags(x).strip() for x in re.findall(r"<p\b[^>]*>(.*?)</p>", loose_part, flags=re.S | re.I)) if len(p) > 100]
+    paras = [strip_tags(x).strip() for x in re.findall(r"<p\b[^>]*>(.*?)</p>", loose_part, flags=re.S | re.I)]
+    long = [p for p in paras if len(p) > 120]
     if long:
-        errors.append(f"導入文に、100字を超える段落が{len(long)}個あります（{long[0][:20]}…：{len(long[0])}字）。忙しい読者は、文章を読み込みません。"
-                      "答えを1〜2文の短い段落に分け、条件や選択肢は箇条書きか表にしてください")
-    answers = [text_of(x) for x in meta.get("lead_answers", []) if len(text_of(x)) >= 2] if isinstance(meta.get("lead_answers"), list) else []
-    top = norm(strip_tags(intro))[:150]
-    if answers and not any(norm(x) in top for x in answers):
-        errors.append("導入文の最初の150字に、答えの語（lead_answers）が1つもありません。前置き・注記・背景の説明から始めず、最初の一文で答えを言い切ってください")
-    if not ACTION_LINK.search(intro) and len(text_of(meta.get("intro_link_skip"))) < 10:
-        errors.append("導入文に、読者がすぐ行動できるリンクがありません。答えの次に開くページ（公式の手続きページ、アプリのダウンロードページ、申し込みページ、商品ページなど）へのリンクを、導入文に入れてください。"
+        errors.append(f"導入文に、120字を超える段落が{len(long)}個あります（{long[0][:20]}…：{len(long[0])}字）。文章のかたまりは、忙しい読者に読まれません。"
+                      "1〜2文の短い段落に分け、条件や選択肢は箇条書きか表にしてください")
+    if sum(len(p) for p in paras) > 600:
+        errors.append(f"導入文の文章が{sum(len(p) for p in paras)}字あります。300〜500字を目安に、600字までにしてください。細かい説明は、見出しの下に書きます")
+    skip = len(text_of(meta.get("intro_link_skip"))) >= 10
+    links = list(re.finditer(r"<a\b[^>]*href=[\"'](?:https?://|AFF_LINK)[^>]*>.*?</a>", intro, flags=re.S | re.I))
+    if not links and not skip:
+        errors.append("導入文に、公式サイトへのリンクがありません。読者は、迷いが消えたら公式サイトで申し込み・購入・手続きをしたい人です。"
+                      "公式サイト（申し込み・購入・手続き・アプリのダウンロードのページ。広告リンクがあればそのリンク）へのテキストリンクを、導入文の一番最後に置いてください。"
                       "開くページが本当にないキーワードだけ、meta.json の intro_link_skip に理由を書けば進めます")
+    elif links and not skip and len(strip_tags(intro[links[-1].end():]).strip()) >= 30:
+        errors.append("公式サイトへのリンクが、導入文の途中にあります。読者は、答えに納得してから公式サイトへ進みます。リンクは、導入文の一番最後に置いてください")
     if not SCAN_BLOCK.search(intro):
-        errors.append("導入文が文章だけです。答え・条件・選択肢を、囲み・箇条書き・表のどれかにして、流し読みでも目に入る形にしてください")
+        errors.append("導入文が文章だけです。どんな人にどんな答えかを、囲み・箇条書き・表のどれかにして、自分はどれに当てはまるかが、流し読みでも目に入る形にしてください")
     if decorated and not DECORATION.search(intro):
-        errors.append("導入文の答えに、装飾がありません。一番知りたい答えの一文を、赤太字か黄色マーカーで目立たせてください")
+        errors.append("導入文の結論に、装飾がありません。一番知りたい答えの一文を、赤太字か黄色マーカーで目立たせてください")
     return errors
 
 
@@ -2002,14 +2004,10 @@ def check_research(job, d, run_id=None):
         errors.append("intent に、検索意図を1文で書いてください（誰が、何を知り、何を判断できれば解決か）")
     ans = r.get("answer") if isinstance(r.get("answer"), dict) else {}
     answer = text_of(ans.get("text")).strip()
-    if not 12 <= len(answer) <= 90:
-        errors.append("answer.text に、検索した人への答えを1文（12〜90字）で書いてください。できる・できない、金額、期限、場所、最初にすることなど、言い切れる答えにします。"
-                      "調べても答えを言い切れないキーワードは、記事にしません。drop --kind evidence で見送りにします（答えられない記事は読者の役に立たず、サイト全体の評価も下げます）")
-    elif VAGUE_ANSWER.search(answer):
-        errors.append(f"answer.text が、言い切った答えになっていません（{answer[:30]}…）。「場合による」「公式で確認」で終わる答えしか書けないキーワードは、記事にしません。drop --kind evidence で見送りにします。"
-                      "言い切れるなら、一番多い読者の答えを先に書き直してください")
+    if not 12 <= len(answer) <= 120:
+        errors.append("答えの記録：answer.text に、検索した人への答えを1文（12〜120字）で書いてください。人によって答えが変わるキーワードは、一番多い読者の答えを先に、例外を後ろに書きます（例：「原則できない。例外は◯◯のとき」）")
     elif not is_url(ans.get("source_url")):
-        errors.append("answer.source_url に、その答えが書いてある公式ページのURLを書いてください")
+        errors.append("答えの記録：answer.source_url に、その答えの根拠になるページのURLを書いてください")
     kind = r.get("type")
     if kind not in ("pinpoint", "roundup"):
         errors.append("type は pinpoint（ピンポイント型）か roundup（まとめ型）にしてください")
@@ -2184,6 +2182,10 @@ def check_research(job, d, run_id=None):
     if len(sits) < 3:
         errors.append("situations に、検索する人の状況を3つ以上書いてください（who：どんな場面・立場の人か。wants：その人が一番知りたいこと）。"
                       "同じキーワードでも、人によって答えが変わります（例：締切まで3日しかない人、初回だけでやめたい人、モールで買った人）。記事は、状況ごとに答えを言い切ります")
+    told = [x for x in sits if len(text_of(x.get("answer"))) >= 8 and not DEAD_END.search(text_of(x.get("answer")))]
+    if len(sits) >= 3 and len(told) < 3:
+        errors.append("答えの記録：situations の各行に、その人への答え（answer）を書いてください（3つ以上）。「自分の場合はどうなのか」を知りたくて検索する人に、「この場合はこう」と具体的に言い切れることが、記事にする意味です。"
+                      "調べても、状況ごとの答えを具体的に書けない（「分かりません」「公式で確認」としか書けない）キーワードだけ、記事にしません。drop --kind evidence で見送りにします")
     diff = r.get("serp_diff") if isinstance(r.get("serp_diff"), dict) else {}
     top = [x for x in diff.get("top_have", []) if len(text_of(x)) >= 4] if isinstance(diff.get("top_have"), list) else []
     low = [x for x in diff.get("lower_lack", []) if len(text_of(x)) >= 4] if isinstance(diff.get("lower_lack"), list) else []
@@ -2713,7 +2715,7 @@ def review_plan(job, d, stage, basis):
             add("公式にないことの確認", url=next(text_of(u) for u in n["checked"] if is_url(u)), absent=True,
                 claim=f"本文：{text_of(n['quote'])[:60]}。上司がこの公式ページを開いて探す。書かれていたら found を true にして差し戻す", opened=None, found=None, seen="")
         questions = [
-            {"id": "lead", "q": "導入文（最初のH2より前）だけを3秒ながめて、答えと、次に開くページが分かるか。文章を読み込まないと答えが分からない導入文は差し戻す", "answer": None, "quote": ""},
+            {"id": "lead", "q": "導入文（最初のH2より前）をながめて、(1) 結論 (2) どんな人にどんな答えか (3) 最後に公式サイトへのリンク、が読み込まなくても目に入るか。読者の悩みに寄り添う一言があるか。文章を読み込まないと答えが分からない導入文は差し戻す", "answer": None, "quote": ""},
             {"id": "original", "q": "検索上位の記事の言い換えだけになっていないか（上位記事にない情報が、導入文か見出しの近くの目立つ位置で使われているか）", "answer": None, "note": ""},
             {"id": "prose", "q": "声に出して読むつもりで最後まで通読し、人が書いた文章として自然か（1文ごとのぶつ切り、同じ言い回しの繰り返し、毎回商品名で始まる段落がなく、段落の中で話がつながっている。"
                                  + ("文体見本と読み比べる：" + "、".join(voice_samples(d.parent)[:3]) if voice_samples(d.parent) else "説明書の箇条書きを読み上げたような文章は差し戻す") + "）", "answer": None, "note": ""},
@@ -2940,7 +2942,7 @@ def seed(job, d, stage):
             "conditions": [{"text": "", "must": True}, {"text": "", "must": False}],
             "lsi": hint.get("lsi", []), "paa": hint.get("paa", []), "hint_source": text_of(hint.get("source")), "hints_shortfall": {"reason": "", "tried": []},
             "originals": [{"text": "", "source_url": ""}], "originals_shortfall": {"reason": "", "tried": []},
-            "situations": [{"who": "", "wants": ""}],
+            "situations": [{"who": "", "wants": "", "answer": ""}],
             "serp_diff": {"top_have": [], "lower_lack": [], "takeaway": ""},
             "other_voices": [{"url": "", "source": "", "finding": ""}], "other_voices_shortfall": {"reason": "", "tried": [], "searches": [{"query": "", "found": 0}]},
             "duplicate_check": {"checked": False, "existing_url": None, "note": ""},
@@ -3076,9 +3078,9 @@ def brief(job, d):
      実体験の声（YouTube・Yahoo!知恵袋）から、手順のつまずき、かかった時間、聞かれること、期限を過ぎたときの扱いなどを拾う。上位記事の言い換えにしないための材料。
   9. 検索する人の条件（conditions）：このキーワードで検索する人がつける条件を3つ以上。絶対に外せない条件（must: true）と、できればの条件（false）に分ける。
      AI検索では「〇〇で、△△以内で、できれば□□」のように条件を重ねて聞かれる。必須の条件に答えられる記事にするための材料。
-  0. 答え（answer）：検索した人への答えを、1文で言い切る（text。できる・できない、金額、期限、場所、最初にすること）。その答えが書いてある公式ページのURLを source_url に書く。
-     調べても言い切れない（「場合による」「公式で確認」としか書けない）キーワードは、記事にしない。drop --kind evidence で見送りにする。答えられない記事は、読者の役に立たず、サイト全体の評価を下げる。
-     手順・使い方のキーワードは、公式の説明画面を載せられるかも確かめる。載せられないなら、見送りを考える。
+  0. 答え（answer）：検索した人への答えを、1文で書く（text。人によって変わるときは、一番多い読者の答えを先に、例外を後ろに）。根拠のページのURLを source_url に書く。
+     このキーワードで検索する人は、一般的な答えは知っていても「自分の場合はどうなのか」が分からない。situations の各行に、その人への答え（answer）を「この場合はこう」と具体的に書く。
+     調べても、状況ごとの答えを具体的に書けないキーワードだけ、記事にしない（drop --kind evidence）。体験談・比較・クーポンやキャンペーンの最新の条件など、検索結果の概要だけでは足りない具体的な情報を集める。
   10. 読者の疑問：このキーワードで検索する人の疑問を、知りたい順に5つ以上（reader_questions）。うち2つ以上は、失敗したくない最悪のケース。
      本文の見出しはこの疑問から作るので、「注文先によって違う」のような場合分けではなく、一番多い読者の疑問を先に書く。
   11. 検索する人の状況（situations）：どんな場面・立場の人が検索しているかを3つ以上（例：締切が近い人、初回だけでやめたい人、モールで買った人）。その人が一番知りたいことも書く。
@@ -3213,11 +3215,12 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
     その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
-    導入文は、読み込まなくても答えが目に入る形にする：①最初の一文（150字以内）で答えを言い切る ②答え・条件・選択肢を、囲み・箇条書き・表にする
-    ③答えの次に開くページ（公式の手続きページ、アプリのダウンロードページ、申し込みページ、商品ページ）へのリンクを入れる ④1段落は100字まで。
-    手順・使い方の記事は、公式の説明画面のスクリーンショットを導入文にも置く（撮れたとき）。忙しい読者は、導入文と目次だけで答えを得て、満足してからリンクを押す。
+    導入文は、300〜500字を目安にする（結論を見せられるなら短くてよい。600字まで）。①読者の悩みに一言寄り添う ②結論を言い切る
+    ③どんな人にどんな答えかを、囲み・箇条書き・表で見せる（自分はどれに当てはまるかが、すぐ分かるように）④1段落は120字まで。文章のかたまりを続けない。
+    ⑤公式サイト（申し込み・購入・手続き・アプリのダウンロードのページ。広告リンクがあればそのリンク）へのテキストリンクを、導入文の一番最後に置く。読者は、迷いが消えたら公式サイトへ進みたい。
+    手順・使い方の記事は、公式の説明画面のスクリーンショットを導入文にも置く（撮れたとき）。
     ページ内リンクを使う：H2・H3に英数字の id（アンカー）を付け、導入文の「この記事でわかること」から各見出しへ2本以上、本文の途中やまとめから関係する見出しへ2本以上つなぐ。
-    出典や画像の説明は、記事の一番最後にまとめて書く。アイキャッチのすぐ下、画像のすぐ下、見出しの下、本文の途中には置かない（読者が知りたいのは答え。本文の先頭は、検索結果の説明文にそのまま出ることもある）。
+    出典や画像の説明は、記事の一番最後にまとめて書く。アイキャッチのすぐ下、画像のすぐ下、見出しの下、本文の途中には置かない（読者が知りたいのは答えで、出典ではない）。
   ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
     導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
   ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。
@@ -3365,8 +3368,8 @@ def cmd_start(a):
             if (Path(redo_of) / name).is_file():
                 (d / name).write_bytes((Path(redo_of) / name).read_bytes())
         found, flags, summary, files = check_research(job, d)
-        if found and all("answer." in e for e in found):
-            reuse = "前回のリサーチを引き継ぎました。足りないのは、検索した人への答えの1文（research.json の answer）だけです。調べ直さず、answer を書き足して、リサーチの工程をもう一度提出してください。"
+        if found and all(e.startswith("答えの記録：") for e in found):
+            reuse = "前回のリサーチを引き継ぎました。足りないのは、答えの記録（research.json の answer と、situations の各行の answer）だけです。調べ直さず、書き足して、リサーチの工程をもう一度提出してください。"
         elif found:
             for name in names:
                 (d / name).unlink(missing_ok=True)

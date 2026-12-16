@@ -109,8 +109,8 @@ def research(youtube=45, chiebukuro=42):
     }
 
 
-SITS = [{"who": "保証を重視して買いたい人", "wants": "どこで買えば保証が付くか"}, {"who": "できるだけ安く買いたい人", "wants": "一番安い店はどこか"},
-        {"who": "すぐに使い始めたい人", "wants": "何日で届くか"}]
+SITS = [{"who": "保証を重視して買いたい人", "wants": "どこで買えば保証が付くか", "answer": "ケノンは公式ショップで買うのがよいです"}, {"who": "できるだけ安く買いたい人", "wants": "一番安い店はどこか", "answer": "ケノンは公式ショップで買うのがよいです"},
+        {"who": "すぐに使い始めたい人", "wants": "何日で届くか", "answer": "ケノンは公式ショップで買うのがよいです"}]
 SIT_Q = ["【状況】" + x["who"] + "：" + x["wants"] for x in SITS]
 VOICES = [{"url": f"https://blog{i}.example.net/kenon", "source": "個人ブログ", "finding": "届くまで3日ほどかかった"} for i in range(5)]
 QUESTIONS = ["ケノンはどこで買うのが安いか", "ケノンの保証は何年か", "ケノンは本当に効果があるか", "ケノンが壊れたらどうなるか", "ケノンの偽物を買わない方法"]
@@ -2777,13 +2777,20 @@ class ReaderFirstTests(unittest.TestCase):
         rest = '<h2 id="a">ケノンの価格は公式ショップで69,800円</h2><p>本文です。</p>'
         wall = "<p>" + "ケノンは公式ショップで買うのが一番お得です。" * 6 + "</p>" + rest
         errors = aj.intro_check(wall, META)
-        for want in ("100字を超える段落が1個あります", "読者がすぐ行動できるリンクがありません", "導入文が文章だけです"):
+        for want in ("120字を超える段落が1個あります", "導入文に、公式サイトへのリンクがありません", "導入文が文章だけです"):
             self.assertTrue(any(want in e for e in errors), (want, errors))
-        self.assertFalse(any("行動できるリンク" in e for e in aj.intro_check(wall, dict(META, intro_link_skip="開くページのない用語の説明のため"))))
-        late = "".join("<p>ケノンを検討している人は多く、家庭用の脱毛器として長く話題になっています。</p>" for _ in range(5)) + "<p>ケノンは公式ショップが一番お得です。</p>" + rest
-        self.assertTrue(any("導入文の最初の150字に、答えの語（lead_answers）が1つもありません" in e for e in aj.intro_check(late, META)))
+        self.assertFalse(any("公式サイトへのリンク" in e for e in aj.intro_check(wall, dict(META, intro_link_skip="開くページのない用語の説明のため"))))
+        # 悩みに寄り添う一言から始めてよい。字数は300〜500字が目安で、600字まで
+        warm = ("<p>ケノンは高い買い物なので、どこで買うかで迷いますよね。</p><p>ケノンは公式ショップで買うのが一番お得です。</p>"
+                '<ul><li>保証を重視する人：公式ショップ</li><li>安く買いたい人：公式ショップ</li></ul><p><a href="https://kenon.example.org/shop">ケノン公式ショップを見る</a></p>') + rest
+        self.assertEqual(aj.intro_check(warm, META), [])
+        heavy = warm.replace("<ul>", "".join("<p>ケノンを検討している人は多く、家庭用の脱毛器として長く話題になっています。買う前に確かめたい点を順番に見ていきます。</p>" for _ in range(12)) + "<ul>")
+        self.assertTrue(any("300〜500字を目安に、600字までにしてください" in e for e in aj.intro_check(heavy, META)))
+        # 公式サイトへのリンクは、導入文の一番最後に置く
+        early = warm.replace('<p><a href="https://kenon.example.org/shop">ケノン公式ショップを見る</a></p>', "").replace("<p>ケノンは高い買い物", '<p><a href="https://kenon.example.org/shop">ケノン公式ショップを見る</a></p><p>ケノンは高い買い物')
+        self.assertTrue(any("公式サイトへのリンクが、導入文の途中にあります" in e for e in aj.intro_check(early, META)))
         # 仕上げのあとは、答えが装飾で目立っていること
-        self.assertTrue(any("導入文の答えに、装飾がありません" in e for e in aj.intro_check(DRAFT, META, decorated=True)))
+        self.assertTrue(any("導入文の結論に、装飾がありません" in e for e in aj.intro_check(DRAFT, META, decorated=True)))
         self.assertEqual(aj.intro_check(FINISHED, META, decorated=True), [])
 
     def test_jump_links_are_placed_in_the_intro_and_in_the_body(self):
@@ -2799,7 +2806,7 @@ class ReaderFirstTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("ページ内リンクが足りません（導入文に2本、本文の途中〜最後に0本）", out)
 
-    def test_keyword_without_a_definite_answer_is_not_written(self):
+    def test_answers_are_recorded_for_each_situation_and_only_unanswerable_keywords_are_dropped(self):
         j = Job(self)
         j.do_research()
         data = research()
@@ -2807,17 +2814,25 @@ class ReaderFirstTests(unittest.TestCase):
         j.put("research.json", data)
         code, out = j.submit()
         self.assertEqual(code, 1)
-        self.assertIn("answer.text に、検索した人への答えを1文（12〜90字）で書いてください", out)
-        self.assertIn("drop --kind evidence で見送りにします", out)
-        data["answer"] = {"text": "ケノンの在庫は店舗によるため、公式サイトで確認してください。", "source_url": "https://example.com/official"}
-        j.put("research.json", data)
-        self.assertIn("answer.text が、言い切った答えになっていません", j.submit()[1])
+        self.assertIn("answer.text に、検索した人への答えを1文（12〜120字）で書いてください", out)
         data["answer"] = {"text": "ケノンは公式ショップで買うのが一番お得です。", "source_url": ""}
         j.put("research.json", data)
-        self.assertIn("answer.source_url に、その答えが書いてある公式ページのURLを書いてください", j.submit()[1])
-        j.put("research.json", research())
+        self.assertIn("answer.source_url に、その答えの根拠になるページのURLを書いてください", j.submit()[1])
+        # 人によって答えが変わるキーワードは見送らない。状況ごとに「この場合はこう」と書く
+        data = research()
+        data["answer"]["text"] = "ケノンは人によって合う買い方が違います。保証を重視するなら公式ショップです。"
+        j.put("research.json", data)
         self.assertEqual(j.submit()[0], 0)
-        self.assertIn("答え（answer）：検索した人への答えを、1文で言い切る", run(["next", "--job", str(Job(self).dir)])[1])
+        k = Job(self)
+        k.do_research()
+        data = research()
+        data["situations"] = [dict(row, answer="公式サイトで確認してください") for row in data["situations"]]   # 共有の見本データは書き換えない
+        k.put("research.json", data)
+        code, out = k.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("situations の各行に、その人への答え（answer）を書いてください（3つ以上）", out)
+        self.assertIn("drop --kind evidence で見送りにします", out)
+        self.assertIn("situations の各行に、その人への答え（answer）を「この場合はこう」と具体的に書く", run(["next", "--job", str(Job(self).dir)])[1])
 
     def test_redo_keeps_the_previous_research_when_only_the_answer_line_is_missing(self):
         j = Job(self)
@@ -2827,7 +2842,7 @@ class ReaderFirstTests(unittest.TestCase):
         (j.dir / "research.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")     # 答えの1文が決まりになる前のリサーチ
         code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--reuse-research", "--supervise", "off"])
         self.assertEqual(code, 0, out)
-        self.assertIn("足りないのは、検索した人への答えの1文（research.json の answer）だけです", out)
+        self.assertIn("足りないのは、答えの記録（research.json の answer と、situations の各行の answer）だけです", out)
         new = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file() and p != j.dir)
         self.assertEqual(json.loads((new / "job.json").read_text(encoding="utf-8"))["stage"], "research")
         kept = json.loads((new / "research.json").read_text(encoding="utf-8"))

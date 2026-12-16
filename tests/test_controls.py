@@ -230,7 +230,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_article_review_findings_are_written_into_the_rules(self):
         for path, phrase in (("rules/article-production.md", "読者の疑問を5つ以上（うち2つ以上は最悪のケース）"),
-                             ("rules/article-production.md", "最初の150字以内に入れ"),
+                             ("rules/article-production.md", "導入文の一番最後に置く"),
                              ("rules/article-production.md", "レビューを引用・リンクしない"),
                              ("rules/article-production.md", "`start --redo` で作り直す"),
                              ("rules/image-production.md", "公式ページのスクリーンショット（商品ページ、手続きの画面、料金表など）を自分で撮り"),
