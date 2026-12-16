@@ -23,6 +23,8 @@
   doctor   導入チェック。保存先・ノルマ表・接続・サイトの応答・関所を作業票が確かめ、記事を始められるかを出す
   reconcile 作業票とサイトを突き合わせる。保存先が古い状態へ戻っていないか、公開済みなのに途中の作業票がないかを調べる
   adopt    公開済みなのに途中のままの作業票を、公開ページを確かめたうえで「公開済み」として記録する（新しい投稿を作らない）
+  backup   保存先の写し（1つのZIP）を作る。作った写しは、消えない場所へ置く。置いた場所は --stored で記録する
+  restore  保存先が消えた・古い状態へ戻ったときに、写しから戻す（いまのほうが新しいときは戻さない）
 
 作業票が動くたびに、できごと（開始・不合格・上司の確認待ち・差し戻し・合格・保留）を job.json に記録し、
 全サイト・全記事の進み具合を1枚にまとめた進行ボード（progress.html）を自動で作り直す。
@@ -48,13 +50,14 @@ import re
 import struct
 import subprocess
 import sys
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16c"
+BUILD = "2026-12-16d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -1686,6 +1689,87 @@ def category_count(base, floor, site):
     return cache[floor]["count"]
 
 
+# ---------- 保存先の写し（バックアップ） ----------
+
+def latest_event(base):
+    """作業票の中で、いちばん新しい記録の時刻。"""
+    return max((text_of(job.get("updated_at")) for job, _ in all_jobs(base)), default="")
+
+
+def backup_gap(base):
+    """最後の写しより後に動いた作業票の数と、最後の写しの記録。"""
+    bk = json_file(Path(base) / "backup.json", {})
+    since = text_of(bk.get("latest_event"))
+    moved = [job for job, _ in all_jobs(base) if text_of(job.get("updated_at")) > since]
+    return len(moved), bk
+
+
+def cmd_backup(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    record = base / "backup.json"
+    bk = json_file(record, {})
+    if text_of(a.stored).strip():
+        if not text_of(bk.get("file")):
+            sys.exit("まだ写しがありません。先に backup --jobs-dir <保存先> で写しを作ってください")
+        bk.update(stored=text_of(a.stored).strip()[:300], stored_at=now())
+        write_json(record, bk)
+        print(f"写しを置いた場所を記録しました：{bk['stored']}（{Path(bk['file']).name}）")
+        return 0
+    jobs = all_jobs(base)
+    out = Path(a.out).expanduser().resolve() if a.out else base.parent / "aio-backup"
+    if out == base or base in out.parents:
+        sys.exit("写しの出力先は、作業票の保存先の外にしてください")
+    out.mkdir(parents=True, exist_ok=True)
+    done = {d.name for job, d in jobs if job["stage"] == "done"}
+    target, count, skipped = out / f"aio-jobs-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip", 0, 0
+    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD}
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in sorted(base.rglob("*")):
+            rel = path.relative_to(base)
+            if not path.is_file() or "__pycache__" in rel.parts or rel.name == "backup.json":
+                continue
+            if rel.parts[0] in done and path.suffix.lower() in IMAGE_EXT:
+                skipped += 1          # 公開済みの記事の画像は、サイトにあるので入れない（写しを軽くする）
+                continue
+            z.write(path, rel.as_posix())
+            count += 1
+        z.writestr("aio-backup.json", json.dumps(info, ensure_ascii=False))
+    write_json(record, dict(info, file=str(target)))
+    print(f"写しを作りました：{target}（{target.stat().st_size // 1024}KB・作業票{len(jobs)}件・ファイル{count}個" + (f"・公開済みの記事の画像{skipped}枚は除外" if skipped else "") + "）")
+    print("この写しを、再接続や再起動のあとも消えない場所（運営Dotのライブラリや、接続しているクラウドストレージ）へ置きます。")
+    print(f"置いたら、場所を記録します：{Path(sys.argv[0])} backup --jobs-dir {base} --stored \"<置いた場所とファイル名>\"")
+    return 0
+
+
+def cmd_restore(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    src = Path(a.source).expanduser().resolve()
+    if not src.is_file() or not zipfile.is_zipfile(src):
+        sys.exit(f"写しのZIPを読めません：{src}")
+    with zipfile.ZipFile(src) as z:
+        try:
+            info = json.loads(z.read("aio-backup.json").decode("utf-8"))
+        except (KeyError, ValueError):
+            sys.exit("このZIPは、backup で作った写しではありません（aio-backup.json がありません）")
+        names = [n for n in z.namelist() if n != "aio-backup.json" and not n.endswith("/")]
+        for n in names:
+            if not (base / n).resolve().is_relative_to(base):
+                sys.exit(f"写しの中に、保存先の外へ書き出す名前があります（{n[:60]}）。この写しは使いません")
+        have = latest_event(base) if base.is_dir() else ""
+        if have and have >= text_of(info.get("latest_event")) and not a.force:
+            sys.exit(f"戻しません：いまの保存先のほうが新しいか、同じです（いま {stamp(have)}・写し {stamp(info.get('latest_event'))}）。"
+                     "それでも写しの内容で上書きするときだけ --force を付けます（写しより後の作業は失われます）")
+        base.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            (base / n).parent.mkdir(parents=True, exist_ok=True)
+            (base / n).write_bytes(z.read(n))
+    write_json(base / "backup.json", dict(info, file=str(src), restored_at=now()))
+    print(f"写しから戻しました：作業票{len(all_jobs(base))}件（写しの時点 {stamp(info.get('latest_event'))}）。")
+    print(f"写しより後に公開した記事がないかを、突き合わせます：{Path(sys.argv[0])} reconcile --jobs-dir {base}")
+    print(write_board(base))
+    return 0
+
+
 def doctor_checks(base, floor):
     """導入チェック。運営Dotの申告ではなく、保存先・ノルマ表・接続の一覧・サイトの応答を、作業票が自分で確かめる。"""
     jobs = all_jobs(base)
@@ -1704,7 +1788,11 @@ def doctor_checks(base, floor):
         add("ok", "作業票の保存先に書ける", str(base))
     except OSError as exc:
         add("ng", "作業票の保存先に書けない", f"{base}（{type(exc).__name__}）。書き込める場所を --jobs-dir に指定する")
-    add("note", "保存先が消えない場所か", "作業票は確かめられません。再接続や再起動のあとも残る場所か（一時的な作業領域でないか）を確かめ、消える環境なら、消えない場所へ毎回写す手順を台帳に書く。巻き戻りは today と reconcile が見張ります")
+    moved, bk = backup_gap(base)
+    if text_of(bk.get("stored")):
+        add("ok" if not moved else "note", "保存先の写し（バックアップ）", f"最後の写し {stamp(bk.get('made_at'))}・置き場所：{text_of(bk.get('stored'))[:60]}" + (f"。そのあとに動いた作業票が{moved}件ある（backup で作り直す）" if moved else ""))
+    else:
+        add("note", "保存先の写し（バックアップ）", "消えない場所に置いた記録がない。再接続や再起動で保存先が消えると、リサーチや工程の記録を失う。backup で写しを作り、消えない場所へ置いて --stored で記録する")
     if not isinstance(site_conf, dict):
         add("ng", "ノルマ表にこのサイトがない", f"plan --jobs-dir {base} --floor \"{floor}\" --site <サイトのURL> --daily <1日の本数> で登録する")
     else:
@@ -3164,6 +3252,9 @@ def cmd_start(a):
     if reuse:
         print(reuse)
     if redo_of:
+        was = json_file(Path(redo_of) / "job.json", {}).get("recovered")
+        if isinstance(was, dict) and text_of(was.get("url")):
+            print(f"前回の記事は、公開だけを確かめて記録したものです（{was['url']}）。前回の調査や投稿IDの記録はないので、投稿IDは、この公開URLの投稿を接続先で探して確かめます。")
         print(f"作り直し：前回の作業票は {redo_of}。" + ("" if job["stage"] == "write" else "リサーチからやり直し、") + f"下書き保存では前回と同じ投稿（wordpress.json の post_id）を下書きに戻して更新します。新しい投稿を作りません。URL（スラッグ）は変えません。検品に合格して公開し直すまで、記事は非公開になります。")
     print(brief(job, d))
     print("\n" + write_board(base, a.board_dir))
@@ -3633,6 +3724,12 @@ def cmd_today(a):
     if nocat:
         print(f"\n止まってください：次のサイトでは新しい記事を始めません（{'、'.join(nocat[:12])}{' ほか' if len(nocat) > 12 else ''}）。\n  {CATEGORY_STOP}")
     passed = json_file(base / "setup.json", {}).get("passed")
+    moved, bk = backup_gap(base)
+    if moved and (text_of(bk.get("file")) or moved >= 2):
+        print(f"\n注意：保存先の写し（バックアップ）より後に動いた作業票が{moved}件あります。保存先が消えても戻せるように、{me} backup --jobs-dir {base} で写しを作り、"
+              "消えない場所（運営Dotのライブラリや、接続しているクラウドストレージ）へ置いて、--stored で場所を記録します。")
+    elif text_of(bk.get("file")) and not text_of(bk.get("stored")):
+        print(f"\n注意：最後の写しを、消えない場所へ置いた記録がありません。置いたら {me} backup --jobs-dir {base} --stored \"<置いた場所>\" で記録します。")
     unchecked = [c["floor"] for c in planned if not isinstance(passed, dict) or c["floor"] not in passed]
     if unchecked:
         print(f"\n注意：導入チェックがまだです（{'、'.join(unchecked[:12])}{' ほか' if len(unchecked) > 12 else ''}）。サイトごとに {me} doctor --jobs-dir {base} --floor \"<サイト名>\" で、始める前提がそろっているかを確かめます。")
@@ -3796,6 +3893,16 @@ def main(argv=None):
     s.add_argument("--url", required=True, help="サイトで公開済みの、この記事のURL")
     s.add_argument("--reason", required=True, help="なぜ作業票が途中のままなのか")
     s.set_defaults(fn=cmd_adopt)
+    s = sub.add_parser("backup")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--out", default="", help="写しのZIPを書き出すフォルダ（標準は、保存先の隣の aio-backup）")
+    s.add_argument("--stored", default="", help="最後の写しを置いた、消えない場所（例：Google Drive / AIオフィスの写し / ファイル名）")
+    s.set_defaults(fn=cmd_backup)
+    s = sub.add_parser("restore")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--from", dest="source", required=True, help="backup で作った写しのZIP")
+    s.add_argument("--force", action="store_true", help="いまの保存先のほうが新しくても、写しの内容で上書きする")
+    s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("drop")
     s.add_argument("--job", required=True)
     s.add_argument("--kind", choices=list(DROP_KINDS), required=True)

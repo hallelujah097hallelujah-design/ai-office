@@ -2168,7 +2168,7 @@ class SetupAndRollbackTests(unittest.TestCase):
         code, out = self.doctor(base)
         self.assertEqual(code, 1)
         for line in ("まだ始められません", "× ノルマ表にこのサイトがない", "× 接続：下書き保存：登録がない", "× 接続：公開・予約：登録がない",
-                     "× 画像を1枚生成して、ファイルに保存できた：まだ確かめていない", "△ 保存先が消えない場所か"):
+                     "× 画像を1枚生成して、ファイルに保存できた：まだ確かめていない", "△ 保存先の写し（バックアップ）：消えない場所に置いた記録がない"):
             self.assertIn(line, out)
         self.assertIn("注意：導入チェックがまだです（floor-1）", run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1"]) and run(["today", "--jobs-dir", base])[1])
         run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "draft,media,publish"])
@@ -2618,3 +2618,73 @@ class TalkPersonaTests(unittest.TestCase):
         self.assertTrue(len(parts) >= 2 and any(aj.TALK_WARM.search(x.rstrip("。")) for x in parts))
         flat = [x.strip() for x in re.split(r"(?<=[。！？!?♪])", "見られます。商品名が決まっているなら右下の「商品」、行く店が決まっているなら左上の「店舗検索」から探します。") if x.strip()]
         self.assertFalse(any(aj.TALK_WARM.search(x.rstrip("。")) for x in flat))
+
+
+class BackupTests(unittest.TestCase):
+    """保存先が消えても戻せるように、写しを作って戻す。"""
+
+    def test_backup_then_restore_after_the_folder_was_lost_or_rolled_back(self):
+        j = Job(self)
+        base = Path(j.tmp.name)
+        j.through("write")                                   # リサーチに合格し、執筆の途中
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out)])
+        self.assertEqual(code, 0, msg)
+        self.assertIn("写しを作りました", msg)
+        copy = next(out.glob("aio-jobs-*.zip"))
+        self.assertIn("最後の写しを、消えない場所へ置いた記録がありません", run(["today", "--jobs-dir", str(base)])[1])
+        run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / AIオフィスの写し / " + copy.name])
+        doctor = run(["doctor", "--jobs-dir", str(base), "--floor", "floor-1"])[1]
+        self.assertIn("○ 保存先の写し（バックアップ）：最後の写し", doctor)
+        self.assertIn("置き場所：Google Drive / AIオフィスの写し", doctor)
+        # 写しのあとに工程が進むと、作り直すように知らせる
+        import time
+        time.sleep(1.1)                                      # 記録の時刻は秒単位
+        j.do_write()
+        self.assertEqual(j.submit()[0], 0)
+        self.assertIn("保存先の写し（バックアップ）より後に動いた作業票が1件あります", run(["today", "--jobs-dir", str(base)])[1])
+        # いまのほうが新しいときは、戻さない
+        with self.assertRaises(SystemExit) as stop:
+            run(["restore", "--jobs-dir", str(base), "--from", str(copy)])
+        self.assertIn("戻しません：いまの保存先のほうが新しいか、同じです", str(stop.exception))
+        # 保存先が丸ごと消えた：写しから戻すと、リサーチに合格した状態から続けられる
+        shutil.rmtree(j.dir)
+        self.assertEqual(aj.all_jobs(base), [])
+        code, msg = run(["restore", "--jobs-dir", str(base), "--from", str(copy)])
+        self.assertEqual(code, 0, msg)
+        self.assertIn("写しから戻しました：作業票1件", msg)
+        self.assertIn("reconcile --jobs-dir", msg)
+        job = json.loads((j.dir / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual((job["stage"], [p["stage"] for p in job["passes"]]), ("write", ["research"]))
+        self.assertTrue((j.dir / "research.json").is_file())
+
+    def test_published_images_are_left_out_and_a_foreign_zip_is_refused(self):
+        j = Job(self)
+        base = Path(j.tmp.name)
+        j.through("publish")
+        j.do_publish()
+        self.assertEqual(j.submit()[0], 0)
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        msg = run(["backup", "--jobs-dir", str(base), "--out", str(out)])[1]
+        self.assertIn("公開済みの記事の画像", msg)
+        import zipfile
+        names = zipfile.ZipFile(next(out.glob("aio-jobs-*.zip"))).namelist()
+        self.assertFalse([n for n in names if n.endswith(".png")])
+        self.assertTrue([n for n in names if n.endswith("research.json")])
+        with self.assertRaises(SystemExit):
+            run(["backup", "--jobs-dir", str(base), "--out", str(base / "inside")])
+        bad = out / "other.zip"
+        with zipfile.ZipFile(bad, "w") as z:
+            z.writestr("../escape.txt", "x")
+        with self.assertRaises(SystemExit):
+            run(["restore", "--jobs-dir", str(base), "--from", str(bad)])
+        evil = out / "evil.zip"
+        with zipfile.ZipFile(evil, "w") as z:
+            z.writestr("aio-backup.json", json.dumps({"latest_event": "2099-01-01T00:00:00+00:00"}))
+            z.writestr("../escape.txt", "x")
+        with self.assertRaises(SystemExit) as stop:
+            run(["restore", "--jobs-dir", str(base), "--from", str(evil)])
+        self.assertIn("保存先の外へ書き出す名前があります", str(stop.exception))
+        self.assertFalse((base.parent / "escape.txt").exists())
