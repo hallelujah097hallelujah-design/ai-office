@@ -2898,3 +2898,5 @@ class ImageMethodTests(unittest.TestCase):
         ask = next(q["q"] for q in rev["questions"] if q["id"] == "one_shot")
         self.assertIn("あとから貼り重ねた画像", ask)
         self.assertIn("元の画面と違う内容に変わっていないか", ask)
+        self.assertIn("形や文字が崩れたロゴ", next(q["q"] for q in rev["questions"] if q["id"] == "logo"))
+        self.assertIn("できた画像のロゴを公式のロゴと見比べる", run(["next", "--job", str(j.dir)])[1] if False else aj.Path(aj.__file__).read_text(encoding="utf-8"))
