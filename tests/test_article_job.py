@@ -2482,7 +2482,7 @@ class AssetSettingAndImageWeightTests(unittest.TestCase):
 
 
 TALK = ('<!-- wp:loos/balloon {"balloonID":"1"} -->\n<p>ケノンって、結局どこで買うのが一番安いの？</p>\n<!-- /wp:loos/balloon -->\n'
-        '<!-- wp:loos/balloon {"balloonID":"2"} -->\n<p>公式ショップなら69,800円で、保証も3年付きます。</p>\n<!-- /wp:loos/balloon -->\n')
+        '<!-- wp:loos/balloon {"balloonID":"2"} -->\n<p>公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。</p>\n<!-- /wp:loos/balloon -->\n')
 
 
 class TalkJob(Job):
@@ -2508,7 +2508,7 @@ class TalkTests(unittest.TestCase):
     """会話形式：H2ごとに、読者役→案内役の1往復。読者役の言葉は、リサーチで分かった疑問から取る。"""
 
     H2 = "ケノンの価格は公式ショップで69,800円"
-    ROW = {"h2": H2, "reader": "ケノンって、結局どこで買うのが一番安いの？", "guide": "公式ショップなら69,800円で、保証も3年付きます。", "basis": QUESTIONS[0]}
+    ROW = {"h2": H2, "reader": "ケノンって、結局どこで買うのが一番安いの？", "guide": "公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。", "basis": QUESTIONS[0]}
 
     def with_talk(self, at="MARK1\n"):
         return DRAFT.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価格 -->").replace("<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->", "<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->\n" + TALK, 1)
@@ -2537,7 +2537,7 @@ class TalkTests(unittest.TestCase):
         self.assertIn("本文の吹き出しが、meta.json の talk の記録", out)
         code, out = j.write(self.with_talk(), [dict(self.ROW, reader="安い？")])
         self.assertEqual(code, 1)
-        self.assertIn("読者役は8〜80字、案内役は20〜140字にしてください", out)
+        self.assertIn("読者役は8〜80字、案内役は20〜160字にしてください", out)
         # まとめ・よくある質問・導入文には置かない
         code, out = j.write(self.with_talk().replace("<!-- 画像候補：図解｜ケノンの保証 -->", "<!-- 画像候補：図解｜ケノンの保証 -->\n" + TALK), [self.ROW])
         self.assertEqual(code, 1)
@@ -2581,3 +2581,40 @@ class TalkTests(unittest.TestCase):
         run(["plan", "--jobs-dir", str(base), "--floor", "新しいサイト", "--style-add", str(base / "own.png")])
         self.assertEqual(aj.style_samples(base, "新しいサイト"), ["own.png"])
         self.assertEqual(aj.style_samples(base, "別のサイト"), ["sample.png"])
+
+
+class TalkPersonaTests(unittest.TestCase):
+    """案内役の返事に人格が出ているか。本人が決めた会話の見本を、指示と確認に使う。"""
+
+    def test_flat_reply_is_rejected_and_owner_examples_are_shown_to_the_writer(self):
+        j = TalkJob(self)
+        base = j.tmp.name
+        with self.assertRaises(SystemExit):
+            run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--talk-example", "区切りのない見本"])
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--talk-example",
+             "新作のプリン、近所のセブンにあるか先に知りたいんだけど…アプリで調べることできる？|できますよ！新作プリン早く食べてみたいですよね！食べたい商品名がもう決まっているなら、公式アプリの右下の「商品」から探せますので、試してみてくださいね！"])
+        k = TalkJob.__new__(TalkJob)
+        k.tmp, k.sup = j.tmp, False
+        run(["start", "--jobs-dir", base, "--floor", "floor-1", "--keyword", "ケノン 保証", "--site", "https://example.com", "--supervise", "off"])
+        k.dir = next(p for p in Path(base).iterdir() if (p / "job.json").is_file() and json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"] == "ケノン 保証")
+        self.assertEqual(len(json.loads((k.dir / "job.json").read_text(encoding="utf-8"))["talk"]["examples"]), 1)
+        self.assertNotIn("examples", json.loads((j.dir / "job.json").read_text(encoding="utf-8"))["talk"])   # 先に始めた記事は、そのときの設定のまま
+        j.through("write")
+        k_brief = aj.talk_line(json.loads((k.dir / "job.json").read_text(encoding="utf-8")))
+        self.assertIn("会話の見本（本人が決めた人格のレベル。この温度・語尾・長さにそろえる。内容は写さない）：ミナ「新作のプリン", k_brief)
+        self.assertIn("→ コウ先生「できますよ！新作プリン早く食べてみたいですよね！", k_brief)
+        self.assertIn("①ひとことで答える（「できますよ！」）②読者の気持ちに一言寄り添う", run(["next", "--job", str(j.dir)])[1])
+        flat = "公式ショップなら69,800円で買えます。保証は3年付きます。"
+        article = TalkTests.with_talk(TalkTests).replace("公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。", flat)
+        code, out = j.write(article, [dict(TalkTests.ROW, guide=flat)])
+        self.assertEqual(code, 1)
+        self.assertIn("案内役「コウ先生」の返事が、説明文と同じ調子です", out)
+        self.assertEqual(j.write(TalkTests.with_talk(TalkTests), [TalkTests.ROW])[0], 0)
+
+    def test_owner_example_itself_passes_the_tone_check(self):
+        said = "できますよ！新作プリン早く食べてみたいですよね！食べたい商品名がもう決まっているなら、公式アプリの右下の「商品」から、行く店が決まっているなら左上の「店舗検索」から探せますので、試してみてくださいね！"
+        self.assertLessEqual(len(said), aj.TALK_MAX["guide"])
+        parts = [x.strip() for x in re.split(r"(?<=[。！？!?♪])", said) if x.strip()]
+        self.assertTrue(len(parts) >= 2 and any(aj.TALK_WARM.search(x.rstrip("。")) for x in parts))
+        flat = [x.strip() for x in re.split(r"(?<=[。！？!?♪])", "見られます。商品名が決まっているなら右下の「商品」、行く店が決まっているなら左上の「店舗検索」から探します。") if x.strip()]
+        self.assertFalse(any(aj.TALK_WARM.search(x.rstrip("。")) for x in flat))

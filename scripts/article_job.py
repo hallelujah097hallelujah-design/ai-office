@@ -54,7 +54,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16b"
+BUILD = "2026-12-16c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -84,7 +84,8 @@ IMAGE_MAX_BYTES = 400 * 1024   # 記事に置く画像1枚の上限
 FAQ_BLOCK = re.compile(r"wp:loos/faq|swell-block-faq|FAQPage|faq-block", re.I)
 # 会話の吹き出し1つ分。SWELLのふきだしブロックか、ほかのテーマでは前後を <!-- talk:reader -->…<!-- /talk --> で囲んだもの
 TALK_BLOCK = re.compile(r"<!--\s*wp:[\w-]+/balloon\b.*?<!--\s*/wp:[\w-]+/balloon\s*-->|<!--\s*talk:(?:reader|guide)\s*-->.*?<!--\s*/talk\s*-->", re.S | re.I)
-TALK_MAX = {"reader": 80, "guide": 140}
+TALK_MAX = {"reader": 80, "guide": 160}
+TALK_WARM = re.compile(r"(よ|ね|よね|な|か)[！!♪]*$|[！!♪]$")   # 話しかける語尾。説明文と同じ「〜です。」「〜ます。」だけの返事を見分ける
 NOT_MAIN = re.compile(r"まとめ|よくある質問|FAQ|Q&A|Q＆A", re.I)
 DECORATION = re.compile(r"<strong\b|swl-marker|mark_yellow|has-inline-color|<mark\b", re.I)
 STEPS = re.compile(r"手順|方法|流れ|やり方|使い方|申し込み|手続き")
@@ -359,6 +360,10 @@ def talk_check(job, d, html, meta):
         reader, guide, basis = text_of(row.get("reader")), text_of(row.get("guide")), tidy(row.get("basis"))
         if not 8 <= len(reader) <= TALK_MAX["reader"] or not 20 <= len(guide) <= TALK_MAX["guide"]:
             errors.append(f"{label}：読者役は8〜{TALK_MAX['reader']}字、案内役は20〜{TALK_MAX['guide']}字にしてください（いま読者役{len(reader)}字・案内役{len(guide)}字）。長い説明は本文に書きます")
+        said = [x.strip() for x in re.split(r"(?<=[。！？!?♪])", guide) if x.strip()]
+        if len(said) < 2 or not any(TALK_WARM.search(x.rstrip("。")) for x in said):
+            errors.append(f"{label}：案内役「{guide_name}」の返事が、説明文と同じ調子です（{guide[:28]}…）。人格が出るように、ひとことで答える→読者の気持ちに一言寄り添う→具体的な答え→背中を押す一言、の流れで、"
+                          "話しかける語尾（〜ですよ！／〜ですよね／〜してみてくださいね）で書いてください。会話の見本があれば、その温度にそろえます")
         if tidy(reader) not in tidy(blocks[0].group(0)) or tidy(guide) not in tidy(blocks[1].group(0)):
             errors.append(f"{label}：本文の吹き出しが、meta.json の talk の記録（1つ目＝読者役、2つ目＝案内役）と合いません")
         if len(basis) < 5 or not any(basis in k or k in basis for k in known if len(k) >= 5):
@@ -2517,7 +2522,8 @@ def review_plan(job, d, stage, basis):
             {"id": "intent", "q": f"検索意図「{text_of(load('research.json').get('intent'))}」に、本文が答えているか", "answer": None, "note": ""}]
         if isinstance(job.get("talk"), dict):
             questions.append({"id": "talk", "q": "会話を声に出して読む。読者役が、検索する人が実際に口にしそうな言葉で、その見出しの疑問を言っているか（説明口調・記事の都合の質問になっていないか）。"
-                                                 "案内役が、その見出しの結論を先に答えているか。記事全体が、案内役の同じ人格・同じ口調で書かれているか。会話が本文の言い換えだけで、読み進めたくなる引っかかりがない見出しがあれば差し戻す",
+                                                 "案内役が、その見出しの結論を先に答えているか。記事全体が、案内役の同じ人格・同じ口調で書かれているか。案内役の返事が、ひとことの答え→気持ちへの一言→具体的な答え→背中を押す一言、になっているか。" + ("会話の見本と読み比べ、同じ温度か。" if job["talk"].get("examples") else "")
+                                                 + "説明文と同じ調子の返事や、本文の言い換えだけで読み進めたくなる引っかかりがない会話が1つでもあれば差し戻す",
                               "answer": None, "note": ""})
     elif stage == "finish":
         for h in pick(job, stage, basis, h2_list(read_text(d / "article_finished.html")), 2):
@@ -2792,13 +2798,17 @@ def talk_line(job):
     if not isinstance(talk, dict):
         return ""
     reader, guide = text_of(talk.get("reader")), text_of(talk.get("guide"))
+    examples = "".join(f"\n  ・会話の見本（本人が決めた人格のレベル。この温度・語尾・長さにそろえる。内容は写さない）：{reader}「{text_of(e.get('reader'))}」→ {guide}「{text_of(e.get('guide'))}」"
+                       for e in talk.get("examples", []) if isinstance(e, dict))
     return f"""
 
 会話形式（このサイトは、読者役「{reader}」と案内役「{guide}」の2人で進める）
   ・記事全体を、案内役「{guide}」の人格で書く。{("人格：" + text_of(talk.get("guide_note")) + "。") if text_of(talk.get("guide_note")) else ""}文体見本の語り口にそろえ、最初から最後まで同じ人が話しているように書く。していない体験を「試した」「私も経験した」と書かない（調べて分かった立場で話す）。
   ・読者役「{reader}」は、リサーチで分かった「このキーワードで検索する人」。reader_questions・PAA・知恵袋の言い回しから、その人が実際に口にしそうな言葉で話す。
   ・まとめ・よくある質問を除くすべてのH2のすぐ下（H3より前）に、読者役→案内役の順で1往復だけ会話を置く。導入文・H3・まとめ・よくある質問には置かない。
-  ・読者役は{TALK_MAX["reader"]}字まで。その見出しで一番知りたい疑問か不安を、話し言葉で言う。案内役は{TALK_MAX["guide"]}字まで。その見出しの結論を、先に答える。
+  ・読者役は{TALK_MAX["reader"]}字まで。その見出しで一番知りたい疑問か不安を、友だちに聞くような話し言葉で言う（「〜なんだけど…」「〜できる？」）。「〜について教えてください」のような、記事の都合の質問にしない。
+  ・案内役は{TALK_MAX["guide"]}字まで。返事は、①ひとことで答える（「できますよ！」）②読者の気持ちに一言寄り添う（「早く食べてみたいですよね！」）③その見出しの具体的な答え ④背中を押す一言（「試してみてくださいね！」）の流れにする。
+  ・悪い例（人格が出ていない。説明文と同じ調子）：「見られます。商品名が決まっているなら右下の『商品』、行く店が決まっているなら左上の『店舗検索』から探します。」{examples}
   ・会話のすぐ下の本文も、結論から書く（会話で答えたから本文では省く、をしない）。会話を消しても記事が成り立つようにする。
   ・会話は、テーマのふきだしブロックで書く。SWELLなら <!-- wp:loos/balloon … -->。ほかのテーマは、ふきだしの前後を <!-- talk:reader -->…<!-- /talk --> と <!-- talk:guide -->…<!-- /talk --> で囲む。
   ・meta.json の talk に、H2ごとに {{"h2": 見出しの文, "reader": 読者役の言葉, "guide": 案内役の返事, "basis": もとにした疑問（reader_questions か paa の文をそのまま）}} を書く。"""
@@ -3524,6 +3534,12 @@ def cmd_plan(a):
             if len(names) != 2 or names[0] == names[1]:
                 sys.exit("--talk には、読者役と案内役の名前を、カンマで区切って2つ書いてください（例：--talk \"ミナ,コウ先生\"）。やめるときは --talk off")
             site["talk"] = dict(site.get("talk") if isinstance(site.get("talk"), dict) else {}, reader=names[0], guide=names[1])
+        for pair in a.talk_example or []:
+            parts = [x.strip() for x in re.split(r"[|｜]", pair) if x.strip()]
+            if not isinstance(site.get("talk"), dict) or len(parts) != 2:
+                sys.exit("--talk-example は、--talk で読者役と案内役を決めてから、\"読者役の言葉|案内役の返事\" の形で書いてください")
+            examples = [e for e in site["talk"].get("examples", []) if isinstance(e, dict)]
+            site["talk"]["examples"] = (examples + [{"reader": parts[0][:200], "guide": parts[1][:300]}])[-5:]
         if text_of(a.talk_note).strip():
             if not isinstance(site.get("talk"), dict):
                 sys.exit("--talk-note は、--talk で読者役と案内役を決めてから使います")
@@ -3734,6 +3750,7 @@ def main(argv=None):
     s.add_argument("--assets-reason", default="", help="--assets no_official のとき：本人の指示の文面")
     s.add_argument("--talk", default="", help="会話形式にする：読者役と案内役の名前をカンマで区切る（例：\"ミナ,コウ先生\"）。やめるときは off")
     s.add_argument("--talk-note", default="", help="案内役の人格（年代・立場・口調・口ぐせなど）。記事全体をこの人格で書く")
+    s.add_argument("--talk-example", action="append", help="会話の見本（本人が決めた人格のレベル）。\"読者役の言葉|案内役の返事\" の形で、5つまで")
     s.add_argument("--style-add-common", action="append", help="どのサイトにも使うデザイン見本の画像を登録する（サイトごとの見本がないサイトで使われる）")
     s.add_argument("--add", action="append", help="キーワードを足す（何回でも指定できる）")
     s.add_argument("--hints-file", default="", help="キーワードごとのLSI・PAAを書いたJSON（{\"キーワード\": {\"lsi\": [], \"paa\": [], \"source\": \"ラッコキーワード\"}}）")
