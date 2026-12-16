@@ -41,6 +41,7 @@
 内容は、上司の確認（工程1〜4）と、別の実行で行う検品（inspect）が受け持つ。
 """
 import argparse
+import unicodedata
 import contextlib
 import base64
 import hashlib
@@ -61,7 +62,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-17a"
+BUILD = "2026-12-17b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -236,9 +237,9 @@ def heading_answers(html):
     for i, (level, text, _, end) in enumerate(heads):
         if level > 3:
             continue
-        if re.fullmatch(r"(よくある質問|FAQ|Q&A|Q＆A)", text, flags=re.I):
-            continue  # よくある質問の入れ物。中身はFAQブロックで作る
-        bare = text == "まとめ"
+        if FAQ_HEAD.search(text) and len(text) <= 40:
+            continue  # よくある質問の入れ物（「〇〇のよくある質問」）。中身はFAQブロックで作る
+        bare = bool(re.fullmatch(r".{0,30}まとめ", text))  # 「まとめ」「〇〇の解約まとめ」
         part = re.split(r"[？?]", text)[-1] if re.search(r"[？?].{6,}$", text) else text  # 「質問？答え」の形は、答えの部分を見る
         if not bare and (ASKING.search(text) or not ANSWER.search(part)):
             empty.append(text)
@@ -306,6 +307,36 @@ def structure_check(html, meta=None):
 CREDIT_LEAD = re.compile(r"(アイキャッチ|出典|画像の出典|写真の出典|図解の根拠|編集図解)")
 
 
+def squash(value):
+    """表記のゆれ（全角・半角、空白、中黒、ハイフン、大文字・小文字）をならす。"""
+    return re.sub(r"[\s　・･\-‐‑–—―]", "", unicodedata.normalize("NFKC", text_of(value))).lower()
+
+
+def main_terms(job, d):
+    """この記事のメインの商標ワード（検索する人の呼び名）と、同じものとして扱う正式名称・通称。商標のないキーワードは空。"""
+    res = json_file(Path(d) / "research.json", {})
+    names = [text_of(n) for n in res.get("official_names", []) if text_of(n)] if isinstance(res.get("official_names"), list) else []
+    lead = text_of(res.get("main_term"))
+    if not lead:
+        if len(text_of(res.get("main_term_none"))) >= 10:
+            return []
+        inside = sorted((n for n in names if len(squash(n)) >= 2 and squash(n) in squash(job["keyword"])), key=lambda n: -len(squash(n)))
+        lead = inside[0] if inside else (job["keyword"].split() or [""])[0]   # 記録がない古い作業票は、キーワードから読む
+    return [t for t in dict.fromkeys([lead] + names) if len(squash(t)) >= 2]
+
+
+def brand_h2_check(job, d, html):
+    """すべてのH2（まとめ・よくある質問も）に、メインの商標ワードが入っているか。"""
+    terms = main_terms(job, d)
+    missing = [h for h in h2_list(html) if not any(squash(t) in squash(h) for t in terms)] if terms else []
+    if not missing:
+        return []
+    also = f"（「{'」「'.join(terms[1:3])}」でもよい）" if len(terms) > 1 else ""
+    return [f"メインの商標ワード「{terms[0]}」が入っていないH2が{len(missing)}本あります（{'／'.join(h[:18] for h in missing[:4])}）。"
+            f"H2には、まとめ・よくある質問も含めて、必ず「{terms[0]}」を入れてください{also}。頭に付けるだけにせず、結論の文の中に自然に入れます"
+            f"（例：「解約は発送予定日の前日まで」→「{terms[0]}の解約は発送予定日の前日まで」、「よくある質問」→「{terms[0]}のよくある質問」）"]
+
+
 def layout_check(html):
     """本文の並びを確かめる。出典は記事の一番最後。よくある質問は、まとめの前に自分のH2で置く。"""
     errors = []
@@ -321,10 +352,10 @@ def layout_check(html):
     if faq and heads:
         above = [t for t, pos in heads if pos < faq.start()]
         owner = above[-1] if above else ""
-        closing = [pos for t, pos in heads if t.startswith("まとめ")]
-        if not re.fullmatch(r"(よくある質問|FAQ|Q&A|Q＆A)", owner, flags=re.I) or (closing and closing[0] < faq.start()):
+        closing = [pos for t, pos in heads if "まとめ" in t]
+        if not (FAQ_HEAD.search(owner) and len(owner) <= 40) or (closing and closing[0] < faq.start()):
             errors.append(f"よくある質問のブロックが、{'H2「' + owner[:20] + '」の下' if owner else '最初のH2より前'}にあります。"
-                          "まとめの前に H2「よくある質問」（この文字だけ）を置き、その下にFAQブロックを入れてください。まとめは、記事の最後のH2にします")
+                          "まとめの前に、よくある質問だけのH2（例：「〇〇のよくある質問」。〇〇はメインの商標ワード）を置き、その下にFAQブロックを入れてください。まとめは、記事の最後のH2にします")
     return errors
 
 
@@ -386,6 +417,9 @@ def talk_spots(html):
     return out
 
 
+SPEAKER_LEAD = re.compile(r"^\s*(?:【[^】]{1,14}】|［[^］]{1,14}］|[^\s：:「」。、！？!?（(]{1,14}\s*[：:])")
+
+
 def talk_check(job, d, html, meta):
     """会話形式のサイト：見出し（H2・H3）ごとに、内容の最後に読者役→案内役の1往復があるか。読者役の言葉が、リサーチで分かった疑問に基づいているか。"""
     talk = job.get("talk")
@@ -419,6 +453,10 @@ def talk_check(job, d, html, meta):
         if len(said) < 2 or not any(TALK_WARM.search(x.rstrip("。")) for x in said):
             errors.append(f"{label}：案内役「{guide_name}」の返事が、説明文と同じ調子です（{guide[:28]}…）。人格が出るように、ひとことで答える→読者の気持ちに一言寄り添う→具体的な答え→背中を押す一言、の流れで、"
                           "話しかける語尾（〜ですよ！／〜ですよね／〜してみてくださいね）で書いてください。会話の見本があれば、その温度にそろえます")
+        named = [x for x in (strip_tags(blocks[0].group(0)), strip_tags(blocks[1].group(0)), reader, guide) if SPEAKER_LEAD.match(x)]
+        if named:
+            errors.append(f"{label}：吹き出しの中に、話す人の名前やコロンが入っています（{named[0][:14]}…）。吹き出しには、話す言葉だけを書いてください。"
+                          f"「{reader_name}：」「{guide_name}：」のような名前・コロン・【名前】は入れません（だれの言葉かは、吹き出しの向きで分かります）")
         if tidy(reader) not in tidy(blocks[0].group(0)) or tidy(guide) not in tidy(blocks[1].group(0)):
             errors.append(f"{label}：本文の吹き出しが、meta.json の talk の記録（1つ目＝読者役、2つ目＝案内役）と合いません")
         if len(basis) < 5 or not any(basis in k or k in basis for k in known if len(k) >= 5):
@@ -809,12 +847,12 @@ def h2_list(html):
     return [strip_tags(m) for m in re.findall(r"<h2\b[^>]*>(.*?)</h2>", html, flags=re.S | re.I)]
 
 
-FAQ_HEAD = re.compile(r"\s*(よくある質問|FAQ|Q&A|Q＆A)\s*", re.I)
+FAQ_HEAD = re.compile(r"よくある質問|FAQ|Q\s*[&＆]\s*A", re.I)
 
 
 def pictured_h2(html):
     """画像を置くH2。よくある質問の入れ物のH2には、画像を作らない。"""
-    return [h for h in h2_list(html) if not FAQ_HEAD.fullmatch(h)]
+    return [h for h in h2_list(html) if not FAQ_HEAD.search(h)]
 
 
 def image_size(path):
@@ -912,6 +950,10 @@ def review_views(d):
 OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "self_return", "resume")
 BACK_KINDS = ("inspect_return", "self_return")
 HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
+# 決まりで答えが出ていること。本人に聞かずに進める
+SETTLED = re.compile(r"公式素材|素材の(?:指定|許可|判断|可否)|(?:図解|イラスト).{0,10}(?:許可|判断|可否|指定)|オリジナル(?:の)?図解|ロゴ.{0,10}(?:許可|指定|判断)|(?:縦|横)(?:長|画像).{0,14}(?:作り直|判断|許可)")
+SETTLED_NOTE = ("公式素材の使用は、本人が許可済みです。手に入らない素材や、公式と同じに出せないロゴは、本人に聞かずに、正式名称を文字で入れたオリジナルの画像（図解・写真）で進めます。"
+                "画像の寸法は、フロアの設定（標準はアイキャッチも本文も1200×630）どおりに作り直します。")
 DROP_KINDS = {"duplicate": "同じ検索意図の記事がある", "evidence": "根拠が足りない", "other": "そのほか"}
 
 
@@ -2217,6 +2259,12 @@ def check_research(job, d, run_id=None):
     names = [n for n in r.get("official_names", []) if text_of(n)] if isinstance(r.get("official_names"), list) else []
     if not names:
         errors.append("official_names に、本文と画像で使う正式名称（と公式の通称）を入れてください")
+    lead = text_of(r.get("main_term"))
+    if lead and squash(lead) not in squash(job["keyword"]):
+        errors.append(f"main_term「{lead}」が、キーワード「{job['keyword']}」に入っていません。main_term には、検索する人が打つ商標の呼び名（キーワードの中の語）を書いてください")
+    elif not lead and len(text_of(r.get("main_term_none"))) < 10:
+        errors.append("main_term に、この記事のメインの商標ワード（検索する人が打つ商品名・サービス名・店名。例：キーワードが「H2 ONEST 解約」なら H2 ONEST）を書いてください。"
+                      "すべてのH2に入れる語になります。キーワードに商標がないときだけ、main_term を空にして、main_term_none に理由を書きます")
     dup = r.get("duplicate_check") if isinstance(r.get("duplicate_check"), dict) else {}
     if dup.get("checked") is not True:
         errors.append("duplicate_check.checked が true ではありません。公開・下書き・予約・制作中の記事と重複を確認してください")
@@ -2491,7 +2539,7 @@ def check_write(job, d, run_id=None):
                 kind = ""
             errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
             found, noted, _ = structure_check(html, meta)
-            errors += found + heading_answers(html) + layout_check(html) + intro_check(html, meta) + jump_check(html)
+            errors += found + heading_answers(html) + layout_check(html) + intro_check(html, meta) + jump_check(html) + brand_h2_check(job, d, html)
             official_urls = {text_of(o.get("url")).split("#")[0].rstrip("/") for o in research_rows(d, "official") if is_url(o.get("url"))}
             errors += name_and_official_check(html, names, job["keyword"], meta, official_urls)
             flags += noted
@@ -2564,7 +2612,7 @@ def check_finish(job, d, run_id=None):
         errors.append("article_finished.html（装飾済みの本文）がありません")
     else:
         html = fin.read_text(encoding="utf-8", errors="replace")
-        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html) + decor_check(job, html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html) + decor_check(job, html) + brand_h2_check(job, d, html)
         args = ["--file", str(fin), "--names", ",".join(names + job["keyword"].split()[:1])] + (["--requests", str(req)] if req.is_file() else [])
         run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
         if len(DECORATION.findall(html)) < 3:
@@ -2703,7 +2751,7 @@ def check_draft(job, d, run_id=None):
         for needle, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("GPT依頼", "画像依頼の目印"), ("画像候補", "画像候補の目印"), ("装飾候補", "装飾候補の目印")):
             if needle in html:
                 errors.append(f"{label}が本文に残っています。確認済みのものへ置き換えるか、削除してください")
-        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html) + decor_check(job, html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html) + decor_check(job, html) + brand_h2_check(job, d, html)
         heads, imgs = len(pictured_h2(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
@@ -2954,7 +3002,7 @@ def review_plan(job, d, stage, basis):
                                      "条件の違いや小さな疑問をH2で横に並べていないか。H3を作るためだけのH3や、H4以降の見出しがないか", "answer": None, "note": ""},
             {"id": "toc", "q": "目次（H2とH3の一覧）だけを読んで、検索した人の疑問の答えが分かるか。質問のまま・話題だけの見出しが残っていないか。"
                                "各見出しの直下200字以内に、その見出しの結論が、結論→理由→具体例→結論の順で書かれているか", "answer": None, "note": ""},
-            {"id": "headings", "q": "見出しが、検索する人の言葉で内容を表しているか（商標名を無理に頭へ付けた不自然な文や、命令のような文になっていないか）", "answer": None, "note": ""},
+            {"id": "headings", "q": "すべてのH2（まとめ・よくある質問も）にメインの商標ワードが入り、検索する人の言葉で結論を表しているか（商標ワードを入れたせいで不自然な日本語になっていないか、命令のような文になっていないか）", "answer": None, "note": ""},
             {"id": "dead_end", "q": "「確認できない」「公式で確認」で終わる箇所や、互いに食い違う説明がなく、分からない点は読者が次に取る行動まで書いてあるか", "answer": None, "note": ""},
             {"id": "intent", "q": f"検索意図「{text_of(load('research.json').get('intent'))}」に、本文が答えているか", "answer": None, "note": ""}]
         if isinstance(job.get("talk"), dict):
@@ -3166,6 +3214,7 @@ def seed(job, d, stage):
         hint = hint if isinstance(hint, dict) else {}
         put("research.json", {
             "is_template": True, "keyword": job["keyword"], "intent": "", "answer": {"text": "", "source_url": ""}, "type": "", "official_names": [],
+            "main_term": "", "main_term_none": "",
             "reader_questions": [{"q": "", "worst": False}],
             "conditions": [{"text": "", "must": True}, {"text": "", "must": False}],
             "lsi": hint.get("lsi", []), "paa": hint.get("paa", []), "hint_source": text_of(hint.get("source")), "hints_shortfall": {"reason": "", "tried": []},
@@ -3256,6 +3305,7 @@ def talk_line(job):
   ・悪い例（人格が出ていない。説明文と同じ調子）：「見られます。商品名が決まっているなら右下の『商品』、行く店が決まっているなら左上の『店舗検索』から探します。」{examples}
   ・見出しのすぐ下の本文は、結論から書く（あとの会話で答えるから本文では省く、をしない）。会話を消しても記事が成り立つようにする。
   ・案内役の返事の中の答えの語（できる・できない、金額、期限、押す場所）に、赤太字・太字・黄色マーカーを入れる（装飾は仕上げの工程で付ける）。
+  ・吹き出しの中には、話す言葉だけを書く。「{reader}：」「{guide}：」のような名前・コロン・【名前】を入れない（だれの言葉かは、吹き出しの向きで分かる）。
   ・会話は、テーマのふきだしブロックで書く。SWELLなら <!-- wp:loos/balloon … -->。ほかのテーマは、ふきだしの前後を <!-- talk:reader -->…<!-- /talk --> と <!-- talk:guide -->…<!-- /talk --> で囲む。
   ・meta.json の talk に、見出し（H2・H3）ごとに {{"heading": 見出しの文, "reader": 読者役の言葉, "guide": 案内役の返事, "basis": もとにした疑問（reader_questions・paa・lsi・situations・conditions の文をそのまま）}} を書く。"""
 
@@ -3494,6 +3544,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     導入文か最初のH2の中に、状況別の早見（状況ごとに、やること・期限・費用が分かる箇条書きか表）を置く。「人によります」「場合によります」で終わらせない。
     表は、比べる項目が2つ以上あって、表のほうが見やすく伝わるときに使う（商品や料金の説明、条件の比較）。無理には使わない。
   ・検索上位が評価されている点（research.json の serp_diff）を満たしたうえで、上位記事にない情報を足す。
+  ・すべてのH2に、メインの商標ワード（research.json の main_term）を入れる。まとめ・よくある質問のH2も同じ（「〇〇の解約まとめ」「〇〇のよくある質問」）。頭に付けるだけにせず、結論の文の中に自然に入れる。
   ・見出しに結論を入れる：H2とH3は、質問や話題のままにせず、答えを入れる（「解約はいつまで？」→「解約は次回お届け予定日の10日前まで」、「解約方法」→「解約方法は電話のみ。受付は平日10〜18時」）。
     目次だけを読んでも、検索した人が答えを得られるようにする。よくある質問は、見出しではなくFAQブロックで作る。
   ・見出しの直下200字以内に、その見出しの結論を書く。順番は、結論→理由→具体例や条件→結論・次の行動。「ここでは〜を解説します」「〜を見ていきましょう」で始めない。見出しに入れた数字は、直下でも書く。
@@ -3508,7 +3559,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・楽天・Amazon・Yahoo!ショッピングのレビューは、本文に引用もリンクもしない。出どころ（動画のコメント、質問サイト等）を本文に書かない。
   ・LSIの語と、検索の目的に合うPAAの質問に、本文で答える。目的と違う質問は答えず、coverage の skip_reason に理由を書く（上司が、外してよい質問かを確かめる）。答えた見出しと、答えになっている本文の一文を coverage に、触れない語は理由を lsi_skip に書く。
     目的に合うPAAの質問は「よくある質問」として、テーマのFAQブロックで3問以上入れる（足りない分は読者の疑問から選ぶ。導入文と同じ内容の1問だけにしない）。
-    置く場所は、まとめの前。H2「よくある質問」（この文字だけ）を置き、その下に入れる。まとめを記事の最後のH2にする。
+    置く場所は、まとめの前。よくある質問だけのH2（「〇〇のよくある質問」。〇〇はメインの商標ワード）を置き、その下に入れる。まとめを記事の最後のH2にする。
   ・公式の案内（日付の例、締め切り、金額）は、そのまま伝える。記事の側で計算し直して、公式と違うことを書かない。食い違って見えるときは、公式の例を紹介したうえで、安全な側の行動を1つだけ示す。
   ・解約や申し込みの記事では、電話や問い合わせで伝えること・用意するもの（会員情報など）と、聞かれること（理由を聞かれるか、引き止めがあるか）を書く。
   ・meta.json の coverage にある【必須】の話題（このキーワードの種類で、検索する人が必ず知りたがること）を、H2かH3の見出しにして答える（小さな話題は、関係するH2の下のH3にまとめる）。
@@ -3950,6 +4001,8 @@ def cmd_hold(a):
     job = load_job(d)
     if len(a.reason.strip()) < 8:
         sys.exit("--reason に、保留にする理由と次に確かめることを書いてください")
+    if a.kind == "owner" and SETTLED.search(a.reason):
+        sys.exit("この理由では、本人待ちにできません（決まりで答えが出ています）。" + SETTLED_NOTE + "保留にせず、そのまま進めてください")
     job.update(state="held", hold_kind=a.kind, hold_reason=a.reason.strip(), held_at=now(), updated_at=now())
     job.pop("drop_kind", None)
     log(job, "hold", reasons=[a.reason.strip()], hold_kind=a.kind)
@@ -4342,7 +4395,12 @@ def cmd_today(a):
             print(f"  {d}｜{j['keyword']}｜工程{STAGES.index(j['stage']) + 1}/7｜保留から{days}日｜{text_of(j.get('hold_reason'))[:70]}")
         if len(review) > 8:
             print(f"  ほか{len(review) - 8}件（status --open で全件）")
-    owner = [j for j, _ in held if j.get("hold_kind") == "owner"]
+    settled = [(j, d) for j, d in held if j.get("hold_kind") == "owner" and SETTLED.search(text_of(j.get("hold_reason")))]
+    if settled:
+        print(f"\n本人待ちのうち{len(settled)}件は、決まりで答えが出ています。本人の返事を待たずに、resume して進めます。\n  " + SETTLED_NOTE)
+        for j, d in settled[:10]:
+            print(f"  {j['floor_id']}｜{j['keyword']}｜{text_of(j.get('hold_reason'))[:50]}\n    → {me} resume --job {d}")
+    owner = [j for j, _ in held if j.get("hold_kind") == "owner" and not SETTLED.search(text_of(j.get("hold_reason")))]
     if owner:
         print(f"\n本人待ちの保留：{len(owner)}件（1日のまとめに、まとめて1回だけ載せる。返事を待つあいだも、ほかの記事を進める）")
     memo, suspect = json_file(base / "reconcile.json", {}), {}

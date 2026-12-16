@@ -49,13 +49,13 @@ MARK1
 <ul class="wp-block-list has-border -border01"><li><strong>価格は69,800円</strong></li><li>保証は3年</li></ul>
 <!-- /wp:list -->
 <!-- wp:heading -->
-<h2 class="wp-block-heading" id="faq">よくある質問</h2>
+<h2 class="wp-block-heading" id="faq">ケノンのよくある質問</h2>
 <!-- /wp:heading -->
 <!-- wp:loos/faq -->
 <dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt><dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンはどこで買うのが安いですか</dt><dd class="faq_a"><p>ケノンは公式ショップが安いです。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div></dl>
 <!-- /wp:loos/faq -->
 <!-- wp:heading -->
-<h2 class="wp-block-heading" id="matome">まとめ</h2>
+<h2 class="wp-block-heading" id="matome">ケノンの価格まとめ</h2>
 <!-- /wp:heading -->
 MARK2
 <!-- wp:paragraph -->
@@ -100,7 +100,7 @@ def research(youtube=45, chiebukuro=42):
         "originals": [{"text": f"上位記事にない情報{i}", "source_url": "https://example.com/official"} for i in range(1, 4)],
         "situations": SITS, "serp_diff": {"top_have": ["価格と保証の表", "公式ショップとモールの違い"], "lower_lack": ["保証の条件"], "takeaway": "価格と保証を表で比べ、買う店を言い切る記事が上位にある"},
         "other_voices": VOICES if youtube < 40 or chiebukuro < 40 else [],
-        "official_names": ["ケノン"], "duplicate_check": {"checked": True, "existing_url": None},
+        "official_names": ["ケノン"], "main_term": "ケノン", "duplicate_check": {"checked": True, "existing_url": None},
         "serp": {"checked_at": "2026-12-11T09:00:00+09:00", "method": "ブラウザでGoogle検索", "results": [{"rank": i + 1, "url": f"https://media{i}.example.com/kenon", "title": f"記事{i}"} for i in range(10)]},
         "competitors_read": [{"url": f"https://media{i}.example.com/kenon", "chars": 5000 + i, "points": ["価格", "保証"]} for i in range(5)],
         "official": [{"url": "https://example.com/official", "checked_at": "2026-12-11", "facts": ["価格は69,800円"]}],
@@ -209,7 +209,7 @@ class Job:
         self.put("images/h2-02.png", png(1200, 630, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
         self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
-                                 "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
+                                 "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="ケノンの価格まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
 
     def do_draft(self):
         self.put("article_final.html", FINAL)
@@ -351,7 +351,7 @@ class ArticleJobTests(unittest.TestCase):
         data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
         data["body"] = data["body"][:1]
         j.put("images.json", data)
-        self.assertIn("画像のないH2が1個あります：まとめ", j.submit()[1])
+        self.assertIn("画像のないH2が1個あります：ケノンの価格まとめ", j.submit()[1])
         j.do_images()
         j.put("images/h2-02.png", png(1080, 1080, 3))
         self.assertIn("寸法が1080×1080です", j.submit()[1])
@@ -1377,7 +1377,7 @@ class ArticleJobTests(unittest.TestCase):
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 1)
         self.assertIn("H3が1つもなく、H2が", out)
-        j.put("article.html", DRAFT[:cut] + h2("解約できないとき", ["つながらない", "発送済み"]) + DRAFT[cut:])
+        j.put("article.html", DRAFT[:cut] + h2("ケノンを解約できないとき", ["つながらない", "発送済み"]) + DRAFT[cut:])
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 2, out)
         rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
@@ -2551,7 +2551,7 @@ class TalkTests(unittest.TestCase):
     H2 = "ケノンの価格は公式ショップで69,800円"
     ROW = {"h2": H2, "reader": "ケノンって、結局どこで買うのが一番安いの？", "guide": "公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。", "basis": QUESTIONS[0]}
 
-    NEXT = '<!-- wp:heading -->\n<h2 class="wp-block-heading" id="faq">よくある質問</h2>'   # 価格の見出しの内容が終わる所
+    NEXT = '<!-- wp:heading -->\n<h2 class="wp-block-heading" id="faq">ケノンのよくある質問</h2>'   # 価格の見出しの内容が終わる所
     TOP = '<h2 class="wp-block-heading" id="price">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n'
 
     def with_talk(self, html=DRAFT, talk=TALK):
@@ -3374,4 +3374,103 @@ class PoolSetupTests(unittest.TestCase):
             self.assertIn(line, out)
         out = doctor("--confirm", "newchat_image", "--note", "新規チャットで1枚生成し、作業票のフォルダに保存できた")[1]
         self.assertIn("○ 新規チャットで画像を1枚生成し、ファイルとして受け取れた", out)
+
+
+class OwnerFeedbackTests(unittest.TestCase):
+    """本人の指摘：すべてのH2にメインの商標ワードを入れる。吹き出しの中に、名前やコロンを入れない。決まりで答えが出ていることを、本人待ちにしない。"""
+
+    def test_every_h2_carries_the_main_trademark_word(self):
+        j = Job(self)
+        out = j.out
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("すべてのH2に、メインの商標ワード（research.json の main_term）を入れる。まとめ・よくある質問のH2も同じ", brief)
+        self.assertIn("よくある質問だけのH2（「〇〇のよくある質問」。〇〇はメインの商標ワード）", brief)
+        j.do_write()
+        j.put("article.html", DRAFT.replace(">ケノンのよくある質問<", ">よくある質問<").replace(">ケノンの価格まとめ<", ">まとめ<"))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("メインの商標ワード「ケノン」が入っていないH2が2本あります（よくある質問／まとめ）", out)
+        self.assertIn("「よくある質問」→「ケノンのよくある質問」", out)
+        j.put("article.html", DRAFT)
+        self.assertEqual(j.submit()[0], 0)
+        # 表記のゆれ（全角・空白・大文字小文字）と、リサーチで決めた正式名称・通称は、同じ語として読む
+        job = {"keyword": "H2 ONEST 解約"}
+        j.put("research.json", {"main_term": "H2 ONEST", "official_names": ["H2 ONEST", "エイチツーオネスト"]})
+        self.assertEqual(aj.main_terms(job, j.dir), ["H2 ONEST", "エイチツーオネスト"])
+        ok = "<h2>Ｈ２ＯＮＥＳＴの解約は電話かLINE</h2><h2>エイチツーオネストのよくある質問</h2><h2>h2 onestの解約まとめ</h2>"
+        self.assertEqual(aj.brand_h2_check(job, j.dir, ok), [])
+        self.assertIn("入っていないH2が1本", aj.brand_h2_check(job, j.dir, ok + "<h2>公式通販の解約は10日前まで</h2>")[0])
+        # 記録のない古い作業票は、キーワードに入っている正式名称を使う。商標のないキーワードは、理由を書けば対象外
+        j.put("research.json", {"official_names": ["薬用ドクターデオドラント〈医薬部外品〉", "ドクターデオドラント"]})
+        self.assertEqual(aj.main_terms({"keyword": "ドクターデオドラント 解約"}, j.dir)[0], "ドクターデオドラント")
+        j.put("research.json", {"main_term": "", "main_term_none": "商標のない一般的な疑問のキーワードのため", "official_names": ["コンビニ"]})
+        self.assertEqual(aj.brand_h2_check({"keyword": "コンビニ スイーツ 入荷 時間"}, j.dir, "<h2>入荷は深夜と昼前</h2>"), [])
+
+    def test_research_decides_the_main_trademark_word_from_the_keyword(self):
+        j = Job(self)
+        self.assertIn('"main_term": ""', (j.dir / "research.json").read_text(encoding="utf-8"))
+        j.do_research()
+        data = research()
+        data.pop("main_term")
+        j.put("research.json", data)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("main_term に、この記事のメインの商標ワード", out)
+        j.put("research.json", dict(data, main_term="脱毛器"))
+        self.assertIn("main_term「脱毛器」が、キーワード「ケノン 口コミ」に入っていません", j.submit()[1])
+        j.put("research.json", dict(data, main_term="ケノン"))
+        self.assertEqual(j.submit()[0], 0)
+
+    def test_the_boss_checks_that_the_trademark_reads_naturally_in_the_headings(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        j.submit("maker-1")
+        rev = json.loads((j.dir / "reviews" / "write.json").read_text(encoding="utf-8"))
+        q = next(x["q"] for x in rev["questions"] if x["id"] == "headings")
+        self.assertIn("すべてのH2（まとめ・よくある質問も）にメインの商標ワードが入り", q)
+        self.assertNotIn("無理に頭へ付けた", q)
+
+    def test_balloons_hold_only_the_spoken_words_without_a_name_or_colon(self):
+        for bad in ("ミナ：アプリで調べることできる？", "【ミナ】アプリで調べることできる？", "ミナ: アプリで調べることできる？"):
+            self.assertTrue(aj.SPEAKER_LEAD.match(bad), bad)
+        for good in ("アプリで調べることできる？", "できますよ！受付は10:30からなので、朝のうちに見ておくと安心ですよ。", "「定期便」って書いてあるけど、これって解約できる？"):
+            self.assertFalse(aj.SPEAKER_LEAD.match(good), good)
+        j = TalkJob(self)
+        j.through("write")
+        self.assertIn("吹き出しの中には、話す言葉だけを書く。「ミナ：」「コウ先生：」のような名前・コロン・【名前】を入れない", run(["next", "--job", str(j.dir)])[1])
+        named = TALK.replace("<p>ケノンって", "<p>ミナ：ケノンって").replace("<p>公式ショップが一番", "<p>コウ先生：公式ショップが一番")
+        code, out = j.write(TalkTests().with_talk(talk=named), [TalkTests.ROW])
+        self.assertEqual(code, 1)
+        self.assertIn("吹き出しの中に、話す人の名前やコロンが入っています（ミナ：ケノンって", out)
+        self.assertIn("「ミナ：」「コウ先生：」のような名前・コロン・【名前】は入れません", out)
+        code, out = j.write(TalkTests().with_talk(), [dict(TalkTests.ROW, reader="ミナ：" + TalkTests.ROW["reader"])])   # 記録のほうに名前を書いても同じ
+        self.assertEqual(code, 1)
+        self.assertIn("話す人の名前やコロンが入っています", out)
+        self.assertEqual(j.write(TalkTests().with_talk(), [TalkTests.ROW])[0], 0)
+
+    def test_matters_already_settled_by_the_rules_are_not_left_waiting_for_the_owner(self):
+        j = Job(self)
+        j.through("images")
+        for reason in ("使える公式素材の指定か、記事ごとのオリジナル図解の許可が必要", "掲載・加工できる公式素材の指定か、この1本だけ図解にする判断待ち", "縦画像で案内が欠けた。横長1200×630で作り直す判断待ち"):
+            with self.assertRaises(SystemExit) as stop:
+                run(["hold", "--job", str(j.dir), "--kind", "owner", "--reason", reason])
+            self.assertIn("この理由では、本人待ちにできません（決まりで答えが出ています）", str(stop.exception))
+            self.assertIn("正式名称を文字で入れたオリジナルの画像（図解・写真）で進めます", str(stop.exception))
+        self.assertNotEqual(j.job["state"], "held")
+        # 本人にしかできないことは、これまでどおり本人待ちにできる
+        self.assertEqual(run(["hold", "--job", str(j.dir), "--kind", "owner", "--reason", "WordPressの接続が切れていて、本人の再ログインが必要"])[0], 0)
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "1", "--add", "K2"])
+        out = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("本人待ちの保留：1件", out)
+        self.assertNotIn("決まりで答えが出ています", out)
+        # 3.6.0までに本人待ちにしてあった分は、today が「待たずに再開する」と出す
+        job = j.job
+        job["hold_reason"] = "使える公式素材の指定か、記事ごとのオリジナル図解の許可が必要"
+        (j.dir / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        out = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("本人待ちのうち1件は、決まりで答えが出ています。本人の返事を待たずに、resume して進めます", out)
+        self.assertIn(f"resume --job {j.dir}", out)
+        self.assertNotIn("本人待ちの保留：1件", out)
 
