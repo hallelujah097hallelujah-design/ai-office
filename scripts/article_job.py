@@ -40,6 +40,7 @@
 内容は、上司の確認（工程1〜4）と、別の実行で行う検品（inspect）が受け持つ。
 """
 import argparse
+import contextlib
 import base64
 import hashlib
 import io
@@ -59,7 +60,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16k"
+BUILD = "2026-12-16m"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -665,10 +666,44 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def swap_in(path, text):
+    """一時ファイルに書いてから入れ替える。複数の担当が同時に同じファイルを書いても、途中まで書けたファイルを残さない。"""
+    tmp = Path(f"{path}.{os.getpid()}-{os.urandom(3).hex()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 def write_json(path, data):
-    tmp = Path(str(path) + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    swap_in(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+@contextlib.contextmanager
+def locked(base):
+    """保存先で共有しているファイル（ノルマ表・進行ボード）を、1人ずつ読み書きする。記事を並列で進めるための備え。
+    鍵を使えない環境では、そのまま進める（止めない）。"""
+    fh = None
+    try:
+        import fcntl
+        Path(base).mkdir(parents=True, exist_ok=True)
+        fh = open(Path(base) / ".office.lock", "a")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if fh:
+            fh.close()
+        fh = None
+    try:
+        yield
+    finally:
+        if fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
 
 
 def read_json(path, errors, label):
@@ -991,11 +1026,19 @@ def agent_spec(plan):
     return text_of(agents.get("model")) or AGENT_DEFAULT[0], text_of(agents.get("effort")) or AGENT_DEFAULT[1]
 
 
-def agent_note(plan):
+def agent_note(plan, limit=None):
     model, effort = agent_spec(plan)
-    return (f"\n担当の立て方：リサーチ・分析・執筆・上司の確認・検品は、サブエージェントに任せる。運営Dot本体は、配る・受け渡しを記録する・下書き保存と公開を行う・本人へ報告する。"
+    n = max(1, limit or plan.get("parallel") or 5)
+    lead = (f"サブエージェントは同時に{n}つまで。1つのサブエージェントに、1サイトの1記事を、リサーチ → 執筆 → 仕上げ → 画像 → 下書き保存まで通して任せ、{n}サイトを並列で進める。"
+            "同じサイトで同時に進めるのは1記事（ほかに配れるサイトがないときだけ、同じサイトに2本目を配る）。" if n > 1
+            else "同時に進める記事は1本。1つのサブエージェントに、1記事を、リサーチ → 執筆 → 仕上げ → 画像 → 下書き保存まで通して任せる。")
+    return (f"\n担当の立て方（標準）：{lead}"
             f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、指定にいちばん近い、使える組み合わせで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。指定より上の推論レベルへ、勝手に上げない。"
-            "\n記事どうしは並列に進める。1つの記事の中では、調べる仕事（公式情報・検索結果・体験の声）だけを並列にし、執筆 → 検品 → 公開は順番に行う。同じ投稿の編集と公開は、1人ずつ。")
+            "\n運営Dot本体の仕事は、配る（today・start）、上司の確認、公開、本人への報告。運営Dot本体は、記事の成果物を作らない。枠が空いたら、その場ですぐ次のサイトの記事を配る（全員が終わるのを待たない）。"
+            "\n担当は、保存したら自分で submit を実行して機械の検査を通す。「上司の確認待ち」が出たら運営Dot本体へ返し、運営Dot本体が上司として自分で開いて確かめる。確認待ちが重なったら、待ちの長い順に片づける。そのあいだも、ほかの担当は止めない。"
+            "\n検品は、担当とも上司とも別のサブエージェントが行う。担当が下書き保存まで終えて空いた枠で立てる。"
+            "\nサブエージェントから画像の生成やWordPressの接続を使えないときは、その作業だけ運営Dot本体が代わりに行う（止めない）。同じ投稿の編集と公開は、1人ずつ。"
+            "\n調べる仕事（公式情報・検索結果・体験の声）のために別のサブエージェントを立てるのは、枠が空いているときだけにする。")
 
 
 def jst_day(value):
@@ -1290,15 +1333,14 @@ def write_board(base, out_dir=None):
         if out_dir:
             conf["out_dir"] = str(Path(out_dir).expanduser().resolve())
             write_json(conf_path, conf)
-        data = board_data(base)
-        page = board_html(data)
         targets = [base] + ([Path(conf["out_dir"])] if conf.get("out_dir") else [])
-        for target in targets:
-            target.mkdir(parents=True, exist_ok=True)
-            write_json(target / "progress.json", data)
-            tmp = target / "progress.html.tmp"
-            tmp.write_text(page, encoding="utf-8")
-            os.replace(tmp, target / "progress.html")
+        with locked(base):  # 並列の担当が同時に作り直しても、最後に書いた人の内容が最新になる
+            data = board_data(base)
+            page = board_html(data)
+            for target in targets:
+                target.mkdir(parents=True, exist_ok=True)
+                write_json(target / "progress.json", data)
+                swap_in(target / "progress.html", page)
         return f"進行ボード：{targets[-1] / 'progress.html'}（更新済み。{data['totals']['sites']}サイト・{data['totals']['articles']}記事）"
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return f"進行ボードを更新できませんでした（記事の作業は続けられます）：{exc}"
@@ -3064,7 +3106,8 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
 
 def supervisor_request(job, d, stage, info, line):
     """機械の検査に合格したあと、上司に確かめる対象を示す。"""
-    out = [f"◆ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}：機械の検査は合格。上司の確認待ちです（まだ次の工程へは進めません）。"]
+    out = [f"◆ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}：機械の検査は合格。上司の確認待ちです（まだ次の工程へは進めません）。",
+           "  担当へ：ここで手を止め、運営Dot本体（上司）へ「上司の確認待ち」と返す。この先は上司の仕事で、担当は確認の記録を書かない。"]
     if line:
         out.append("  " + line)
     out.append("\n上司が自分で確かめること（担当の報告を信じて済ませない。対象は作業票が選んでいる）")
@@ -3218,14 +3261,24 @@ def brief(job, d):
     head = f"■ 工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]}　｜　キーワード：{job['keyword']}　｜　作業票：{d}"
     done = f"\n終わったら\n  {me} submit --job {d} --run-id <この実行のID>\n合格すると次の工程の指示が出ます。不合格のときは、表示された不足を直して同じコマンドをもう一度実行します。"
     if supervised(job) and stage in PRODUCTION:
-        head += "\n【上司がすること】下の「担当への指示」を、要約も言い換えもせず、そのまま担当（別の実行）に渡す。上司は成果物を作らない。\n\n―― 担当への指示（ここから）――"
+        head += ("\n【上司（運営Dot本体）がすること】この工程は、この記事の担当（サブエージェント）に任せる。担当には作業票の場所と実行IDを渡し、担当自身に next を実行させる"
+                 "（指示を要約したり言い換えたりして渡さない）。上司は成果物を作らない。")
+        if stage == "draft":
+            head += "\n  下書き保存は、この記事の担当が行う。担当のサブエージェントからWordPressの接続を使えないときだけ、運営Dot本体が1記事ずつ代わりに行う（同じ投稿を2人が同時に触らない）。"
+        head += "\n\n―― 担当への指示（ここから）――"
         done = f"""
-保存が終わったら、上司に「保存した」と伝える。submit は上司が実行する。
+保存が終わったら、担当が自分で実行する（機械の検査）
+  {me} submit --job {d} --run-id <担当の実行ID>
+不合格のときは、表示された不足を直して、同じコマンドをもう一度実行する。""" + (f"""
+「上司の確認待ち」と表示されたら、そこで手を止め、運営Dot本体へ「工程{STAGES.index(stage) + 1}：上司の確認待ち」とだけ返す。確認の記録（reviews/）は、担当が書かない。
 ―― 担当への指示（ここまで）――
 
-担当が保存を終えたら、上司が実行する
+担当が「上司の確認待ち」を返したら、上司（運営Dot本体）が実行する
   {me} submit --job {d} --run-id <上司の実行ID> --worker-id <担当の実行ID>
-不合格のときは、表示された不足を言い換えずに担当へ渡し、直ったら同じコマンドをもう一度実行します。""" + ("\n機械の検査に合格すると、上司が自分で確かめる対象が表示されます。" if stage in SUPERVISED else "")
+確かめる対象が表示される。自分で開いて確かめ、reviews/{stage}.json に記入して、同じコマンドをもう一度実行する。差し戻すときは、指摘を言い換えずに担当へ渡す。
+合格したら、同じ担当に次の工程を続けさせる（続けられないときは、新しい担当を立てて next から実行させる）。""" if stage in SUPERVISED else """
+合格したら、運営Dot本体へ「下書き保存まで終わった。検品待ち」と返す。
+―― 担当への指示（ここまで）――""")
     if stage in PRODUCTION[1:]:
         done += (f"\n前の工程の成果物（根拠・本文など）に誤りを見つけたら、この工程で取りつくろわない。その工程へ戻してやり直す（合格の記録は消えない）："
                  f"\n  {me} back --job {d} --to <戻る工程：{'／'.join(PRODUCTION[:PRODUCTION.index(stage)])}> --reason \"<どこが・どう違っていたか>\" --run-id <この実行のID>")
@@ -3236,7 +3289,8 @@ def brief(job, d):
     r, w, f = SKILLS / "yamaken-seo-research", SKILLS / "yamaken-seo-writing", SKILLS / "yamaken-seo-finish"
     body = {
         "research": f"""この工程が合格するまで、本文を書かない。
-調べる仕事は、サブエージェントに分けて並列で進めてよい（例：公式情報／検索結果の上位と下位の差・LSI・PAA／YouTube・知恵袋などの体験の声）。
+調べる仕事（例：公式情報／検索結果の上位と下位の差・LSI・PAA／YouTube・知恵袋などの体験の声）は、道具の呼び出しを並べて同時に進めてよい。
+サブエージェントの枠が空いているときだけ、サブエージェントに分けて並列で進めてよい（枠は、ほかのサイトの記事の担当が先に使う）。
 分けたときも、1つにまとめて保存し submit するのは、この工程を受け取った担当1人が行う。
 
 読むもの（この3つ）
@@ -3516,6 +3570,20 @@ HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自�
                 "\n「受け取り待ち」「未着手」のまま動かない作業票は、渡したつもりで届いていない。待たずに、担当を立て直して next から実行させる。")
 
 
+def who_next(job, d, me):
+    """途中の作業票を、次にだれが進めるか。配る人（運営Dot本体）が読む。"""
+    stage = job["stage"]
+    take = f'{me} next --job {d} --run-id <{"検品担当" if stage == "inspect" else "担当"}の実行ID> --model "<使ったモデル・推論レベル>"'
+    if article_view(job, d)["status"] == "review":
+        return (f"上司（運営Dot本体）が確かめる：{me} submit --job {d} --run-id <上司の実行ID> --worker-id <担当の実行ID>"
+                f"（確かめる対象が出る。reviews/{stage}.json に記入して、もう一度実行する）")
+    if stage == "publish":
+        return f"運営Dot本体が公開する（1記事ずつ）：{me} next --job {d} --run-id <運営Dot本体の実行ID>"
+    if stage == "inspect":
+        return f"検品担当（担当とも上司とも別のサブエージェント）を、空いた枠で立てて実行させる（受け取りの記録になる）：{take}"
+    return f"この記事の担当（サブエージェント）が実行する（受け取りの記録になる）：{take}"
+
+
 def status_line(job, d=None):
     if job["state"] == "held":
         where = f"{hold_label(job)[1]}：{job.get('hold_reason', '')[:30]}"
@@ -3746,12 +3814,14 @@ def submit(a):
     if stage == "write":
         try:
             extra = [text_of(k) for k in json.loads((d / "meta.json").read_text(encoding="utf-8")).get("spinoffs", []) if text_of(k)]
-            plan = load_plan(d.parent)
-            site = plan["sites"].get(job["floor_id"])
-            new = [k for k in dict.fromkeys(extra) if site is not None and k not in site.get("keywords", []) and k != job["keyword"]]
+            with locked(d.parent):
+                plan = load_plan(d.parent)
+                site = plan["sites"].get(job["floor_id"])
+                new = [k for k in dict.fromkeys(extra) if site is not None and k not in site.get("keywords", []) and k != job["keyword"]]
+                if new:
+                    site.setdefault("keywords", []).extend(new)
+                    write_json(d.parent / "plan.json", plan)
             if new:
-                site.setdefault("keywords", []).extend(new)
-                write_json(d.parent / "plan.json", plan)
                 print("  別の記事にするキーワードを、ノルマ表に足しました：" + "、".join(new))
         except (OSError, ValueError, AttributeError, TypeError):
             pass
@@ -3789,7 +3859,7 @@ def cmd_status(a):
         print(f"途中の作業票：{len(found)}件。新しい記事を始める前に、上から順に進めます（やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中）。")
         for _, _, j, d in found:
             print(status_line(j, d))
-            print(f"  → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID> --model \"<使ったモデル・推論レベル>\"")
+            print(f"  → {who_next(j, d, me)}")
         print(HANDOFF_NOTE)
         print(agent_note(load_plan(Path(a.jobs_dir).expanduser().resolve())))
         return 0
@@ -4033,7 +4103,7 @@ def cmd_plan(a):
     if changed:
         write_json(base / "plan.json", plan)
     _, counts, _ = day_counts(base, plan)
-    print(f"ノルマ表（同時に進める記事は{plan['parallel']}件まで｜文体見本{len(voice_samples(base))}件｜サブエージェントは {'・推論レベル '.join(agent_spec(plan))}）")
+    print(f"ノルマ表（サブエージェントは同時に{plan['parallel']}つまで＝{plan['parallel']}サイトを並列｜文体見本{len(voice_samples(base))}件｜サブエージェントは {'・推論レベル '.join(agent_spec(plan))}）")
     if not plan["sites"]:
         print("  まだサイトがありません。plan --floor <サイト名> --site <URL> --daily <1日の記事数> --add \"<キーワード>\" で登録します。")
     for floor in plan["sites"]:
@@ -4054,7 +4124,7 @@ def cmd_today(a):
     active = sorted(((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, d) for j, d in jobs if j["stage"] != "done" and j["state"] != "held"),
                     key=lambda x: (x[0], x[1]))
     print(f"今日（{today[5:7]}/{today[8:]}）：{len(planned)}サイト｜1日の最低ライン 合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
-          f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜同時に進めるのは{limit}件まで｜時間帯を問わず、着手予定がある限り続ける")
+          f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜サブエージェントは同時に{limit}つまで（{limit}サイトを並列）｜時間帯を問わず、着手予定がある限り続ける")
     open_troubles = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
     if open_troubles:
         print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")
@@ -4118,30 +4188,41 @@ def cmd_today(a):
         if not conns.get(c["floor"]):
             print(f"\n注意：{c['floor']} は接続の一覧が未登録です。どの接続で下書き保存・画像・公開をするかを、connect で登録します（rules/access-keys.md の6節）。")
     if active:
-        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順。記事ごとに別の担当を立てて並行で進めてよい）")
+        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順。記事ごとに担当のサブエージェントを立て、並列で進める。順番に1本ずつ進めない）")
         for _, _, j, d in active:
             print("  " + status_line(j, d))
-            print(f"    → 続き：その工程の担当が実行する（受け取りの記録になる）：{me} next --job {d} --run-id <担当の実行ID> --model \"<使ったモデル・推論レベル>\"")
+            print(f"    → {who_next(j, d, me)}")
         print(HANDOFF_NOTE)
-    slots, picks = max(0, limit - len(active)), []
+    # サブエージェントの枠を使うのは、公開の手前までの記事。公開は運営Dot本体が行うので、枠に数えない
+    slots, picks = max(0, limit - sum(1 for _, _, j, _ in active if j["stage"] != "publish")), []
     for c in planned:
         c["had"] = len(c["waiting"])  # 配る前の、着手予定の件数
         if c["floor"] in suspect or c["floor"] in nocat:
             c["room"] = 0             # 突き合わせが済むまで／カテゴリーができるまで、新しい記事を配らない
+
+    def hand_out(c):
+        nonlocal slots
+        picks.append((c, c["waiting"].pop(0)))
+        c["room"] -= 1
+        c["left_today"] = max(0, c["left_today"] - 1)
+        slots -= 1
+    # 1巡目：進行中の記事がないサイトへ1本ずつ配る（サイトを並列にする。今日の完了が少ないサイトから）。枠が余れば、2巡目から同じサイトにも配る
+    busy = {j["floor_id"] for _, _, j, _ in active}
+    order = sorted(planned, key=lambda c: c["done_today"])
+    for c in order:
+        if slots and c["room"] and c["waiting"] and c["floor"] not in busy:
+            hand_out(c)
     while slots and any(c["room"] and c["waiting"] for c in planned):
-        for c in planned:
+        for c in order:
             if slots and c["room"] and c["waiting"]:
-                picks.append((c, c["waiting"].pop(0)))
-                c["room"] -= 1
-                c["left_today"] = max(0, c["left_today"] - 1)
-                slots -= 1
+                hand_out(c)
     if picks:
-        print(f"\n2. 新しく始める記事（{len(picks)}件）")
+        print(f"\n2. 新しく始める記事（{len(picks)}件。start を実行したら、記事ごとに担当のサブエージェントを立てて、同時に渡す）")
         for c, kw in picks:
             site = f" --site {c['site']}" if c["site"] else ""
             print(f"  {c['floor']}：{me} start --jobs-dir {base} --floor \"{c['floor']}\"{site} --keyword \"{kw}\" --publish-mode {c['publish_mode']} --assets {c['assets']}" + (f" --body-size {c['body_size']}" if c["body_size"] else ""))
     elif any(c["room"] and c["waiting"] for c in planned):
-        print("\n2. 同時に進める上限に達しています。途中の作業票が完了・保留になったら、もう一度 today を実行します。")
+        print("\n2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら（検品に合格して公開待ちになった・保留にした）、ほかの担当を待たずに、もう一度 today を実行します。")
     short = [c for c in planned if c["left_today"] and not c["waiting"]]
     for c in planned:
         if len(c["waiting"]) < max(1, c["daily"]):
@@ -4166,7 +4247,7 @@ def cmd_today(a):
         else:
             print("\n着手予定の記事は、すべて終わりました。上の注意のとおりキーワードを補充したら、時間帯を問わず、すぐにもう一度 today を実行します。" if not short else "\nいま進められる記事はここまでです（キーワードの補充が先。上の注意）。")
     else:
-        print(agent_note(plan))
+        print(agent_note(plan, limit))
         print("\n表示された作業が終わったら、すぐにもう一度 today を実行します。昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します。合格を報告しただけで止まりません。次の定期実行を待ちません。")
     return 0
 
@@ -4236,7 +4317,7 @@ def main(argv=None):
     s.add_argument("--style-add", action="append", help="本人が選んだデザイン見本の画像ファイルを登録する（何回でも指定できる）")
     s.add_argument("--body-size", default=None, help="本文の画像の寸法（例：1200x675）")
     s.add_argument("--add-file", default="", help="キーワードを1行に1つ書いたファイル")
-    s.add_argument("--parallel", type=int, default=0, help="同時に進める記事の上限（標準5）")
+    s.add_argument("--parallel", type=int, default=0, help="同時に動かすサブエージェントの上限＝並列で進めるサイトの数（標準5）")
     s.add_argument("--pace", choices=["continuous", "daily"], default=None, help="continuous（標準）＝着手予定がある限り続ける。daily＝1日の記事数で止める")
     s.add_argument("--agent-model", default="", help=f"サブエージェントのモデル（標準 {AGENT_DEFAULT[0]}）。オフィス全体に効く")
     s.add_argument("--agent-effort", default="", help=f"サブエージェントの推論レベル（標準 {AGENT_DEFAULT[1]}）。オフィス全体に効く")
