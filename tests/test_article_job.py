@@ -1944,7 +1944,7 @@ class RetroTests(unittest.TestCase):
         self.assertRegex(out, r"1\. \[リサーチ・機械の検査で不合格\] ×2（1記事）YouTubeが一覧7件")
         self.assertIn("[リサーチ・保留] ×1（1記事）最新の例：公式のキャンペーンページが開けず", out)
         data = json.loads(run(["retro", "--jobs-dir", j.tmp.name, "--json"])[1])
-        self.assertEqual(data["counts"], {"fail": 2, "review_return": 0, "inspect_return": 0, "hold": 1})
+        self.assertEqual(data["counts"], {"fail": 2, "review_return": 0, "inspect_return": 0, "self_return": 0, "hold": 1})
         self.assertEqual(data["redo_per_article"], 2.0)
         self.assertEqual(run(["retro", "--jobs-dir", j.tmp.name, "--floor", "別のサイト"])[1].count("×"), 0)
 
@@ -2989,3 +2989,109 @@ class WritingManualTests(unittest.TestCase):
         brief = run(["next", "--job", str(j.dir)])[1]
         for text in ("具体性…", "断定……", "比較……", "強調……", "根拠……", "家族や親しい友人に説明するつもりで書く", "していない体験は書かない"):
             self.assertIn(text, brief)
+
+
+class BackTests(unittest.TestCase):
+    """いまの工程の途中で、前の工程の成果物に誤りを見つけたときの戻し方（back）。"""
+    REASON = "公式ページを開き直すと、解約の締切が「次回発送の10日前」ではなく「7日前」だった"
+
+    def back(self, j, to="research", reason=None, run_id="maker-1"):
+        return run(["back", "--job", str(j.dir), "--to", to, "--reason", reason or self.REASON, "--run-id", run_id])
+
+    def test_back_returns_to_the_earlier_stage_and_keeps_the_pass_history(self):
+        j = Job(self)
+        j.through("write")
+        self.assertIn("back --job", run(["next", "--job", str(j.dir)])[1])
+        code, out = self.back(j)
+        self.assertEqual(code, 0, out)
+        self.assertIn("工程を戻しました", out)
+        self.assertIn("合格の記録は消していません", out)
+        self.assertIn("【やり直し】", out)
+        self.assertIn("7日前", out)
+        job = j.job
+        self.assertEqual(job["stage"], "research")
+        self.assertEqual([(p["stage"], p.get("superseded")) for p in job["passes"]], [("research", True)])
+        self.assertEqual((job["events"][-1]["kind"], job["events"][-1]["stage"], job["events"][-1]["back"]), ("self_return", "write", "research"))
+        self.assertEqual(job["backs"][0]["reason"], self.REASON)
+        self.assertTrue((j.dir.parent / "progress.html").is_file())
+
+    def test_returned_stage_does_not_pass_until_its_output_changes(self):
+        j = Job(self)
+        j.through("write")
+        self.back(j)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("工程を戻した理由", out)
+        self.assertIn("反映されていません", out)
+        j.do_research(youtube=46)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        job = j.job
+        self.assertEqual(job["stage"], "write")
+        self.assertTrue(job["backs"][0]["cleared"])
+        self.assertEqual([p.get("superseded", False) for p in job["passes"]], [True, False])
+        self.assertNotIn("【やり直し】", run(["next", "--job", str(j.dir)])[1])
+
+    def test_back_from_a_later_stage_voids_every_pass_from_the_target_on(self):
+        j = Job(self)
+        j.through("images")
+        self.assertEqual(self.back(j, to="write", reason="本文の価格が、事実表の公式の価格（69,800円）と違っていた")[0], 0)
+        job = j.job
+        self.assertEqual(job["stage"], "write")
+        self.assertEqual({p["stage"]: p.get("superseded", False) for p in job["passes"]}, {"research": False, "write": True, "finish": True})
+        j.put("article.html", DRAFT.replace("3年付き、", "3年付きで、"))
+        self.assertEqual(j.submit()[0], 0)
+        code, out = j.submit()  # finish：本文が変わったのに、仕上げが前回のまま
+        self.assertEqual(code, 1)
+        self.assertIn("article.html", out)
+
+    def test_back_is_refused_when_it_does_not_go_backwards_or_has_no_concrete_reason(self):
+        j = Job(self)
+        for to in ("research", "write"):
+            with self.assertRaises(SystemExit):
+                self.back(j, to=to)
+        j.through("write")
+        for kw in ({"to": "write"}, {"to": "finish"}, {"reason": "根拠が違った"}, {"run_id": " "}):
+            with self.assertRaises(SystemExit):
+                self.back(j, **kw)
+        self.assertEqual(j.job["stage"], "write")
+        self.assertNotIn("backs", j.job)
+        run(["hold", "--job", str(j.dir), "--reason", "公式ページが開けず、締切を確かめられない"])
+        with self.assertRaises(SystemExit):
+            self.back(j)
+        j = Job(self)
+        j.through("publish")
+        j.do_publish()
+        self.assertEqual(j.submit()[0], 0)
+        with self.assertRaises(SystemExit):
+            self.back(j, to="write")
+
+    def test_board_shows_redo_and_retro_counts_the_return(self):
+        j = Job(self)
+        j.through("write")
+        self.assertEqual(aj.article_view(j.job, j.dir)["status"], "working")
+        self.back(j)
+        view = aj.article_view(j.job, j.dir)
+        self.assertEqual(view["status"], "redo")
+        self.assertEqual(next(x for x in view["steps"] if x["stage"] == "research")["returns"], 1)
+        html = (j.dir.parent / "progress.html").read_text(encoding="utf-8")
+        self.assertIn("前の工程の誤りを見つけて戻した", html)
+        self.assertIn("7日前", html)
+        data = json.loads(run(["retro", "--jobs-dir", j.tmp.name, "--json"])[1])
+        self.assertEqual(data["counts"]["self_return"], 1)
+        self.assertIn("担当が前の工程へ戻した", run(["retro", "--jobs-dir", j.tmp.name])[1])
+        j.do_research(youtube=46)
+        self.assertEqual(j.submit()[0], 0)
+        self.assertEqual(aj.article_view(j.job, j.dir)["status"], "working")
+
+    def test_supervisor_checks_the_corrected_output_again(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        self.assertEqual(self.back(j, run_id="boss-1")[0], 0)
+        j.do_research(youtube=46)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)  # 直した根拠を、上司がもう一度自分で確かめる
+        j.review("research")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        self.assertEqual(j.job["stage"], "write")
+

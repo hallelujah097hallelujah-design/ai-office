@@ -11,6 +11,7 @@
   hold    進められない作業票を保留にする（理由を残して次の記事へ進むため）。--kind owner は本人待ち、省くと次の起動で見直す
   drop     見送りにする（作らないと決めた記事。同じ検索意図の記事がある・根拠が足りない等）。保留の数に入れず、本人の指示も待たない
   resume  保留を解く
+  back    前の工程の成果物に誤りを見つけたとき、その工程へ戻してやり直す（合格の記録は消さずに残す）
   permit  検品に合格した記事の「公開の許可証」を出す（サイトの関所に渡す1行）
   gate-zip  サイトの関所を、WordPressの管理画面からアップロードできるプラグインZIPにする
   board   進行ボード（progress.html）を作り直す。置き場所を --out-dir で覚えさせる
@@ -58,7 +59,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16j"
+BUILD = "2026-12-16k"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -872,7 +873,8 @@ def review_views(d):
     return out
 
 
-OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "resume")
+OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "self_return", "resume")
+BACK_KINDS = ("inspect_return", "self_return")
 HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
 DROP_KINDS = {"duplicate": "同じ検索意図の記事がある", "evidence": "根拠が足りない", "other": "そのほか"}
 
@@ -913,6 +915,14 @@ def handoff(job, d=None):
     return out
 
 
+def came_back(events, stage):
+    """前の工程へ戻されたあと、その工程がまだ合格し直していないか。"""
+    at = next((i for i in range(len(events) - 1, -1, -1) if events[i].get("kind") in BACK_KINDS), None)
+    if at is None or events[at].get("back") != stage:
+        return False
+    return not any(e.get("kind") == "pass" and e.get("stage") == stage for e in events[at + 1:])
+
+
 def article_view(job, d=None):
     events = job.get("events") or [{"at": p["at"], "kind": "pass", "stage": p["stage"], "run_id": p.get("run_id")} for p in job["passes"]]
     passed = {p["stage"] for p in job["passes"] if not p.get("superseded")}
@@ -925,7 +935,7 @@ def article_view(job, d=None):
         skipped = st == "publish" and (job.get("publish_mode") == "draft_only")
         state = "skip" if skipped else "pass" if st in passed or (done and not skipped) else "now" if job["stage"] == st else "todo"
         steps.append({"stage": st, "label": SHORT[st], "state": state, "fails": count(st, "fail"),
-                      "returns": count(st, "review_return") + count(st, "inspect_return", "back")})
+                      "returns": count(st, "review_return") + count(st, "inspect_return", "back") + count(st, "self_return", "back")})
     last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
     if job["state"] == "held":
         status = hold_label(job)
@@ -933,7 +943,7 @@ def article_view(job, d=None):
         status = ("done", "完了（下書きまで）" if job["state"] == "done_draft" else "公開済み（公開だけ確認・工程の記録は復元なし）" if job.get("recovered") else "公開済み")
     elif last and last["kind"] == "review_wait":
         status = ("review", "上司の確認待ち")
-    elif last and last["kind"] in ("fail", "review_return", "inspect_return"):
+    elif (last and last["kind"] in ("fail", "review_return", "inspect_return")) or came_back(events, job["stage"]):
         status = ("redo", "やり直し中")
     else:
         status = ("working", "提出待ち")
@@ -1121,7 +1131,7 @@ ol{list-style:none;margin:6px 0 0;padding:0}
 li{display:grid;grid-template-columns:86px 1fr;gap:8px;padding:6px 0;border-top:1px dashed var(--line);font-size:13px}
 li time{color:var(--muted);font-size:12px}
 li .t{font-weight:700}
-li .t.fail,li .t.review_return,li .t.inspect_return{color:var(--warn)}
+li .t.fail,li .t.review_return,li .t.inspect_return,li .t.self_return{color:var(--warn)}
 li .t.pass,li .t.done{color:var(--ok)}
 li .t.review_wait{color:var(--rev)}
 li ul{margin:2px 0 0;padding-left:16px;color:var(--muted);font-size:12.5px}
@@ -1163,6 +1173,7 @@ def board_html(data):
         who = f"検品担当 {run}" if run and e.get("stage") == "inspect" else f"上司 {run}／担当 {worker}" if run and worker and worker != run else f"実行 {run}" if run else ""
         title = {"start": "作業票を作成", "fail": f"{label}：不合格（{len(e.get('reasons', []))}件）", "review_wait": f"{label}：機械の検査に合格。上司の確認待ち",
                  "review_return": f"{label}：上司が差し戻し", "pass": f"{label}：合格", "inspect_return": f"検品で差し戻し（{LABELS.get(e.get('back'), '')}からやり直し）",
+                 "self_return": f"{label}の途中で、前の工程の誤りを見つけて戻した（{LABELS.get(e.get('back'), '')}からやり直し）",
                  "hold": "保留にした", "resume": "再開した", "done": "完了", "permit": "公開の許可証を出した",
                  "take": f"{label}：{'上司' if e.get('role') == 'supervisor' else '担当'}が受け取った", "begin": f"{label}：着手（保存ファイルが動いた）"}.get(e.get("kind"), e.get("kind", ""))
         lines = [x for x in [e.get("line"), e.get("supervisor")] + list(e.get("reasons", [])) + [f"注意：{f}" for f in e.get("flags", [])] + [who] if x]
@@ -1301,7 +1312,7 @@ CONNECTION_KINDS = {"wpcom": "WordPress.comの連携（Jetpack）", "app_passwor
 TROUBLE_KINDS = {"connection": "接続・道具", "policy": "決まり・方針", "evidence": "資料・根拠", "access": "権限・本人の操作", "other": "そのほか"}
 UPKEEP_KINDS = {"weekly_recheck": "週1本の抜き取り再確認", "query_check": "公開3〜4週後の検索語チェック", "freshness": "鮮度の棚卸し",
                 "structure": "構造・内部リンクの点検", "deadline": "期限・キャンペーンの再確認"}
-RETRO_KINDS = {"fail": "機械の検査で不合格", "review_return": "上司の差し戻し", "inspect_return": "検品の差し戻し", "hold": "保留"}
+RETRO_KINDS = {"fail": "機械の検査で不合格", "review_return": "上司の差し戻し", "inspect_return": "検品の差し戻し", "self_return": "担当が前の工程へ戻した", "hold": "保留"}
 RETRO_DAYS = 14
 
 
@@ -1408,7 +1419,7 @@ def retro_data(base, days=RETRO_DAYS, floor=None):
             key = (text_of(e.get("floor")), text_of(e.get("kind")))
             if key not in upkeep or text_of(e.get("at")) > upkeep[key]["at"]:
                 upkeep[key] = {"floor": key[0], "kind": key[1], "label": UPKEEP_KINDS.get(key[1], key[1]), "at": text_of(e.get("at")), "note": text_of(e.get("note"))[:120]}
-    redo = counts["fail"] + counts["review_return"] + counts["inspect_return"]
+    redo = counts["fail"] + counts["review_return"] + counts["inspect_return"] + counts["self_return"]
     return {"days": days, "floor": floor or "", "generated_at": now(), "articles": len(touched),
             "done": sum(1 for j in jobs if j.get("stage") == "done" and recent(j.get("updated_at"))),
             "held_now": [{"keyword": j.get("keyword", ""), "floor": j.get("floor_id", ""), "reason": text_of(j.get("hold_reason"))[:120]} for j in jobs if j.get("state") == "held" and j.get("hold_kind") != "dropped"],
@@ -1437,7 +1448,7 @@ def retro_text(r, share=False):
         lines.append(f"見送り：{dropped}（" + "・".join(f"{DROP_KINDS[k]} {v}" for k, v in r["drops"].items() if v) + "）"
                      + ("｜見送りが多い。キーワードを足す前に、同じ検索意図の記事がないか・公式ページで確かめられるかを確かめる（rules/genre-keyword.md）" if dropped >= 3 and dropped * 3 >= r["articles"] else ""))
     if r["stages"]:
-        lines.append("工程ごと：" + "｜".join(f"{s['label']} 不合格{s['fail']}・差し戻し{s['review_return'] + s['inspect_return']}" + (f"・保留{s['hold']}" if s["hold"] else "") for s in r["stages"]))
+        lines.append("工程ごと：" + "｜".join(f"{s['label']} 不合格{s['fail']}・差し戻し{s['review_return'] + s['inspect_return'] + s['self_return']}" + (f"・保留{s['hold']}" if s["hold"] else "") for s in r["stages"]))
     if r["top"]:
         lines.append("\nつまずきの多い順（同じ内容をまとめた回数）")
         for i, g in enumerate(r["top"][:8], 1):
@@ -3215,6 +3226,13 @@ def brief(job, d):
 担当が保存を終えたら、上司が実行する
   {me} submit --job {d} --run-id <上司の実行ID> --worker-id <担当の実行ID>
 不合格のときは、表示された不足を言い換えずに担当へ渡し、直ったら同じコマンドをもう一度実行します。""" + ("\n機械の検査に合格すると、上司が自分で確かめる対象が表示されます。" if stage in SUPERVISED else "")
+    if stage in PRODUCTION[1:]:
+        done += (f"\n前の工程の成果物（根拠・本文など）に誤りを見つけたら、この工程で取りつくろわない。その工程へ戻してやり直す（合格の記録は消えない）："
+                 f"\n  {me} back --job {d} --to <戻る工程：{'／'.join(PRODUCTION[:PRODUCTION.index(stage)])}> --reason \"<どこが・どう違っていたか>\" --run-id <この実行のID>")
+    came = next((b for b in reversed(job.get("backs", [])) if b.get("to") == stage and not b.get("cleared")), None)
+    if came:
+        head += (f"\n【やり直し】{LABELS[came['from']]}の途中で、この工程の成果物に誤りが見つかりました：{came['reason']}"
+                 "\n  この点を直し、関係する根拠を開いて確かめ直してから提出します（成果物が変わるまで、合格になりません）。")
     r, w, f = SKILLS / "yamaken-seo-research", SKILLS / "yamaken-seo-writing", SKILLS / "yamaken-seo-finish"
     body = {
         "research": f"""この工程が合格するまで、本文を書かない。
@@ -3647,6 +3665,9 @@ def submit(a):
                 p["revalidated_at"] = now()
     found, flags, summary, files = CHECKS[stage](job, d, run_id)
     errors += found
+    came = next((b for b in reversed(job.get("backs", [])) if b.get("to") == stage and not b.get("cleared")), None)
+    if came and came.get("basis") and all((d / n).is_file() and sha(d / n) == digest for n, digest in came["basis"].items()):
+        errors.append(f"工程を戻した理由（{came['reason'][:80]}）が、成果物（{'、'.join(came['basis'])}）に反映されていません。直してから、もう一度 submit してください")
     source, output = INPUTS.get(stage, (None, None))
     inputs = {source: sha(d / source)} if source and (d / source).is_file() else {}
     old = next((p for p in reversed(job["passes"]) if p["stage"] == stage and p.get("superseded")), None)
@@ -3704,6 +3725,8 @@ def submit(a):
     if review is not None:
         entry["supervisor"] = {k: v for k, v in review.items() if k != "plan"}
     job["passes"].append(entry)
+    if came:
+        came["cleared"] = True
     if stage == "inspect" and summary.get("verdict") == "return":
         back = summary["return_to"]
         for p in job["passes"]:
@@ -3796,6 +3819,40 @@ def cmd_hold(a):
     print(("保留にしました（本人待ち）。本人にしかできない操作・判断を、社長室へ1件にまとめて出します。" if a.kind == "owner"
            else "保留にしました（次の起動で見直す）。本人の指示は待ちません。次の起動の today に出るので、理由が解消できれば resume、作らないと決めたら drop にします。")
           + "この記事は公開せず、次の記事へ進みます。\n" + status_line(job))
+    print("\n" + write_board(d.parent))
+    return 0
+
+
+def cmd_back(a):
+    """いまの工程の途中で、前の工程の成果物（根拠・本文など）に誤りを見つけたときに、その工程へ戻す。
+    合格の記録は消さない。戻した工程から先の合格を「やり直し前」として残し、戻した理由をできごとに書く。"""
+    d = Path(a.job).expanduser().resolve()
+    job = load_job(d)
+    if job["stage"] == "done":
+        sys.exit("完了した作業票は、工程を戻せません")
+    if job["state"] == "held":
+        sys.exit("保留中の作業票です。先に resume で保留を解いてから、工程を戻してください")
+    cur, to, reason = job["stage"], a.to, a.reason.strip()
+    earlier = [st for st in PRODUCTION if STAGES.index(st) < STAGES.index(cur)]
+    if to not in earlier:
+        sys.exit(f"--to には、いまの工程（{LABELS[cur]}）より前の工程を指定してください：" + ("／".join(earlier) if earlier else "いまが最初の工程なので、戻せる工程がありません"))
+    if not a.run_id.strip():
+        sys.exit("--run-id に、この実行を区別できるIDを指定してください")
+    if len(reason) < 20:
+        sys.exit("--reason に、前の工程のどこが・どう違っていたか（何を見て分かったか）を、20字以上で具体的に書いてください")
+    prior = next((p for p in reversed(job["passes"]) if p["stage"] == to and not p.get("superseded")), None)
+    for p in job["passes"]:
+        if p["stage"] in STAGES[STAGES.index(to):]:
+            p["superseded"] = True
+    job.setdefault("backs", []).append({"from": cur, "to": to, "at": now(), "run_id": a.run_id.strip(), "reason": reason, "basis": dict((prior or {}).get("files") or {})})
+    job["stage"] = to
+    job["updated_at"] = now()
+    log(job, "self_return", cur, run_id=a.run_id.strip(), back=to, reasons=[reason])
+    write_json(d / "job.json", job)
+    print(f"↩ 工程を戻しました：「{LABELS[to]}」からやり直します（{LABELS[cur]}の途中で見つけた誤り：{reason}）。")
+    print("合格の記録は消していません。やり直し前の合格として残り、進行ボードの記録に、戻した理由が出ます。"
+          f"{LABELS[to]}の成果物を直すまで、この工程は合格になりません。そのあとの工程も、直した内容を反映してから順に submit します。\n")
+    print(brief(job, d))
     print("\n" + write_board(d.parent))
     return 0
 
@@ -4008,7 +4065,8 @@ def cmd_today(a):
     if review:
         print(f"\n保留の見直し（{len(review)}件。本人の指示を待たずに、1件ずつどれかに決める）\n"
               "  理由が解消できる → resume --job <作業票>　｜　作らないと決めた（同じ検索意図の記事がある・根拠が足りない）→ drop --job <作業票> --kind <duplicate|evidence|other> --reason \"…\"\n"
-              "  本人にしかできない操作・判断が要る → hold --job <作業票> --kind owner --reason \"…\"　｜　決まりどうしが食い違っている → trouble --kind policy に書いて、依存しない記事を進める")
+              "  本人にしかできない操作・判断が要る → hold --job <作業票> --kind owner --reason \"…\"　｜　決まりどうしが食い違っている → trouble --kind policy に書いて、依存しない記事を進める\n"
+              "  前の工程の根拠や成果物に誤りを見つけて止めていた → resume のあと back --job <作業票> --to <工程> --reason \"…\" --run-id <実行ID> で、その工程からやり直す")
         print("  いまは解消できないものは、そのままにして次の起動でもう一度見直す。保留のまま2日を超えたら、drop か hold --kind owner のどちらかに決める。")
         for j, d in review[:8]:
             try:
@@ -4225,6 +4283,12 @@ def main(argv=None):
     s.add_argument("--from", dest="source", required=True, help="backup で作った写しのZIP")
     s.add_argument("--force", action="store_true", help="いまの保存先のほうが新しくても、写しの内容で上書きする")
     s.set_defaults(fn=cmd_restore)
+    s = sub.add_parser("back")
+    s.add_argument("--job", required=True)
+    s.add_argument("--to", required=True, choices=PRODUCTION, help="戻る先の工程（いまの工程より前）")
+    s.add_argument("--reason", required=True, help="前の工程のどこが・どう違っていたか")
+    s.add_argument("--run-id", required=True)
+    s.set_defaults(fn=cmd_back)
     s = sub.add_parser("drop")
     s.add_argument("--job", required=True)
     s.add_argument("--kind", choices=list(DROP_KINDS), required=True)
