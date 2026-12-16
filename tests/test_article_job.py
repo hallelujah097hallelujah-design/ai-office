@@ -2479,3 +2479,105 @@ class AssetSettingAndImageWeightTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("検索結果に出る説明文が、書いた説明文", out)
         self.assertTrue(desc)
+
+
+TALK = ('<!-- wp:loos/balloon {"balloonID":"1"} -->\n<p>ケノンって、結局どこで買うのが一番安いの？</p>\n<!-- /wp:loos/balloon -->\n'
+        '<!-- wp:loos/balloon {"balloonID":"2"} -->\n<p>公式ショップなら69,800円で、保証も3年付きます。</p>\n<!-- /wp:loos/balloon -->\n')
+
+
+class TalkJob(Job):
+    """会話形式（読者役→案内役）を設定したサイトの作業票。"""
+
+    def __init__(self, test):
+        self.tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(self.tmp.cleanup)
+        run(["plan", "--jobs-dir", self.tmp.name, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1",
+             "--talk", "ミナ,コウ先生", "--talk-note", "30代の元販売員。読者の不安を先に言葉にしてから、言い切って答える"])
+        self.sup = False
+        self.code, self.out = run(["start", "--jobs-dir", self.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--supervise", "off"])
+        self.dir = next(p for p in Path(self.tmp.name).iterdir() if (p / "job.json").is_file())
+
+    def write(self, article, talk):
+        self.do_write()
+        self.put("article.html", article)
+        self.put("meta.json", dict(META, talk=talk))
+        return self.submit()
+
+
+class TalkTests(unittest.TestCase):
+    """会話形式：H2ごとに、読者役→案内役の1往復。読者役の言葉は、リサーチで分かった疑問から取る。"""
+
+    H2 = "ケノンの価格は公式ショップで69,800円"
+    ROW = {"h2": H2, "reader": "ケノンって、結局どこで買うのが一番安いの？", "guide": "公式ショップなら69,800円で、保証も3年付きます。", "basis": QUESTIONS[0]}
+
+    def with_talk(self, at="MARK1\n"):
+        return DRAFT.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価格 -->").replace("<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->", "<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->\n" + TALK, 1)
+
+    def test_site_with_talk_setting_requires_one_exchange_under_each_main_heading(self):
+        j = TalkJob(self)
+        self.assertEqual(json.loads((j.dir / "job.json").read_text(encoding="utf-8"))["talk"]["guide"], "コウ先生")
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("会話形式（このサイトは、読者役「ミナ」と案内役「コウ先生」の2人で進める）", brief)
+        self.assertIn("人格：30代の元販売員。読者の不安を先に言葉にしてから、言い切って答える", brief)
+        code, out = j.write(DRAFT, [])
+        self.assertEqual(code, 1)
+        self.assertIn("会話の吹き出しが0個です。見出しの最初に、読者役「ミナ」→案内役「コウ先生」の順で、1往復（2個）だけ置いてください", out)
+        code, out = j.write(self.with_talk(), [self.ROW])
+        self.assertEqual(code, 0, out)
+
+    def test_reader_words_must_come_from_the_research_and_match_the_article(self):
+        j = TalkJob(self)
+        j.through("write")
+        code, out = j.write(self.with_talk(), [dict(self.ROW, basis="記事の都合で作った質問です")])
+        self.assertEqual(code, 1)
+        self.assertIn("読者役の言葉の根拠（basis）に、research.json の reader_questions か paa にある疑問を、そのまま書いてください", out)
+        code, out = j.write(self.with_talk(), [dict(self.ROW, guide="本文には書いていない、別の返事をここに書いています。")])
+        self.assertEqual(code, 1)
+        self.assertIn("本文の吹き出しが、meta.json の talk の記録", out)
+        code, out = j.write(self.with_talk(), [dict(self.ROW, reader="安い？")])
+        self.assertEqual(code, 1)
+        self.assertIn("読者役は8〜80字、案内役は20〜140字にしてください", out)
+        # まとめ・よくある質問・導入文には置かない
+        code, out = j.write(self.with_talk().replace("<!-- 画像候補：図解｜ケノンの保証 -->", "<!-- 画像候補：図解｜ケノンの保証 -->\n" + TALK), [self.ROW])
+        self.assertEqual(code, 1)
+        self.assertIn("導入文・まとめ・よくある質問に、会話の吹き出しが2個あります", out)
+
+    def test_question_in_the_balloon_does_not_break_the_conclusion_first_check(self):
+        self.assertEqual(aj.heading_answers(self.with_talk()), aj.heading_answers(DRAFT))
+        self.assertEqual(aj.structure_check(self.with_talk()), aj.structure_check(DRAFT))
+        asking = DRAFT.replace("<p>ケノンの価格は公式ショップで69,800円です。</p>", "<p>ケノンって、結局どこで買うのが一番安いの？</p>")
+        self.assertNotEqual(aj.heading_answers(asking), aj.heading_answers(DRAFT))   # 吹き出しの外で質問から始めると、これまでどおり指摘される
+
+    def test_draft_must_keep_the_balloons_and_sites_without_the_setting_are_unaffected(self):
+        j = TalkJob(self)
+        j.through("write")
+        self.assertEqual(j.write(self.with_talk(), [self.ROW])[0], 0)
+        j.do_finish()
+        j.put("article_finished.html", FINISHED.replace('<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n', '<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n' + TALK, 1))
+        self.assertEqual(j.submit()[0], 0, "finish")
+        j.do_images()
+        self.assertEqual(j.submit()[0], 0, "images")
+        j.do_draft()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("会話の吹き出しが、保存した本文に0個しかありません（2個のはず）", out)
+        j.put("article_final.html", FINAL.replace('<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n', '<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n' + TALK, 1))
+        self.assertEqual(j.submit()[0], 0)
+        plain = Job(self)
+        self.assertNotIn("talk", json.loads((plain.dir / "job.json").read_text(encoding="utf-8")))
+        plain.through("write")
+        self.assertNotIn("会話形式", run(["next", "--job", str(plain.dir)])[1])
+
+    def test_common_design_samples_are_used_by_sites_without_their_own(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        (base / "sample.png").write_bytes(png(1080, 1350, 7))
+        out = run(["plan", "--jobs-dir", str(base), "--style-add-common", str(base / "sample.png")])[1]
+        self.assertIn("共通のデザイン見本に登録しました：sample.png", out)
+        self.assertEqual(aj.style_samples(base, "新しいサイト"), ["sample.png"])
+        (base / "own.png").write_bytes(png(1080, 1350, 8))
+        run(["plan", "--jobs-dir", str(base), "--floor", "新しいサイト", "--style-add", str(base / "own.png")])
+        self.assertEqual(aj.style_samples(base, "新しいサイト"), ["own.png"])
+        self.assertEqual(aj.style_samples(base, "別のサイト"), ["sample.png"])

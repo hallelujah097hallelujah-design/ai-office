@@ -54,7 +54,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16a"
+BUILD = "2026-12-16b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -82,6 +82,10 @@ REVIEW_WORDS = re.compile(r"購入確認済み|購入者レビュー|ショッ�
 NO_CATEGORY = ("", "未分類", "uncategorized")
 IMAGE_MAX_BYTES = 400 * 1024   # 記事に置く画像1枚の上限
 FAQ_BLOCK = re.compile(r"wp:loos/faq|swell-block-faq|FAQPage|faq-block", re.I)
+# 会話の吹き出し1つ分。SWELLのふきだしブロックか、ほかのテーマでは前後を <!-- talk:reader -->…<!-- /talk --> で囲んだもの
+TALK_BLOCK = re.compile(r"<!--\s*wp:[\w-]+/balloon\b.*?<!--\s*/wp:[\w-]+/balloon\s*-->|<!--\s*talk:(?:reader|guide)\s*-->.*?<!--\s*/talk\s*-->", re.S | re.I)
+TALK_MAX = {"reader": 80, "guide": 140}
+NOT_MAIN = re.compile(r"まとめ|よくある質問|FAQ|Q&A|Q＆A", re.I)
 DECORATION = re.compile(r"<strong\b|swl-marker|mark_yellow|has-inline-color|<mark\b", re.I)
 STEPS = re.compile(r"手順|方法|流れ|やり方|使い方|申し込み|手続き")
 # キーワードの種類ごとに、検索する人が必ず知りたがる話題。扱わないときは理由を書く
@@ -116,7 +120,7 @@ def prose_check(html, names, kind=""):
     ぶつ切りと指摘された記事（同77%、32%、31%、13%。見出しの直下を除いた段落の37%が商品名で始まる）を、同じ数え方で比べて決めた。
     """
     body = re.sub(r"<!-- wp:loos/faq.*?<!-- /wp:loos/faq -->|<table\b.*?</table>|<ul\b.*?</ul>|<ol\b.*?</ol>|<dl\b.*?</dl>|<blockquote\b.*?</blockquote>|<figcaption\b.*?</figcaption>",
-                  "", html, flags=re.S | re.I)
+                  "", TALK_BLOCK.sub("", html), flags=re.S | re.I)
     paras, lead, after = [], [], False
     for m in re.finditer(r"<(h[2-4])\b[^>]*>.*?</\1>|<p\b[^>]*>(.*?)</p>", body, flags=re.S | re.I):
         if m.group(1):
@@ -211,6 +215,7 @@ def heading_answers(html):
 
     目次だけを読んでも答えが分かり、見出しの直下を読めば理由まで分かる記事にするため。
     """
+    html = TALK_BLOCK.sub("", html)   # 会話の吹き出しは数えない。会話のすぐ下の本文が、結論から始まっていること
     heads = [(int(m.group(1)), strip_tags(m.group(2)), m.start(), m.end()) for m in re.finditer(r"<h([2-4])\b[^>]*>(.*?)</h\1>", html, flags=re.S | re.I)]
     empty, thin = [], []
     for i, (level, text, _, end) in enumerate(heads):
@@ -252,6 +257,7 @@ def structure_check(html, meta=None):
     見出しの数は決めない。見るのは、階層が使われているかどうかだけ。
     """
     meta = meta if isinstance(meta, dict) else {}
+    html = TALK_BLOCK.sub("", html)
     heads = [(int(m.group(1)), strip_tags(m.group(2)), m.start(), m.end()) for m in re.finditer(r"<h([2-6])\b[^>]*>(.*?)</h\1>", html, flags=re.S | re.I)]
     errors, flags = [], []
     deep = [text for level, text, _, _ in heads if level >= 4]
@@ -315,6 +321,54 @@ def required_topics(keyword):
     return next((["【必須】" + t for t in topics] for pattern, topics in TOPICS if re.search(pattern, keyword)), [])
 
 
+def main_sections(html):
+    """まとめ・よくある質問を除いたH2と、その下の中身。"""
+    h2s = [(strip_tags(m.group(1)), m.start(), m.end()) for m in re.finditer(r"<h2\b[^>]*>(.*?)</h2>", html, flags=re.S | re.I)]
+    out = []
+    for i, (text, _, end) in enumerate(h2s):
+        if not NOT_MAIN.search(text):
+            out.append((text, html[end:h2s[i + 1][1] if i + 1 < len(h2s) else len(html)]))
+    return out
+
+
+def talk_check(job, d, html, meta):
+    """会話形式のサイト：H2ごとに、読者役→案内役の1往復があるか。読者役の言葉が、リサーチで分かった疑問に基づいているか。"""
+    talk = job.get("talk")
+    if not isinstance(talk, dict):
+        return []
+    errors, tidy = [], lambda x: re.sub(r"[\W_]+", "", strip_tags(text_of(x)))
+    reader_name, guide_name = text_of(talk.get("reader")), text_of(talk.get("guide"))
+    recorded = {strip_tags(text_of(r.get("h2"))): r for r in rows(meta.get("talk"))}
+    known = [tidy(q) for q in research_list(d, "paa")] + [tidy(q.get("q")) for q in research_rows(d, "reader_questions")]
+    sections = main_sections(html)
+    used = 0
+    for text, inner in sections:
+        label = f"「{text[:18]}」"
+        blocks = [m for m in TALK_BLOCK.finditer(inner)]
+        used += len(blocks)
+        if len(blocks) != 2:
+            errors.append(f"{label}：会話の吹き出しが{len(blocks)}個です。見出しの最初に、読者役「{reader_name}」→案内役「{guide_name}」の順で、1往復（2個）だけ置いてください")
+            continue
+        h3 = re.search(r"<h3\b", inner, flags=re.I)
+        if h3 and blocks[1].start() > h3.start():
+            errors.append(f"{label}：会話がH3より下にあります。H2のすぐ下（H3より前）に置いてください")
+        row = recorded.get(text)
+        if row is None:
+            errors.append(f"{label}：meta.json の talk に、この見出しの会話（h2・reader・guide・basis）の記録がありません")
+            continue
+        reader, guide, basis = text_of(row.get("reader")), text_of(row.get("guide")), tidy(row.get("basis"))
+        if not 8 <= len(reader) <= TALK_MAX["reader"] or not 20 <= len(guide) <= TALK_MAX["guide"]:
+            errors.append(f"{label}：読者役は8〜{TALK_MAX['reader']}字、案内役は20〜{TALK_MAX['guide']}字にしてください（いま読者役{len(reader)}字・案内役{len(guide)}字）。長い説明は本文に書きます")
+        if tidy(reader) not in tidy(blocks[0].group(0)) or tidy(guide) not in tidy(blocks[1].group(0)):
+            errors.append(f"{label}：本文の吹き出しが、meta.json の talk の記録（1つ目＝読者役、2つ目＝案内役）と合いません")
+        if len(basis) < 5 or not any(basis in k or k in basis for k in known if len(k) >= 5):
+            errors.append(f"{label}：読者役の言葉の根拠（basis）に、research.json の reader_questions か paa にある疑問を、そのまま書いてください。読者役は、調べて分かった疑問を話します（作った疑問を話させない）")
+    extra = len(TALK_BLOCK.findall(html)) - used
+    if extra:
+        errors.append(f"導入文・まとめ・よくある質問に、会話の吹き出しが{extra}個あります。会話は、まとめ・よくある質問を除くH2に1往復ずつだけ置きます")
+    return errors
+
+
 def research_list(d, key):
     """research.json の lsi・paa（文字の一覧）を読む。"""
     try:
@@ -330,8 +384,16 @@ def style_dir(base, floor):
     return Path(base) / "style" / re.sub(r"[^\w-]", "_", floor)
 
 
+def style_folder(base, floor):
+    """いま使われるデザイン見本の置き場所。サイトごとの見本がなければ、どのサイトにも使う共通の見本（style/_common）。"""
+    for folder in (style_dir(base, floor), Path(base) / "style" / "_common"):
+        if folder.is_dir() and any(p.suffix.lower() in IMAGE_EXT for p in folder.iterdir()):
+            return folder
+    return style_dir(base, floor)
+
+
 def style_samples(base, floor):
-    folder = style_dir(base, floor)
+    folder = style_folder(base, floor)
     return sorted(p.name for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXT) if folder.is_dir() else []
 
 
@@ -1685,7 +1747,10 @@ def doctor_checks(base, floor):
             add("ok" if posts else "note", "サイトの公開記事", "ある。文体とデザインは、同じサイトの記事にそろえる" if posts else "まだ1本もない。文体の見本とデザインの見本がない前提で始める（不足は理由を書いて進める）")
     voices, styles = voice_samples(base), style_samples(base, floor)
     add("ok" if voices else "note", "文体の見本", f"{len(voices)}件" if voices else "登録がない。本人が読みやすいと思う記事があれば plan --voice-add で登録する（なくても進められる）")
-    add("ok" if styles else "note", "デザインの見本", f"{len(styles)}件" if styles else "登録がない。本人が選んだ画像があれば plan --style-add で登録する（なくても進められる）")
+    talk = site_conf.get("talk") if isinstance(site_conf, dict) and isinstance(site_conf.get("talk"), dict) else None
+    add("ok" if talk else "note", "会話形式", f"読者役「{text_of(talk.get('reader'))}」→案内役「{text_of(talk.get('guide'))}」。テーマのふきだしに、2人の名前とアイコンを用意しておく" if talk
+        else "使わない設定。plan --talk \"読者役の名前,案内役の名前\" で、H2ごとに1往復の会話（吹き出し）を入れる記事にできる")
+    add("ok" if styles else "note", "デザインの見本", f"{len(styles)}件" if styles else "登録がない。本人が選んだ画像があれば plan --style-add（このサイト用）か plan --style-add-common（全サイト共通）で登録する（なくても進められる）")
     done = json_file(Path(base) / "setup.json", {}).get("confirmed")
     done = done if isinstance(done, dict) else {}
     for key, label in SETUP_ITEMS.items():
@@ -2042,6 +2107,8 @@ def check_write(job, d, run_id=None):
             desc = text_of(meta.get("description"))
             if not 60 <= len(desc) <= 130 or tokens[0] not in desc:
                 errors.append(f"meta.json の description（検索結果に出る説明文）を、60〜130字で、キーワードと答えを入れて書いてください（いま{len(desc)}字）")
+        if meta is not None:
+            errors.extend(talk_check(job, d, html, meta))
         run_check(SKILLS / "yamaken-seo-writing/scripts/check_article.py", ["--file", str(article), "--names", ",".join(names + job["keyword"].split()[:1])],
                   d / "checks" / "check_article.json", errors, "本文チェック")
     fc = read_json(d / "facts_check.json", errors, "事実の照合表")
@@ -2165,7 +2232,7 @@ def check_images(job, d, run_id=None):
     samples = style_samples(d.parent, job["floor_id"])
     refs = [text_of(x) for x in data.get("style_refs", []) if text_of(x) in samples] if isinstance(data.get("style_refs"), list) else []
     if samples and not refs:
-        errors.append(f"このサイトにはデザイン見本があります（{style_dir(d.parent, job['floor_id'])}）。見本を参照画像として渡して同じテイストで作り、style_refs に使った見本のファイル名を書いてください")
+        errors.append(f"このサイトにはデザイン見本があります（{style_folder(d.parent, job['floor_id'])}）。見本を参照画像として渡して同じテイストで作り、style_refs に使った見本のファイル名を書いてください")
     elif not samples:
         flags.append("デザイン見本が未登録（本人が見本を登録すると、以後は見本のテイストで作ります）")
         host = host_of(job.get("site_url"))
@@ -2200,6 +2267,10 @@ def check_draft(job, d, run_id=None):
         heads, imgs = len(h2_list(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
+        if isinstance(job.get("talk"), dict):
+            need, have = 2 * len(main_sections(html)), len(TALK_BLOCK.findall(html))
+            if have < need:
+                errors.append(f"会話の吹き出しが、保存した本文に{have}個しかありません（{need}個のはず）。テーマのふきだしブロックのまま保存し、読者役と案内役の名前・アイコンが出ることを下書きの画面で確かめてください")
         no_alt = [t for t in re.findall(r"<img\b[^>]*>", html, flags=re.I) if not re.search(r"\balt\s*=\s*[\"'][^\"']{5,}", t)]
         if no_alt:
             errors.append(f"alt（画像の説明）のない画像が{len(no_alt)}枚あります。images.json に書いた alt を、WordPressの画像にも設定してください")
@@ -2444,6 +2515,10 @@ def review_plan(job, d, stage, basis):
             {"id": "headings", "q": "見出しが、検索する人の言葉で内容を表しているか（商標名を無理に頭へ付けた不自然な文や、命令のような文になっていないか）", "answer": None, "note": ""},
             {"id": "dead_end", "q": "「確認できない」「公式で確認」で終わる箇所や、互いに食い違う説明がなく、分からない点は読者が次に取る行動まで書いてあるか", "answer": None, "note": ""},
             {"id": "intent", "q": f"検索意図「{text_of(load('research.json').get('intent'))}」に、本文が答えているか", "answer": None, "note": ""}]
+        if isinstance(job.get("talk"), dict):
+            questions.append({"id": "talk", "q": "会話を声に出して読む。読者役が、検索する人が実際に口にしそうな言葉で、その見出しの疑問を言っているか（説明口調・記事の都合の質問になっていないか）。"
+                                                 "案内役が、その見出しの結論を先に答えているか。記事全体が、案内役の同じ人格・同じ口調で書かれているか。会話が本文の言い換えだけで、読み進めたくなる引っかかりがない見出しがあれば差し戻す",
+                              "answer": None, "note": ""})
     elif stage == "finish":
         for h in pick(job, stage, basis, h2_list(read_text(d / "article_finished.html")), 2):
             add("画像の計画", h2=h, quote="", match=None)
@@ -2712,6 +2787,23 @@ def seed(job, d, stage):
 
 # ---------- 指示文 ----------
 
+def talk_line(job):
+    talk = job.get("talk")
+    if not isinstance(talk, dict):
+        return ""
+    reader, guide = text_of(talk.get("reader")), text_of(talk.get("guide"))
+    return f"""
+
+会話形式（このサイトは、読者役「{reader}」と案内役「{guide}」の2人で進める）
+  ・記事全体を、案内役「{guide}」の人格で書く。{("人格：" + text_of(talk.get("guide_note")) + "。") if text_of(talk.get("guide_note")) else ""}文体見本の語り口にそろえ、最初から最後まで同じ人が話しているように書く。していない体験を「試した」「私も経験した」と書かない（調べて分かった立場で話す）。
+  ・読者役「{reader}」は、リサーチで分かった「このキーワードで検索する人」。reader_questions・PAA・知恵袋の言い回しから、その人が実際に口にしそうな言葉で話す。
+  ・まとめ・よくある質問を除くすべてのH2のすぐ下（H3より前）に、読者役→案内役の順で1往復だけ会話を置く。導入文・H3・まとめ・よくある質問には置かない。
+  ・読者役は{TALK_MAX["reader"]}字まで。その見出しで一番知りたい疑問か不安を、話し言葉で言う。案内役は{TALK_MAX["guide"]}字まで。その見出しの結論を、先に答える。
+  ・会話のすぐ下の本文も、結論から書く（会話で答えたから本文では省く、をしない）。会話を消しても記事が成り立つようにする。
+  ・会話は、テーマのふきだしブロックで書く。SWELLなら <!-- wp:loos/balloon … -->。ほかのテーマは、ふきだしの前後を <!-- talk:reader -->…<!-- /talk --> と <!-- talk:guide -->…<!-- /talk --> で囲む。
+  ・meta.json の talk に、H2ごとに {{"h2": 見出しの文, "reader": 読者役の言葉, "guide": 案内役の返事, "basis": もとにした疑問（reader_questions か paa の文をそのまま）}} を書く。"""
+
+
 def asset_line(job):
     if job.get("assets") == "no_official":
         return "公式素材：このサイトでは使わない設定。正式名称を入れた図解・写真で作る。"
@@ -2890,7 +2982,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・「公式に書かれていません」「案内されていません」と書く前に、公式ページ（リサーチの official）を開いて探す。書いた文は meta.json の not_in_official に、確かめたページのURLと一緒に記録する。上司が同じページを開いて確かめる。
   ・見出しの直下の1文目には商品名を入れるが、検索する人の呼び名（キーワードの名前）でよい。〈医薬部外品〉などの付記がついた長い正式名称は、導入文で1回書けば足りる（本文で4回まで）。
   ・PAA（他の人はこちらも質問）のうち、このキーワードの目的と違う質問（解約の記事での「効果は？」「口コミは？」など）は、よくある質問に入れない。coverage の skip_reason に「検索の目的と違う」と書き、別の記事のキーワード（spinoffs）に回す。
-  ・書き終えたら、声に出して読むつもりで通読し、引っかかる所を直してから提出する。""" + ("\n  ・文体見本（本人が読みやすいと選んだ文章）を先に読み、同じリズムで書く。内容や言い回しは写さない：\n    " + "\n    ".join(voices) if voices else "") + """
+  ・書き終えたら、声に出して読むつもりで通読し、引っかかる所を直してから提出する。""" + talk_line(job) + ("\n  ・文体見本（本人が読みやすいと選んだ文章）を先に読み、同じリズムで書く。内容や言い回しは写さない：\n    " + "\n    ".join(voices) if voices else "") + """
 
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
@@ -2939,7 +3031,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 画像の作り方
   ・公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型にする。
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
-  ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_dir(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
+  ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
   ・画像を作る指示は短くする（見出しの内容、正式名称、「見本と同じテイストで」程度）。細かく指定しすぎない。
   ・画像の中では、その見出しで伝えたいことを一番大きくし、商品名は小さめにする。商品の写真かロゴを入れる。
   ・alt（画像の説明）には、その画像で伝える結論を文で書く（「〇〇の解約は次回お届け予定日の10日前まで」など）。見出しの語を並べただけにしない。
@@ -3026,6 +3118,9 @@ def cmd_start(a):
     size = re.fullmatch(r"(\d{3,4})x(\d{3,4})", a.body_size or "")
     if size:
         job["body_size"] = [int(size.group(1)), int(size.group(2))]
+    conf = load_plan(base)["sites"].get(a.floor)
+    if isinstance(conf, dict) and isinstance(conf.get("talk"), dict) and text_of(conf["talk"].get("reader")) and text_of(conf["talk"].get("guide")):
+        job["talk"] = dict(conf["talk"])
     if redo_of:
         job["redo_of"] = redo_of
     seed(job, d, "research")
@@ -3394,6 +3489,14 @@ def cmd_plan(a):
     for key, value in (("model", a.agent_model), ("effort", a.agent_effort)):
         if value:
             plan["agents"][key], changed = value.strip(), True
+    for src in a.style_add_common or []:
+        src = Path(src).expanduser()
+        if src.is_file() and src.suffix.lower() in IMAGE_EXT and image_size(src):
+            (base / "style" / "_common").mkdir(parents=True, exist_ok=True)
+            (base / "style" / "_common" / src.name).write_bytes(src.read_bytes())
+            print(f"共通のデザイン見本に登録しました：{src.name}（サイトごとの見本がないサイトで使われます）")
+        else:
+            print(f"見本に登録できません（PNG・JPEG・WebPの画像ファイルを指定してください）：{src}")
     for src in a.voice_add or []:
         src = Path(src).expanduser()
         if src.is_file() and src.stat().st_size >= 600:
@@ -3414,6 +3517,17 @@ def cmd_plan(a):
                 (style_dir(base, a.floor) / src.name).write_bytes(src.read_bytes())
             else:
                 print(f"見本に登録できません（PNG・JPEG・WebPの画像ファイルを指定してください）：{src}")
+        if text_of(a.talk).strip().lower() == "off":
+            site.pop("talk", None)
+        elif text_of(a.talk).strip():
+            names = [x.strip() for x in re.split(r"[,，、]", a.talk) if x.strip()]
+            if len(names) != 2 or names[0] == names[1]:
+                sys.exit("--talk には、読者役と案内役の名前を、カンマで区切って2つ書いてください（例：--talk \"ミナ,コウ先生\"）。やめるときは --talk off")
+            site["talk"] = dict(site.get("talk") if isinstance(site.get("talk"), dict) else {}, reader=names[0], guide=names[1])
+        if text_of(a.talk_note).strip():
+            if not isinstance(site.get("talk"), dict):
+                sys.exit("--talk-note は、--talk で読者役と案内役を決めてから使います")
+            site["talk"]["guide_note"] = text_of(a.talk_note).strip()[:300]
         if a.assets == "no_official" and site.get("assets") != "no_official" and len(text_of(a.assets_reason).strip()) < 10:
             sys.exit("「公式素材を使わない」設定にすると、画像は図解だけになり、公式ページのスクリーンショット・商品写真・ロゴが入りません。"
                      "本人がそのサイトについて「公式素材を使わない」と指示したときだけ設定します。--assets-reason に、本人の指示の文面をそのまま書いてください。"
@@ -3439,7 +3553,8 @@ def cmd_plan(a):
     for floor in plan["sites"]:
         c = counts[floor]
         print(f"  {floor}｜{'1日' + str(c['daily']) + '記事まで' if c['pace'] == 'daily' else '1日' + str(c['daily']) + '記事以上（着手予定がある限り続ける）'}｜{'下書きまで' if c['publish_mode'] == 'draft_only' else '公開まで'}｜公式素材を{'使わない（画像は図解だけ。スクリーンショット・写真・ロゴなし）' if c['assets'] == 'no_official' else '使う（本人が許可済み）'}"
-              f"｜キーワード残り{len(c['waiting'])}件｜デザイン見本{len(style_samples(base, floor))}枚｜{c['site']}")
+              + (f"｜会話形式（{plan['sites'][floor]['talk'].get('reader', '')}→{plan['sites'][floor]['talk'].get('guide', '')}）" if isinstance(plan["sites"].get(floor, {}).get("talk"), dict) else "")
+              + f"｜キーワード残り{len(c['waiting'])}件｜デザイン見本{len(style_samples(base, floor))}枚｜{c['site']}")
     print("\n" + write_board(base))
     return 0
 
@@ -3617,6 +3732,9 @@ def main(argv=None):
     s.add_argument("--publish-mode", choices=["auto", "draft_only"], default=None)
     s.add_argument("--assets", choices=["official_ok", "no_official"], default=None)
     s.add_argument("--assets-reason", default="", help="--assets no_official のとき：本人の指示の文面")
+    s.add_argument("--talk", default="", help="会話形式にする：読者役と案内役の名前をカンマで区切る（例：\"ミナ,コウ先生\"）。やめるときは off")
+    s.add_argument("--talk-note", default="", help="案内役の人格（年代・立場・口調・口ぐせなど）。記事全体をこの人格で書く")
+    s.add_argument("--style-add-common", action="append", help="どのサイトにも使うデザイン見本の画像を登録する（サイトごとの見本がないサイトで使われる）")
     s.add_argument("--add", action="append", help="キーワードを足す（何回でも指定できる）")
     s.add_argument("--hints-file", default="", help="キーワードごとのLSI・PAAを書いたJSON（{\"キーワード\": {\"lsi\": [], \"paa\": [], \"source\": \"ラッコキーワード\"}}）")
     s.add_argument("--voice-add", action="append", help="本人が読みやすいと選んだ記事の本文（テキストかHTMLのファイル）を、文体見本として登録する（全サイト共通）")
