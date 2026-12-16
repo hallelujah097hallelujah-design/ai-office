@@ -57,7 +57,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16e"
+BUILD = "2026-12-16f"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -89,6 +89,7 @@ FAQ_BLOCK = re.compile(r"wp:loos/faq|swell-block-faq|FAQPage|faq-block", re.I)
 TALK_BLOCK = re.compile(r"<!--\s*wp:[\w-]+/balloon\b.*?<!--\s*/wp:[\w-]+/balloon\s*-->|<!--\s*talk:(?:reader|guide)\s*-->.*?<!--\s*/talk\s*-->", re.S | re.I)
 TALK_MAX = {"reader": 80, "guide": 160}
 TALK_WARM = re.compile(r"(よ|ね|よね|な|か)[！!♪]*$|[！!♪]$")   # 話しかける語尾。説明文と同じ「〜です。」「〜ます。」だけの返事を見分ける
+VAGUE_ANSWER = re.compile(r"場合によ[るり]|人によ[るり]|商品によ[るり]|店舗?によ[るり]|とは限りません|わかりません|分かりません|不明です|未定です|公式(サイト|ページ)?で(ご)?確認")
 NOT_MAIN = re.compile(r"まとめ|よくある質問|FAQ|Q&A|Q＆A", re.I)
 DECORATION = re.compile(r"<strong\b|swl-marker|mark_yellow|has-inline-color|<mark\b", re.I)
 STEPS = re.compile(r"手順|方法|流れ|やり方|使い方|申し込み|手続き")
@@ -361,30 +362,46 @@ def main_sections(html):
     return out
 
 
+def talk_spots(html):
+    """会話を置く見出しと、その持ち場の中身。まとめ・よくある質問を除くH2と、その下のH3が対象。
+
+    H2の持ち場は、H2から最初のH3（なければ次のH2）まで。H3の持ち場は、次の見出しまで。
+    """
+    heads = [(int(m.group(1)), strip_tags(m.group(2)), m.start(), m.end()) for m in re.finditer(r"<h([23])\b[^>]*>(.*?)</h\1>", html, flags=re.S | re.I)]
+    out, main = [], False
+    for i, (level, text, _, end) in enumerate(heads):
+        if level == 2:
+            main = not NOT_MAIN.search(text)
+        if main:
+            out.append((level, text, html[end:heads[i + 1][2] if i + 1 < len(heads) else len(html)]))
+    return out
+
+
 def talk_check(job, d, html, meta):
-    """会話形式のサイト：H2ごとに、読者役→案内役の1往復があるか。読者役の言葉が、リサーチで分かった疑問に基づいているか。"""
+    """会話形式のサイト：見出し（H2・H3）ごとに、内容の最後に読者役→案内役の1往復があるか。読者役の言葉が、リサーチで分かった疑問に基づいているか。"""
     talk = job.get("talk")
     if not isinstance(talk, dict):
         return []
     errors, tidy = [], lambda x: re.sub(r"[\W_]+", "", strip_tags(text_of(x)))
     reader_name, guide_name = text_of(talk.get("reader")), text_of(talk.get("guide"))
-    recorded = {strip_tags(text_of(r.get("h2"))): r for r in rows(meta.get("talk"))}
-    known = [tidy(q) for q in research_list(d, "paa")] + [tidy(q.get("q")) for q in research_rows(d, "reader_questions")]
-    sections = main_sections(html)
+    recorded = {strip_tags(text_of(r.get("heading") or r.get("h2") or r.get("h3"))): r for r in rows(meta.get("talk"))}
+    known = [tidy(k) for k in coverage_asks(job, d)] + [tidy(x) for x in research_list(d, "lsi")]
     used = 0
-    for text, inner in sections:
-        label = f"「{text[:18]}」"
+    for level, text, inner in talk_spots(html):
+        label = f"H{level}「{text[:18]}」"
         blocks = [m for m in TALK_BLOCK.finditer(inner)]
         used += len(blocks)
         if len(blocks) != 2:
-            errors.append(f"{label}：会話の吹き出しが{len(blocks)}個です。見出しの最初に、読者役「{reader_name}」→案内役「{guide_name}」の順で、1往復（2個）だけ置いてください")
+            errors.append(f"{label}：会話の吹き出しが{len(blocks)}個です。この見出しの内容の最後に、読者役「{reader_name}」→案内役「{guide_name}」の順で、1往復（2個）だけ置いてください")
             continue
-        h3 = re.search(r"<h3\b", inner, flags=re.I)
-        if h3 and blocks[1].start() > h3.start():
-            errors.append(f"{label}：会話がH3より下にあります。H2のすぐ下（H3より前）に置いてください")
+        if len(strip_tags(inner[:blocks[0].start()])) < 20:
+            errors.append(f"{label}：見出しのすぐ下に会話があります。先に画像と結論の本文を置き、会話はその見出しの内容の最後に置いてください（見出し→画像→本文→会話→次の見出し）")
+        after = re.sub(r"<a\b.*?</a>", "", inner[blocks[1].end():], flags=re.S | re.I)   # 会話のあとに置いてよいのは、リンク・ボタンだけ
+        if len(strip_tags(after)) >= 10 or re.search(r"<img\b|<table\b", after, flags=re.I):
+            errors.append(f"{label}：会話のあとに本文や画像が続いています。会話は、その見出しの内容の最後に置いてください（見出し→画像→本文→会話→次の見出し）")
         row = recorded.get(text)
         if row is None:
-            errors.append(f"{label}：meta.json の talk に、この見出しの会話（h2・reader・guide・basis）の記録がありません")
+            errors.append(f"{label}：meta.json の talk に、この見出しの会話（heading・reader・guide・basis）の記録がありません")
             continue
         reader, guide, basis = text_of(row.get("reader")), text_of(row.get("guide")), tidy(row.get("basis"))
         if not 8 <= len(reader) <= TALK_MAX["reader"] or not 20 <= len(guide) <= TALK_MAX["guide"]:
@@ -396,10 +413,70 @@ def talk_check(job, d, html, meta):
         if tidy(reader) not in tidy(blocks[0].group(0)) or tidy(guide) not in tidy(blocks[1].group(0)):
             errors.append(f"{label}：本文の吹き出しが、meta.json の talk の記録（1つ目＝読者役、2つ目＝案内役）と合いません")
         if len(basis) < 5 or not any(basis in k or k in basis for k in known if len(k) >= 5):
-            errors.append(f"{label}：読者役の言葉の根拠（basis）に、research.json の reader_questions か paa にある疑問を、そのまま書いてください。読者役は、調べて分かった疑問を話します（作った疑問を話させない）")
+            errors.append(f"{label}：読者役の言葉の根拠（basis）に、research.json にある疑問や語（reader_questions・paa・lsi・situations・conditions）を、そのまま書いてください。読者役は、調べて分かった疑問を話します（作った疑問を話させない）")
     extra = len(TALK_BLOCK.findall(html)) - used
     if extra:
-        errors.append(f"導入文・まとめ・よくある質問に、会話の吹き出しが{extra}個あります。会話は、まとめ・よくある質問を除くH2に1往復ずつだけ置きます")
+        errors.append(f"導入文・まとめ・よくある質問に、会話の吹き出しが{extra}個あります。会話は、まとめ・よくある質問を除くH2とH3に1往復ずつだけ置きます")
+    return errors
+
+
+def talk_decor(job, html):
+    """案内役の返事に、装飾（赤太字・太字・マーカー）が入っているか。答えの語を、流し読みでも目に入るようにする。"""
+    if not isinstance(job.get("talk"), dict):
+        return []
+    guides = [m.group(0) for i, m in enumerate(TALK_BLOCK.finditer(html)) if i % 2 == 1]
+    plain = sum(1 for g in guides if not DECORATION.search(g))
+    if guides and plain * 2 > len(guides):
+        return [f"案内役の返事{len(guides)}個のうち{plain}個に、装飾がありません。返事の中の答えの語（できる・できない、金額、期限、押す場所）に、赤太字・太字・黄色マーカーのどれかを入れてください"]
+    return []
+
+
+SCAN_BLOCK = re.compile(r"<ul\b|<ol\b|<table\b|has-background|is-style-|swell-block-capbox|cap_box|has-border", re.I)
+ACTION_LINK = re.compile(r"<a\b[^>]*href=[\"']https?://|AFF_LINK", re.I)
+
+
+def intro_check(html, meta=None, decorated=False):
+    """導入文（最初のH2より前）だけで、答えと次の行動が分かるか。忙しい読者が、読み込まなくても目に入る形か。"""
+    meta = meta if isinstance(meta, dict) else {}
+    body = TALK_BLOCK.sub("", html)
+    cut = re.search(r"<h2\b", body, flags=re.I)
+    if not cut:
+        return []
+    errors, intro = [], body[:cut.start()]
+    loose_part = re.sub(r"<(ul|ol|table|figure|dl)\b.*?</\1>", "", intro, flags=re.S | re.I)
+    long = [p for p in (strip_tags(x).strip() for x in re.findall(r"<p\b[^>]*>(.*?)</p>", loose_part, flags=re.S | re.I)) if len(p) > 100]
+    if long:
+        errors.append(f"導入文に、100字を超える段落が{len(long)}個あります（{long[0][:20]}…：{len(long[0])}字）。忙しい読者は、文章を読み込みません。"
+                      "答えを1〜2文の短い段落に分け、条件や選択肢は箇条書きか表にしてください")
+    answers = [text_of(x) for x in meta.get("lead_answers", []) if len(text_of(x)) >= 2] if isinstance(meta.get("lead_answers"), list) else []
+    top = norm(strip_tags(intro))[:150]
+    if answers and not any(norm(x) in top for x in answers):
+        errors.append("導入文の最初の150字に、答えの語（lead_answers）が1つもありません。前置き・注記・背景の説明から始めず、最初の一文で答えを言い切ってください")
+    if not ACTION_LINK.search(intro) and len(text_of(meta.get("intro_link_skip"))) < 10:
+        errors.append("導入文に、読者がすぐ行動できるリンクがありません。答えの次に開くページ（公式の手続きページ、アプリのダウンロードページ、申し込みページ、商品ページなど）へのリンクを、導入文に入れてください。"
+                      "開くページが本当にないキーワードだけ、meta.json の intro_link_skip に理由を書けば進めます")
+    if not SCAN_BLOCK.search(intro):
+        errors.append("導入文が文章だけです。答え・条件・選択肢を、囲み・箇条書き・表のどれかにして、流し読みでも目に入る形にしてください")
+    if decorated and not DECORATION.search(intro):
+        errors.append("導入文の答えに、装飾がありません。一番知りたい答えの一文を、赤太字か黄色マーカーで目立たせてください")
+    return errors
+
+
+def jump_check(html):
+    """ページ内リンク：読みたい所へすぐ飛べるか。導入文からと、本文の途中・最後からの両方に置く。"""
+    cut = re.search(r"<h2\b", html, flags=re.I)
+    if not cut or len(re.findall(r"<h2\b", html, flags=re.I)) < 2:
+        return []
+    errors, ids = [], set(re.findall(r"\bid=[\"']([^\"']+)[\"']", html))
+    links = [(m.start(), m.group(1)) for m in re.finditer(r"<a\b[^>]*href=[\"']#([^\"']+)[\"']", html, flags=re.I)]
+    broken = sorted({t for _, t in links if t not in ids})
+    if broken:
+        errors.append(f"ページ内リンクの行き先がありません（#{'、#'.join(broken[:4])}）。行き先の見出しに、同じ名前の id（アンカー。英数字）を付けてください")
+    top = [t for pos, t in links if t in ids and pos < cut.start()]
+    rest = [t for pos, t in links if t in ids and pos >= cut.start()]
+    if len(top) < 2 or len(rest) < 2:
+        errors.append(f"ページ内リンクが足りません（導入文に{len(top)}本、本文の途中〜最後に{len(rest)}本）。見出しに英数字の id（アンカー）を付け、導入文の「この記事でわかること」から各見出しへ2本以上、"
+                      "本文の途中やまとめから関係する見出しへ2本以上、読者が読みたい所へすぐ飛べるリンクを入れてください")
     return errors
 
 
@@ -1923,6 +2000,16 @@ def check_research(job, d, run_id=None):
         return errors, flags, {}, files
     if len(text_of(r.get("intent"))) < 10:
         errors.append("intent に、検索意図を1文で書いてください（誰が、何を知り、何を判断できれば解決か）")
+    ans = r.get("answer") if isinstance(r.get("answer"), dict) else {}
+    answer = text_of(ans.get("text")).strip()
+    if not 12 <= len(answer) <= 90:
+        errors.append("answer.text に、検索した人への答えを1文（12〜90字）で書いてください。できる・できない、金額、期限、場所、最初にすることなど、言い切れる答えにします。"
+                      "調べても答えを言い切れないキーワードは、記事にしません。drop --kind evidence で見送りにします（答えられない記事は読者の役に立たず、サイト全体の評価も下げます）")
+    elif VAGUE_ANSWER.search(answer):
+        errors.append(f"answer.text が、言い切った答えになっていません（{answer[:30]}…）。「場合による」「公式で確認」で終わる答えしか書けないキーワードは、記事にしません。drop --kind evidence で見送りにします。"
+                      "言い切れるなら、一番多い読者の答えを先に書き直してください")
+    elif not is_url(ans.get("source_url")):
+        errors.append("answer.source_url に、その答えが書いてある公式ページのURLを書いてください")
     kind = r.get("type")
     if kind not in ("pinpoint", "roundup"):
         errors.append("type は pinpoint（ピンポイント型）か roundup（まとめ型）にしてください")
@@ -2200,7 +2287,7 @@ def check_write(job, d, run_id=None):
                 kind = ""
             errors += prose_check(html, names + job["keyword"].split()[:1], kind)[0]
             found, noted, _ = structure_check(html, meta)
-            errors += found + heading_answers(html) + layout_check(html)
+            errors += found + heading_answers(html) + layout_check(html) + intro_check(html, meta) + jump_check(html)
             official_urls = {text_of(o.get("url")).split("#")[0].rstrip("/") for o in research_rows(d, "official") if is_url(o.get("url"))}
             errors += name_and_official_check(html, names, job["keyword"], meta, official_urls)
             flags += noted
@@ -2273,7 +2360,7 @@ def check_finish(job, d, run_id=None):
         errors.append("article_finished.html（装飾済みの本文）がありません")
     else:
         html = fin.read_text(encoding="utf-8", errors="replace")
-        errors += layout_check(html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html)
         args = ["--file", str(fin), "--names", ",".join(names + job["keyword"].split()[:1])] + (["--requests", str(req)] if req.is_file() else [])
         run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
         if len(DECORATION.findall(html)) < 3:
@@ -2392,12 +2479,12 @@ def check_draft(job, d, run_id=None):
         for needle, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("GPT依頼", "画像依頼の目印"), ("画像候補", "画像候補の目印"), ("装飾候補", "装飾候補の目印")):
             if needle in html:
                 errors.append(f"{label}が本文に残っています。確認済みのものへ置き換えるか、削除してください")
-        errors += layout_check(html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html)
         heads, imgs = len(pictured_h2(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
         if isinstance(job.get("talk"), dict):
-            need, have = 2 * len(main_sections(html)), len(TALK_BLOCK.findall(html))
+            need, have = 2 * len(talk_spots(html)), len(TALK_BLOCK.findall(html))
             if have < need:
                 errors.append(f"会話の吹き出しが、保存した本文に{have}個しかありません（{need}個のはず）。テーマのふきだしブロックのまま保存し、読者役と案内役の名前・アイコンが出ることを下書きの画面で確かめてください")
         no_alt = [t for t in re.findall(r"<img\b[^>]*>", html, flags=re.I) if not re.search(r"\balt\s*=\s*[\"'][^\"']{5,}", t)]
@@ -2626,7 +2713,7 @@ def review_plan(job, d, stage, basis):
             add("公式にないことの確認", url=next(text_of(u) for u in n["checked"] if is_url(u)), absent=True,
                 claim=f"本文：{text_of(n['quote'])[:60]}。上司がこの公式ページを開いて探す。書かれていたら found を true にして差し戻す", opened=None, found=None, seen="")
         questions = [
-            {"id": "lead", "q": "導入文（最初のH2より前）に、検索した人が知りたい結論が書かれているか", "answer": None, "quote": ""},
+            {"id": "lead", "q": "導入文（最初のH2より前）だけを3秒ながめて、答えと、次に開くページが分かるか。文章を読み込まないと答えが分からない導入文は差し戻す", "answer": None, "quote": ""},
             {"id": "original", "q": "検索上位の記事の言い換えだけになっていないか（上位記事にない情報が、導入文か見出しの近くの目立つ位置で使われているか）", "answer": None, "note": ""},
             {"id": "prose", "q": "声に出して読むつもりで最後まで通読し、人が書いた文章として自然か（1文ごとのぶつ切り、同じ言い回しの繰り返し、毎回商品名で始まる段落がなく、段落の中で話がつながっている。"
                                  + ("文体見本と読み比べる：" + "、".join(voice_samples(d.parent)[:3]) if voice_samples(d.parent) else "説明書の箇条書きを読み上げたような文章は差し戻す") + "）", "answer": None, "note": ""},
@@ -2671,6 +2758,7 @@ def review_plan(job, d, stage, basis):
         questions = [{"id": "taste", "q": ("デザイン見本（" + "、".join(samples[:3]) + "）と同じテイストか（色づかい・人物・余白・文字の量）" if samples else
                                            "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
                      {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。" + ("正式名称が入り、何の商品の話かがひと目で分かるか" if no_official else "商品の写真かロゴが入っているか"), "answer": None, "note": ""},
+                     {"id": "big", "q": "アイキャッチと本文の画像で、読者が一番知りたい情報（答え・押す場所）が、スマホの画面で、目が悪い人でも読める大きさで一番大きく入っているか。公式画面のスクリーンショットを小さく貼っていないか（画像の半分以上の大きさで見せる）", "answer": None, "note": ""},
                      {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか", "answer": None, "note": ""},
                      {"id": "logo", "q": ("アイキャッチと本文のすべての画像に、正式名称が入っているか。このサイトは公式の商品写真・ロゴを使わない設定なので、写真・ロゴがないことは差し戻しの理由にしない。文字だけで、何の商品か分からない画像が1枚でもあれば差し戻す"
                                           if no_official else "アイキャッチと本文のすべての画像に、商品の写真かロゴと正式名称が入っているか。文字とアイコンだけの画像が1枚でもあれば差し戻す"), "answer": None, "note": ""}]
@@ -2847,7 +2935,7 @@ def seed(job, d, stage):
             hint = {}
         hint = hint if isinstance(hint, dict) else {}
         put("research.json", {
-            "is_template": True, "keyword": job["keyword"], "intent": "", "type": "", "official_names": [],
+            "is_template": True, "keyword": job["keyword"], "intent": "", "answer": {"text": "", "source_url": ""}, "type": "", "official_names": [],
             "reader_questions": [{"q": "", "worst": False}],
             "conditions": [{"text": "", "must": True}, {"text": "", "must": False}],
             "lsi": hint.get("lsi", []), "paa": hint.get("paa", []), "hint_source": text_of(hint.get("source")), "hints_shortfall": {"reason": "", "tried": []},
@@ -2929,13 +3017,14 @@ def talk_line(job):
 会話形式（このサイトは、読者役「{reader}」と案内役「{guide}」の2人で進める）
   ・記事全体を、案内役「{guide}」の人格で書く。{("人格：" + text_of(talk.get("guide_note")) + "。") if text_of(talk.get("guide_note")) else ""}文体見本の語り口にそろえ、最初から最後まで同じ人が話しているように書く。していない体験を「試した」「私も経験した」と書かない（調べて分かった立場で話す）。
   ・読者役「{reader}」は、リサーチで分かった「このキーワードで検索する人」。reader_questions・PAA・知恵袋の言い回しから、その人が実際に口にしそうな言葉で話す。
-  ・まとめ・よくある質問を除くすべてのH2のすぐ下（H3より前）に、読者役→案内役の順で1往復だけ会話を置く。導入文・H3・まとめ・よくある質問には置かない。
+  ・まとめ・よくある質問を除くすべてのH2とH3に、読者役→案内役の順で1往復ずつ会話を置く。置く場所は、その見出しの内容の最後（見出し→画像→本文→会話→次の見出し）。見出しのすぐ下には置かない。導入文・まとめ・よくある質問には置かない。
   ・読者役は{TALK_MAX["reader"]}字まで。その見出しで一番知りたい疑問か不安を、友だちに聞くような話し言葉で言う（「〜なんだけど…」「〜できる？」）。「〜について教えてください」のような、記事の都合の質問にしない。
   ・案内役は{TALK_MAX["guide"]}字まで。返事は、①ひとことで答える（「できますよ！」）②読者の気持ちに一言寄り添う（「早く食べてみたいですよね！」）③その見出しの具体的な答え ④背中を押す一言（「試してみてくださいね！」）の流れにする。
   ・悪い例（人格が出ていない。説明文と同じ調子）：「見られます。商品名が決まっているなら右下の『商品』、行く店が決まっているなら左上の『店舗検索』から探します。」{examples}
-  ・会話のすぐ下の本文も、結論から書く（会話で答えたから本文では省く、をしない）。会話を消しても記事が成り立つようにする。
+  ・見出しのすぐ下の本文は、結論から書く（あとの会話で答えるから本文では省く、をしない）。会話を消しても記事が成り立つようにする。
+  ・案内役の返事の中の答えの語（できる・できない、金額、期限、押す場所）に、赤太字・太字・黄色マーカーを入れる（装飾は仕上げの工程で付ける）。
   ・会話は、テーマのふきだしブロックで書く。SWELLなら <!-- wp:loos/balloon … -->。ほかのテーマは、ふきだしの前後を <!-- talk:reader -->…<!-- /talk --> と <!-- talk:guide -->…<!-- /talk --> で囲む。
-  ・meta.json の talk に、H2ごとに {{"h2": 見出しの文, "reader": 読者役の言葉, "guide": 案内役の返事, "basis": もとにした疑問（reader_questions か paa の文をそのまま）}} を書く。"""
+  ・meta.json の talk に、見出し（H2・H3）ごとに {{"heading": 見出しの文, "reader": 読者役の言葉, "guide": 案内役の返事, "basis": もとにした疑問（reader_questions・paa・lsi・situations・conditions の文をそのまま）}} を書く。"""
 
 
 def asset_line(job):
@@ -2987,6 +3076,9 @@ def brief(job, d):
      実体験の声（YouTube・Yahoo!知恵袋）から、手順のつまずき、かかった時間、聞かれること、期限を過ぎたときの扱いなどを拾う。上位記事の言い換えにしないための材料。
   9. 検索する人の条件（conditions）：このキーワードで検索する人がつける条件を3つ以上。絶対に外せない条件（must: true）と、できればの条件（false）に分ける。
      AI検索では「〇〇で、△△以内で、できれば□□」のように条件を重ねて聞かれる。必須の条件に答えられる記事にするための材料。
+  0. 答え（answer）：検索した人への答えを、1文で言い切る（text。できる・できない、金額、期限、場所、最初にすること）。その答えが書いてある公式ページのURLを source_url に書く。
+     調べても言い切れない（「場合による」「公式で確認」としか書けない）キーワードは、記事にしない。drop --kind evidence で見送りにする。答えられない記事は、読者の役に立たず、サイト全体の評価を下げる。
+     手順・使い方のキーワードは、公式の説明画面を載せられるかも確かめる。載せられないなら、見送りを考える。
   10. 読者の疑問：このキーワードで検索する人の疑問を、知りたい順に5つ以上（reader_questions）。うち2つ以上は、失敗したくない最悪のケース。
      本文の見出しはこの疑問から作るので、「注文先によって違う」のような場合分けではなく、一番多い読者の疑問を先に書く。
   11. 検索する人の状況（situations）：どんな場面・立場の人が検索しているかを3つ以上（例：締切が近い人、初回だけでやめたい人、モールで買った人）。その人が一番知りたいことも書く。
@@ -3121,6 +3213,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 この記事で守ること
   ・導入文（最初のH2より前）の最初に、検索した人が一番知りたい答えを、連絡先・受付時間・締め切り・費用・縛りの有無などの具体的な語で書く。
     その語を meta.json の lead_answers に2つ以上書く。場合分けの説明から始めず、一番多い読者の答えを先に、例外は後ろに書く。
+    導入文は、読み込まなくても答えが目に入る形にする：①最初の一文（150字以内）で答えを言い切る ②答え・条件・選択肢を、囲み・箇条書き・表にする
+    ③答えの次に開くページ（公式の手続きページ、アプリのダウンロードページ、申し込みページ、商品ページ）へのリンクを入れる ④1段落は100字まで。
+    手順・使い方の記事は、公式の説明画面のスクリーンショットを導入文にも置く（撮れたとき）。忙しい読者は、導入文と目次だけで答えを得て、満足してからリンクを押す。
+    ページ内リンクを使う：H2・H3に英数字の id（アンカー）を付け、導入文の「この記事でわかること」から各見出しへ2本以上、本文の途中やまとめから関係する見出しへ2本以上つなぐ。
     出典や画像の説明は、記事の一番最後にまとめて書く。アイキャッチのすぐ下、画像のすぐ下、見出しの下、本文の途中には置かない（読者が知りたいのは答え。本文の先頭は、検索結果の説明文にそのまま出ることもある）。
   ・読者の状況に答える：リサーチの situations（検索する人の状況）ごとに、その人が何をすればよいか・いつまでか・いくらかかるかを本文で言い切り、coverage に【状況】として書く（省けない）。
     導入文か最初のH2の中に、状況別の早見表（状況｜やること｜期限・費用）を置く。「人によります」「場合によります」で終わらせない。
@@ -3169,6 +3265,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
   ・画像を作る指示は短くする（見出しの内容、正式名称、「見本と同じテイストで」程度）。細かく指定しすぎない。
+  ・読者が一番知りたい情報（答え・押す場所）を、画像の中で一番大きくする。公式画面のスクリーンショットは小さく貼らず、画像の半分以上の大きさで見せる。スマホで、目が悪い人でも読める文字の大きさにする。
   ・画像の中では、その見出しで伝えたいことを一番大きくし、商品名は小さめにする。商品の写真かロゴを入れる。
   ・alt（画像の説明）には、その画像で伝える結論を文で書く（「〇〇の解約は次回お届け予定日の10日前まで」など）。見出しの語を並べただけにしない。
   ・スクリーンショットは、撮った範囲をそのまま使う（決まった寸法の白い台紙に小さく貼らない）。文字が読める大きさに切り出し、見てほしい所を赤枠で囲む。
@@ -3268,7 +3365,9 @@ def cmd_start(a):
             if (Path(redo_of) / name).is_file():
                 (d / name).write_bytes((Path(redo_of) / name).read_bytes())
         found, flags, summary, files = check_research(job, d)
-        if found:
+        if found and all("answer." in e for e in found):
+            reuse = "前回のリサーチを引き継ぎました。足りないのは、検索した人への答えの1文（research.json の answer）だけです。調べ直さず、answer を書き足して、リサーチの工程をもう一度提出してください。"
+        elif found:
             for name in names:
                 (d / name).unlink(missing_ok=True)
             seed(job, d, "research")

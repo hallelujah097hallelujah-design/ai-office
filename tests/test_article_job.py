@@ -32,8 +32,11 @@ ARTICLE = """<!-- wp:paragraph -->
 <!-- wp:paragraph -->
 <p>※2026年12月11日時点の情報です。</p>
 <!-- /wp:paragraph -->
+<!-- wp:list -->
+<ul class="wp-block-list"><li><a href="#price">価格は69,800円</a></li><li><a href="#faq">保証は3年</a></li><li><a href="https://kenon.example.org/shop">公式ショップを開く</a></li></ul>
+<!-- /wp:list -->
 <!-- wp:heading -->
-<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>
+<h2 class="wp-block-heading" id="price">ケノンの価格は公式ショップで69,800円</h2>
 <!-- /wp:heading -->
 MARK1
 <!-- wp:paragraph -->
@@ -43,17 +46,20 @@ MARK1
 <figure class="wp-block-table"><table><thead><tr><th>状況</th><th>やること</th></tr></thead><tbody><tr><th scope="row">保証を重視する人</th><td>公式ショップで買う</td></tr></tbody></table></figure>
 <!-- /wp:table -->
 <!-- wp:heading -->
-<h2 class="wp-block-heading">よくある質問</h2>
+<h2 class="wp-block-heading" id="faq">よくある質問</h2>
 <!-- /wp:heading -->
 <!-- wp:loos/faq -->
 <dl class="swell-block-faq"><div class="swell-block-faq__item"><dt class="faq_q">ケノンの保証は何年ですか</dt><dd class="faq_a"><p>ケノンの保証は公式ショップで3年です。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンはどこで買うのが安いですか</dt><dd class="faq_a"><p>ケノンは公式ショップが安いです。</p></dd></div><div class="swell-block-faq__item"><dt class="faq_q">ケノンは本当にお得ですか</dt><dd class="faq_a"><p>ケノンは公式ショップならお得です。</p></dd></div></dl>
 <!-- /wp:loos/faq -->
 <!-- wp:heading -->
-<h2 class="wp-block-heading">まとめ</h2>
+<h2 class="wp-block-heading" id="matome">まとめ</h2>
 <!-- /wp:heading -->
 MARK2
 <!-- wp:paragraph -->
 <p>ケノンは公式ショップで買うと保証が3年付きます。</p>
+<!-- /wp:paragraph -->
+<!-- wp:paragraph -->
+<p><a href="#price">価格を見直す</a>／<a href="#faq">質問を見直す</a></p>
 <!-- /wp:paragraph -->
 """
 DRAFT = ARTICLE.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->").replace("MARK2", "<!-- 画像候補：図解｜ケノンの保証 -->")
@@ -85,7 +91,7 @@ def research(youtube=45, chiebukuro=42):
     yt = [{"url": f"https://www.youtube.com/watch?v=vid{i:08d}", "title": f"動画{i}"} for i in range(youtube)]
     cb = [{"url": f"https://detail.chiebukuro.yahoo.co.jp/qa/question_detail/q{10000000000 + i}", "title": f"質問{i}"} for i in range(chiebukuro)]
     return {
-        "is_template": False, "keyword": "ケノン 口コミ", "intent": "ケノンを買うか迷う人が、口コミから買ってよいかを判断できる", "type": "pinpoint",
+        "is_template": False, "keyword": "ケノン 口コミ", "intent": "ケノンを買うか迷う人が、口コミから買ってよいかを判断できる", "answer": {"text": "ケノンは公式ショップで買うのが一番お得です。", "source_url": "https://example.com/official"}, "type": "pinpoint",
         "reader_questions": [{"q": q, "worst": i >= 3} for i, q in enumerate(QUESTIONS)],
         "lsi": LSI, "paa": PAA, "hint_source": "ラッコキーワード", "conditions": [{"text": t, "must": i == 0} for i, t in enumerate(CONDS)],
         "originals": [{"text": f"上位記事にない情報{i}", "source_url": "https://example.com/official"} for i in range(1, 4)],
@@ -2524,8 +2530,11 @@ class TalkTests(unittest.TestCase):
     H2 = "ケノンの価格は公式ショップで69,800円"
     ROW = {"h2": H2, "reader": "ケノンって、結局どこで買うのが一番安いの？", "guide": "公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。", "basis": QUESTIONS[0]}
 
-    def with_talk(self, at="MARK1\n"):
-        return DRAFT.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価格 -->").replace("<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->", "<!-- 画像候補：図解｜ケノンの価格 -->\n<!-- 装飾候補：結論 -->\n" + TALK, 1)
+    NEXT = '<!-- wp:heading -->\n<h2 class="wp-block-heading" id="faq">よくある質問</h2>'   # 価格の見出しの内容が終わる所
+    TOP = '<h2 class="wp-block-heading" id="price">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n'
+
+    def with_talk(self, html=DRAFT, talk=TALK):
+        return html.replace(TalkTests.NEXT, talk + TalkTests.NEXT, 1)
 
     def test_site_with_talk_setting_requires_one_exchange_under_each_main_heading(self):
         j = TalkJob(self)
@@ -2536,7 +2545,12 @@ class TalkTests(unittest.TestCase):
         self.assertIn("人格：30代の元販売員。読者の不安を先に言葉にしてから、言い切って答える", brief)
         code, out = j.write(DRAFT, [])
         self.assertEqual(code, 1)
-        self.assertIn("会話の吹き出しが0個です。見出しの最初に、読者役「ミナ」→案内役「コウ先生」の順で、1往復（2個）だけ置いてください", out)
+        self.assertIn("会話の吹き出しが0個です。この見出しの内容の最後に、読者役「ミナ」→案内役「コウ先生」の順で、1往復（2個）だけ置いてください", out)
+        # 見出しのすぐ下には置かない。見出し→画像→本文→会話→次の見出し
+        code, out = j.write(DRAFT.replace(self.TOP, self.TOP + TALK, 1), [self.ROW])
+        self.assertEqual(code, 1)
+        self.assertIn("見出しのすぐ下に会話があります", out)
+        self.assertIn("会話のあとに本文や画像が続いています", out)
         code, out = j.write(self.with_talk(), [self.ROW])
         self.assertEqual(code, 0, out)
 
@@ -2545,7 +2559,7 @@ class TalkTests(unittest.TestCase):
         j.through("write")
         code, out = j.write(self.with_talk(), [dict(self.ROW, basis="記事の都合で作った質問です")])
         self.assertEqual(code, 1)
-        self.assertIn("読者役の言葉の根拠（basis）に、research.json の reader_questions か paa にある疑問を、そのまま書いてください", out)
+        self.assertIn("読者役の言葉の根拠（basis）に、research.json にある疑問や語（reader_questions・paa・lsi・situations・conditions）を、そのまま書いてください", out)
         code, out = j.write(self.with_talk(), [dict(self.ROW, guide="本文には書いていない、別の返事をここに書いています。")])
         self.assertEqual(code, 1)
         self.assertIn("本文の吹き出しが、meta.json の talk の記録", out)
@@ -2556,6 +2570,14 @@ class TalkTests(unittest.TestCase):
         code, out = j.write(self.with_talk().replace("<!-- 画像候補：図解｜ケノンの保証 -->", "<!-- 画像候補：図解｜ケノンの保証 -->\n" + TALK), [self.ROW])
         self.assertEqual(code, 1)
         self.assertIn("導入文・まとめ・よくある質問に、会話の吹き出しが2個あります", out)
+        # H3にも1往復ずつ置く。記録は見出しの文（heading）で書く
+        h3 = ('<!-- wp:heading {"level":3} -->\n<h3 class="wp-block-heading" id="shop">ケノンは公式ショップなら保証が3年</h3>\n<!-- /wp:heading -->\n'
+              "<!-- wp:paragraph -->\n<p>ケノンは公式ショップで買うと保証が3年付きます。</p>\n<!-- /wp:paragraph -->\n"
+              '<!-- wp:heading {"level":3} -->\n<h3 class="wp-block-heading" id="price2">ケノンの価格は公式ショップが69,800円</h3>\n<!-- /wp:heading -->\n'
+              "<!-- wp:paragraph -->\n<p>ケノンの価格は公式ショップが69,800円です。</p>\n<!-- /wp:paragraph -->\n")
+        code, out = j.write(self.with_talk().replace(self.NEXT, h3 + self.NEXT, 1), [self.ROW])
+        self.assertEqual(code, 1)
+        self.assertIn("H3「ケノンは公式ショップなら保証が3年」：会話の吹き出しが0個です", out)
 
     def test_question_in_the_balloon_does_not_break_the_conclusion_first_check(self):
         self.assertEqual(aj.heading_answers(self.with_talk()), aj.heading_answers(DRAFT))
@@ -2568,7 +2590,11 @@ class TalkTests(unittest.TestCase):
         j.through("write")
         self.assertEqual(j.write(self.with_talk(), [self.ROW])[0], 0)
         j.do_finish()
-        j.put("article_finished.html", FINISHED.replace('<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n', '<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n' + TALK, 1))
+        j.put("article_finished.html", self.with_talk(FINISHED))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("案内役の返事1個のうち1個に、装飾がありません", out)       # 吹き出しの中の答えにも、装飾を入れる
+        j.put("article_finished.html", self.with_talk(FINISHED, TALK.replace("公式ショップが一番安いですよ！", "<strong>公式ショップが一番安い</strong>ですよ！")))
         self.assertEqual(j.submit()[0], 0, "finish")
         j.do_images()
         self.assertEqual(j.submit()[0], 0, "images")
@@ -2576,7 +2602,7 @@ class TalkTests(unittest.TestCase):
         code, out = j.submit()
         self.assertEqual(code, 1)
         self.assertIn("会話の吹き出しが、保存した本文に0個しかありません（2個のはず）", out)
-        j.put("article_final.html", FINAL.replace('<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n', '<h2 class="wp-block-heading">ケノンの価格は公式ショップで69,800円</h2>\n<!-- /wp:heading -->\n' + TALK, 1))
+        j.put("article_final.html", self.with_talk(FINAL, TALK.replace("公式ショップが一番安いですよ！", "<strong>公式ショップが一番安い</strong>ですよ！")))
         self.assertEqual(j.submit()[0], 0)
         plain = Job(self)
         self.assertNotIn("talk", json.loads((plain.dir / "job.json").read_text(encoding="utf-8")))
@@ -2741,3 +2767,72 @@ class LayoutTests(unittest.TestCase):
         code, out = j.submit()
         self.assertEqual(code, 1, out)
         self.assertIn("出典や画像の説明が、本文の途中に1か所あります", out)
+
+
+class ReaderFirstTests(unittest.TestCase):
+    """忙しい読者が、導入文と目次だけで答えを得て、読みたい所へすぐ飛べる記事か。答えられないキーワードは、記事にしない。"""
+
+    def test_intro_shows_the_answer_at_a_glance_and_links_to_the_next_page(self):
+        self.assertEqual(aj.intro_check(DRAFT, META), [])
+        rest = '<h2 id="a">ケノンの価格は公式ショップで69,800円</h2><p>本文です。</p>'
+        wall = "<p>" + "ケノンは公式ショップで買うのが一番お得です。" * 6 + "</p>" + rest
+        errors = aj.intro_check(wall, META)
+        for want in ("100字を超える段落が1個あります", "読者がすぐ行動できるリンクがありません", "導入文が文章だけです"):
+            self.assertTrue(any(want in e for e in errors), (want, errors))
+        self.assertFalse(any("行動できるリンク" in e for e in aj.intro_check(wall, dict(META, intro_link_skip="開くページのない用語の説明のため"))))
+        late = "".join("<p>ケノンを検討している人は多く、家庭用の脱毛器として長く話題になっています。</p>" for _ in range(5)) + "<p>ケノンは公式ショップが一番お得です。</p>" + rest
+        self.assertTrue(any("導入文の最初の150字に、答えの語（lead_answers）が1つもありません" in e for e in aj.intro_check(late, META)))
+        # 仕上げのあとは、答えが装飾で目立っていること
+        self.assertTrue(any("導入文の答えに、装飾がありません" in e for e in aj.intro_check(DRAFT, META, decorated=True)))
+        self.assertEqual(aj.intro_check(FINISHED, META, decorated=True), [])
+
+    def test_jump_links_are_placed_in_the_intro_and_in_the_body(self):
+        self.assertEqual(aj.jump_check(DRAFT), [])
+        errors = aj.jump_check(DRAFT.replace(' id="price"', ""))
+        self.assertTrue(any("ページ内リンクの行き先がありません（#price）" in e for e in errors), errors)
+        self.assertTrue(any("ページ内リンクが足りません（導入文に1本、本文の途中〜最後に1本）" in e for e in errors), errors)
+        j = Job(self)
+        j.through("write")
+        j.do_write()
+        j.put("article.html", DRAFT.replace('<a href="#price">価格を見直す</a>／<a href="#faq">質問を見直す</a>', "価格と質問は上にあります。"))
+        code, out = j.submit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("ページ内リンクが足りません（導入文に2本、本文の途中〜最後に0本）", out)
+
+    def test_keyword_without_a_definite_answer_is_not_written(self):
+        j = Job(self)
+        j.do_research()
+        data = research()
+        data["answer"] = {"text": "", "source_url": ""}
+        j.put("research.json", data)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("answer.text に、検索した人への答えを1文（12〜90字）で書いてください", out)
+        self.assertIn("drop --kind evidence で見送りにします", out)
+        data["answer"] = {"text": "ケノンの在庫は店舗によるため、公式サイトで確認してください。", "source_url": "https://example.com/official"}
+        j.put("research.json", data)
+        self.assertIn("answer.text が、言い切った答えになっていません", j.submit()[1])
+        data["answer"] = {"text": "ケノンは公式ショップで買うのが一番お得です。", "source_url": ""}
+        j.put("research.json", data)
+        self.assertIn("answer.source_url に、その答えが書いてある公式ページのURLを書いてください", j.submit()[1])
+        j.put("research.json", research())
+        self.assertEqual(j.submit()[0], 0)
+        self.assertIn("答え（answer）：検索した人への答えを、1文で言い切る", run(["next", "--job", str(Job(self).dir)])[1])
+
+    def test_redo_keeps_the_previous_research_when_only_the_answer_line_is_missing(self):
+        j = Job(self)
+        j.through(None)
+        old = json.loads((j.dir / "research.json").read_text(encoding="utf-8"))
+        old.pop("answer")
+        (j.dir / "research.json").write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")     # 答えの1文が決まりになる前のリサーチ
+        code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--reuse-research", "--supervise", "off"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("足りないのは、検索した人への答えの1文（research.json の answer）だけです", out)
+        new = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file() and p != j.dir)
+        self.assertEqual(json.loads((new / "job.json").read_text(encoding="utf-8"))["stage"], "research")
+        kept = json.loads((new / "research.json").read_text(encoding="utf-8"))
+        self.assertEqual((kept["is_template"], len(kept["facts"]) >= 5), (False, True))                 # 調べ直さない
+        kept["answer"] = {"text": "ケノンは公式ショップで買うのが一番お得です。", "source_url": "https://example.com/official"}
+        (new / "research.json").write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+        j.dir = new
+        self.assertEqual(j.submit()[0], 0)
