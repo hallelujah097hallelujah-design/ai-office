@@ -127,6 +127,7 @@ WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "stat
       "internal_links_shortfall": "関連する記事がまだないサイト",
       "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 3}}
 SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ"}]
+AI_MADE = {"made": "ai_one_shot", "inputs": [], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 素材を渡して、AIに1枚まるごと作らせた画像の記録
 
 
 def SEARCHES(n):
@@ -204,8 +205,8 @@ class Job:
         self.put("images/h2-01.png", png(1080, 1350, 2))
         self.put("images/h2-02.png", png(1080, 1350, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
-        self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": {"file": "images/hero.png", "alt": "ケノンの口コミ"},
-                                 "body": [{"h2": "ケノンの価格は公式ショップで69,800円", "file": "images/h2-01.png", "alt": "ケノンの価格"}, {"h2": "まとめ", "file": "images/h2-02.png", "alt": "ケノンの保証"}]})
+        self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
+                                 "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
 
     def do_draft(self):
         self.put("article_final.html", FINAL)
@@ -852,6 +853,10 @@ class ArticleJobTests(unittest.TestCase):
         data["body"][0]["h2"] = "ケノンを買う手順"
         j.put("images.json", data)
         self.assertIn("手順を説明する見出しに、公式の画面のスクリーンショットがありません", j.submit()[1])
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="ケノンを買う手順")]))
+        # その見出しの画像は、スクリーンショットを素材に渡して作る（あとから貼り重ねない）
+        self.assertIn("スクリーンショット images/shot-01.png を置く見出し「ケノンを買う手順」の画像の inputs に、このファイルがありません", j.submit()[1])
+        data["body"][0] = dict(data["body"][0], inputs=["images/shot-01.png"])
         j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="ケノンを買う手順")]))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
@@ -2851,3 +2856,45 @@ class ReaderFirstTests(unittest.TestCase):
         (new / "research.json").write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
         j.dir = new
         self.assertEqual(j.submit()[0], 0)
+
+
+class ImageMethodTests(unittest.TestCase):
+    """画像は、素材を渡して、AIに1枚まるごと作らせる。背景だけ作って、文字や素材をあとから重ねない。"""
+
+    def images(self, j):
+        j.through("images")
+        j.do_images()
+        return json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+
+    def test_each_image_is_made_by_one_ai_generation_with_the_materials_passed_in(self):
+        j = Job(self)
+        data = self.images(j)
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("画像生成AIに1回の指示で、1枚まるごと作らせる", brief)
+        self.assertIn("あとから重ねない（SVG・HTML・画像編集での合成をしない）", brief)
+        composed = dict(data, body=[dict(data["body"][0], made="composite")] + data["body"][1:])
+        j.put("images.json", composed)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("画像は、画像生成AIに1回の指示で、1枚まるごと作らせてください（作ったら made に ai_one_shot と書く）", out)
+        self.assertIn("あとから重ねる作り方（SVG・HTML・画像編集での合成）は使いません", out)
+        j.put("images.json", dict(data, body=[{k: v for k, v in data["body"][0].items() if k != "prompt"}] + data["body"][1:]))
+        self.assertIn("prompt に、画像生成に渡した指示を書いてください", j.submit()[1])
+        # アイキャッチは、公式の画面を素材に渡して作る
+        j.put("images.json", dict(data, hero=dict(data["hero"], inputs=[])))
+        self.assertIn("アイキャッチの inputs に、公式ページのスクリーンショットがありません", j.submit()[1])
+        j.put("images.json", dict(data, body=[dict(data["body"][0], prompt="ケノンの価格を大きく。" * 60)] + data["body"][1:]))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("画像生成の指示が400字を超える画像が1枚", out)
+
+    def test_boss_looks_for_pasted_layers_and_changed_screen_text(self):
+        j = Job(self, supervise="on")
+        j.through("images")
+        j.do_images()
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
+        ask = next(q["q"] for q in rev["questions"] if q["id"] == "one_shot")
+        self.assertIn("あとから貼り重ねた画像", ask)
+        self.assertIn("元の画面と違う内容に変わっていないか", ask)

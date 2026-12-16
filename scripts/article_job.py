@@ -57,7 +57,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-16g"
+BUILD = "2026-12-16h"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -2383,7 +2383,7 @@ def check_images(job, d, run_id=None):
     if data is None:
         return errors, flags, {}, files
     exception = len(text_of(data.get("size_exception"))) >= 10
-    seen = {}
+    seen, long_prompts = {}, []
 
     def one(item, label, expected):
         if not isinstance(item, dict):
@@ -2406,6 +2406,14 @@ def check_images(job, d, run_id=None):
             errors.append(f"{label}：寸法が{size[0]}×{size[1]}です。{expected[0]}×{expected[1]}で作ってください（本人が別の寸法を指定している場合は size_exception に出典を書く）")
         if len(text_of(item.get("alt"))) < 5:
             errors.append(f"{label}：alt（画像の説明）を書いてください")
+        if text_of(item.get("made")) != "ai_one_shot":
+            errors.append(f"{label}：画像は、画像生成AIに1回の指示で、1枚まるごと作らせてください（作ったら made に ai_one_shot と書く）。"
+                          "背景だけをAIで作り、文字・スクリーンショット・ロゴ・図をあとから重ねる作り方（SVG・HTML・画像編集での合成）は使いません。"
+                          "スクリーンショット・商品写真・ロゴ・デザイン見本は、素材として画像生成に渡し、渡したファイルを inputs に書きます")
+        elif len(text_of(item.get("prompt")).strip()) < 10:
+            errors.append(f"{label}：prompt に、画像生成に渡した指示を書いてください（短い指示のほうが、きれいに出ます）")
+        elif len(text_of(item.get("prompt"))) > 400:
+            long_prompts.append(label)
         if path.stat().st_size > IMAGE_MAX_BYTES:
             errors.append(f"{label}：ファイルが{path.stat().st_size // 1024}KBあります。記事に置く画像は1枚{IMAGE_MAX_BYTES // 1024}KBまでにします（スマホで読み込みが遅くなるため）。"
                           "寸法はそのままで、WebPかJPEGで保存し直してください")
@@ -2417,21 +2425,33 @@ def check_images(job, d, run_id=None):
         one(b, f"本文の画像{i}（{text_of(b.get('h2'))[:20]}）", body_size(job))
     if not text_of(data.get("engine")):
         errors.append("images.json の engine に、画像を作った道具の名前を書いてください")
+    if long_prompts:
+        flags.append(f"画像生成の指示が400字を超える画像が{len(long_prompts)}枚（指示は短いほうが、きれいに出る）")
+    passed_in = lambda item: [text_of(x) for x in item.get("inputs", [])] if isinstance(item, dict) and isinstance(item.get("inputs"), list) else []
     shots = in_body = 0
+    shot_files = []
     for shot in rows(data.get("screenshots")):
         rel = text_of(shot.get("file"))
         target = (d / rel).resolve()
         if rel and d.resolve() in target.parents and target.is_file() and image_size(target) and is_url(shot.get("source_url")):
             w, h = image_size(target)
             if w * h < SHOT_AREA:
-                errors.append(f"スクリーンショット {rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮り、見てほしい所を赤枠で囲んでください")
+                errors.append(f"スクリーンショット {rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮ってください")
                 continue
             if target.stat().st_size < w * h * 0.035:
-                errors.append(f"スクリーンショット {rel} は、ほとんどが余白です。撮った範囲をそのまま使い、白い台紙に小さく貼らないでください。文字が読める大きさに切り出し、見てほしい所を赤枠で囲みます")
+                errors.append(f"スクリーンショット {rel} は、ほとんどが余白です。白い台紙に小さく貼らず、見せたい所が大きく写るように切り出してください（見てほしい所は、画像生成の指示で赤枠にしてもらいます）")
                 continue
             shots += 1
             in_body += strip_tags(text_of(shot.get("h2"))) in heads
             files.append(rel)
+            shot_files.append(rel)
+            owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
+            if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner):
+                errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
+                              "スクリーンショットは、あとから貼り重ねず、素材として画像生成に渡して、1枚の画像の中に作らせてください")
+    hero = data.get("hero") if isinstance(data.get("hero"), dict) else {}
+    if shot_files and text_of(hero.get("made")) == "ai_one_shot" and not any(x in shot_files for x in passed_in(hero)):
+        errors.append("アイキャッチの inputs に、公式ページのスクリーンショットがありません。アイキャッチは、写真の背景に公式の画面を大きく見せる型を、スクリーンショットを素材に渡して、AIに1枚で作らせてください")
     short = data.get("screenshot_shortfall")
     fin_html = fin.read_text(encoding="utf-8", errors="replace") if fin.is_file() else ""
     if shots and not in_body and (re.search(r"<ol\b", fin_html, flags=re.I) or any(STEPS.search(h) for h in heads)):
@@ -2760,6 +2780,8 @@ def review_plan(job, d, stage, basis):
         questions = [{"id": "taste", "q": ("デザイン見本（" + "、".join(samples[:3]) + "）と同じテイストか（色づかい・人物・余白・文字の量）" if samples else
                                            "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
                      {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。" + ("正式名称が入り、何の商品の話かがひと目で分かるか" if no_official else "商品の写真かロゴが入っているか"), "answer": None, "note": ""},
+                     {"id": "one_shot", "q": "画像を開いて確かめる。AIが1枚まるごと生成した画像か。背景の絵の上に、文字の箱・スクリーンショット・ロゴをあとから貼り重ねた画像（文字や素材だけが四角く切り貼りされ、背景の絵が箱で隠れている）は差し戻す。"
+                                             "スクリーンショットを素材に渡した画像では、画面の中の文字・数字・条件が、元の画面と違う内容に変わっていないかを見比べる（変わっていたら作り直す）", "answer": None, "note": ""},
                      {"id": "big", "q": "アイキャッチと本文の画像で、読者が一番知りたい情報（答え・押す場所）が、スマホの画面で、目が悪い人でも読める大きさで一番大きく入っているか。公式画面のスクリーンショットを小さく貼っていないか（画像の半分以上の大きさで見せる）", "answer": None, "note": ""},
                      {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか", "answer": None, "note": ""},
                      {"id": "logo", "q": ("アイキャッチと本文のすべての画像に、正式名称が入っているか。このサイトは公式の商品写真・ロゴを使わない設定なので、写真・ロゴがないことは差し戻しの理由にしない。文字だけで、何の商品か分からない画像が1枚でもあれば差し戻す"
@@ -2989,8 +3011,10 @@ def seed(job, d, stage):
         put("images.json", {"is_template": True, "viewed": False, "size_exception": "", "engine": "", "style_refs": [],
                             "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し"}],
                             "screenshot_shortfall": {"reason": "", "tried": []}, "style_shortfall": {"reason": "", "tried": []},
-                            "hero": {"file": "images/hero.png", "alt": ""},
-                            "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": ""}]})
+                            "hero": {"file": "images/hero.png", "alt": "", "made": "", "inputs": ["images/shot-01.png"], "prompt": ""},
+                            "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": "", "made": "", "inputs": [], "prompt": ""}],
+                            "_書き方": {"made": "画像生成AIに1回の指示で1枚まるごと作ったら ai_one_shot。背景だけ作って、文字や素材をあとから重ねた画像は使わない",
+                                     "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く"}})
     elif stage == "draft":
         put("wordpress.json", {"is_template": True, "site": job.get("site_url") or "", "post_id": None, "status": "draft",
                                "featured_media": None, "edit_url": "", "categories": [], "slug": "", "internal_links_shortfall": "", "internal_links_checked": [], "verified_on": "", "change_note": "",
@@ -3264,14 +3288,18 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += f"""
 
 画像の作り方
-  ・公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型にする。
+  ・公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
+  ・画像は1枚ごとに、画像生成AIに1回の指示で、1枚まるごと作らせる。スクリーンショット・商品写真・ロゴ・デザイン見本は、素材（参照画像）として画像生成に渡し、画像の中に作らせる。
+    背景だけをAIで作って、文字・スクリーンショット・ロゴ・図をあとから重ねない（SVG・HTML・画像編集での合成をしない）。あとで行ってよいのは、寸法の調整と形式の変換だけ。
+    文字や画面が崩れたら、合成で直さず、指示を短くするか、素材を見やすく切り出して、生成し直す。それでも崩れる文字は、画像に入れる文字を減らす。
+    images.json の hero と body の各行に、made（ai_one_shot）、inputs（渡した素材のファイル）、prompt（渡した指示）を書く。
   ・画像を作る指示は短くする（見出しの内容、正式名称、「見本と同じテイストで」程度）。細かく指定しすぎない。
   ・読者が一番知りたい情報（答え・押す場所）を、画像の中で一番大きくする。公式画面のスクリーンショットは小さく貼らず、画像の半分以上の大きさで見せる。スマホで、目が悪い人でも読める文字の大きさにする。
   ・画像の中では、その見出しで伝えたいことを一番大きくし、商品名は小さめにする。商品の写真かロゴを入れる。
   ・alt（画像の説明）には、その画像で伝える結論を文で書く（「〇〇の解約は次回お届け予定日の10日前まで」など）。見出しの語を並べただけにしない。
-  ・スクリーンショットは、撮った範囲をそのまま使う（決まった寸法の白い台紙に小さく貼らない）。文字が読める大きさに切り出し、見てほしい所を赤枠で囲む。
+  ・スクリーンショットは、見せたい所が大きく写るように切り出してから、素材として画像生成に渡す。見てほしい所は、指示で「ここを赤枠で囲む」と伝える。
     手順の説明には、実際に操作する画面（ボタンや入力欄が写っている画面）を撮る。説明文だけを切り取った画像にしない。
     ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮る。
   ・images.json の engine に、画像を作った道具の名前を書く。""" + (f"""
