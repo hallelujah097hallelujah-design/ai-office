@@ -51,18 +51,23 @@ import json
 import os
 import random
 import re
+import shlex
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import zipfile
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-17c"
+BUILD = "2026-12-17d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -720,29 +725,42 @@ def write_json(path, data):
     swap_in(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
+_locks = threading.local()
+
+
 @contextlib.contextmanager
 def locked(base):
-    """保存先で共有しているファイル（ノルマ表・進行ボード）を、1人ずつ読み書きする。記事を並列で進めるための備え。
-    鍵を使えない環境では、そのまま進める（止めない）。"""
-    fh = None
+    """同じ保存先のコマンドを直列化する。復元で保存先が入れ替わっても鍵は動かさない。
+    生成中・人の確認中は保持しない。別マシンの複製には効かないので、書き手は正本1か所に限る。"""
+    root = Path(base).expanduser().resolve()
+    key = (os.getpid(), root)
+    held = _locks.held = getattr(_locks, "held", set())
+    if key in held:
+        yield
+        return
     try:
         import fcntl
-        Path(base).mkdir(parents=True, exist_ok=True)
-        fh = open(Path(base) / ".office.lock", "a")
-        fcntl.flock(fh, fcntl.LOCK_EX)
-    except (ImportError, OSError):
-        if fh:
-            fh.close()
-        fh = None
-    try:
-        yield
-    finally:
-        if fh:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        fh = (root.parent / f".{root.name}.office.lock").open("a")
+    except (ImportError, OSError) as exc:
+        sys.exit(f"保存先をロックできないため変更しません：{exc}")
+    with fh:
+        deadline = time.monotonic() + 90
+        while True:
             try:
-                fcntl.flock(fh, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            fh.close()
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    sys.exit("保存先は別の処理が使用中です。書き込まず、次回の起動で再確認します")
+                time.sleep(0.05)
+            except OSError as exc:
+                sys.exit(f"保存先をロックできないため変更しません：{exc}")
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
 
 
 def read_json(path, errors, label):
@@ -796,6 +814,8 @@ def permit_comment(token):
 
 def permit_token(job, d):
     """検品に合格した版の「公開の許可証」を作る。戻り値は（許可証, 出せない理由, 投稿ID）。"""
+    if job.get("publish_mode") == "draft_only" or job.get("state") == "held" or job.get("stage") == "done" or job.get("pending_publish"):
+        return "", "下書き限定・保留・完了・予約済みの記事には許可証を出せません", None
     live = {p["stage"]: p for p in job["passes"] if not p.get("superseded")}
     missing = [LABELS[x] for x in STAGES[:-1] if x not in live]
     if missing:
@@ -947,7 +967,7 @@ def review_views(d):
     return out
 
 
-OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "self_return", "resume")
+OPENERS = ("start", "pass", "fail", "review_return", "inspect_return", "self_return", "resume", "scheduled")
 BACK_KINDS = ("inspect_return", "self_return")
 HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
 # 決まりで答えが出ていること。本人に聞かずに進める
@@ -971,12 +991,63 @@ PHASES = {"working": {"waiting": "受け取り待ち", "taken": "受け取った
           "redo": {"waiting": "やり直し：受け取り待ち", "taken": "やり直し：受け取った（未着手）", "doing": "やり直し中"}}
 
 
+def current_take(job, role=""):
+    """秒が同じでも、受け取りの後に保留・再開・合格したら旧担当は無効。"""
+    if job.get("state") == "held" or job.get("stage") == "done":
+        return None
+    for event in reversed(job.get("events", [])):
+        kind = event.get("kind")
+        if kind in ("hold", "drop", "resume", "done"):
+            return None
+        if role == "shots":
+            if kind == "side_pass" or event.get("back") == "research":
+                return None
+            if kind == "side_take":
+                return event
+        elif kind in OPENERS or (role == "supervisor" and kind == "review_wait"):
+            return None
+        elif kind == "take" and event.get("stage") == job["stage"] and text_of(event.get("role")) == role:
+            return event
+    return None
+
+
+def check_take(job, run, role, previous):
+    """旧担当の終了確認後に限り、そのIDを明示して引き継ぐ。時間経過だけでは奪わない。"""
+    active = current_take(job, role)
+    if active and run == active["run_id"]:
+        return False
+    if any(e.get("replaces") == run for e in job.get("events", [])):
+        sys.exit("この実行IDは引き継ぎ済みです。成果物を変更せず終了します")
+    if previous and (not active or active["run_id"] != previous):
+        sys.exit("引き継ぎの対象が変わりました。正本で現在の担当を確認してください")
+    if active:
+        limit = TIME_LIMIT[{"shots": "shots", "supervisor": "review"}.get(role, job["stage"])]
+        if not previous or minutes_since(active["at"]) < limit:
+            sys.exit(f"受け取り済みです（実行 {active['run_id']}）。重ねて作業しません。{limit}分を超え、前の実行が終了し、未反映の外部処理がないと確認した場合のみ --takeover-from <前の実行ID> を付けます")
+    return True
+
+
+def check_submitter(job, run, worker):
+    producing = current_take(job)
+    checking = current_take(job, "supervisor")
+    if producing and (worker if worker and supervised(job) and job["stage"] in SUPERVISED else run) != producing["run_id"]:
+        sys.exit("現在の担当の実行IDと一致しません。古い担当は提出せず終了します")
+    if checking and checking["run_id"] != run:
+        sys.exit("別の確認担当が受け取り済みです。重ねて提出しません")
+    # 古いスクリプトで、next を一度も使わなかった票だけは従来の submit も受ける。
+    if not producing and any(e.get("kind") == "take" and not e.get("role") for e in job.get("events", [])):
+        sys.exit("担当が変わったか、工程が開き直されました。next --run-id で受け取ってから提出してください")
+    if any(e.get("replaces") == run for e in job.get("events", [])):
+        sys.exit("前の実行から担当が交代しました。古い実行は提出しません")
+
+
 def handoff(job, d=None):
     """いまの工程が、担当に受け取られたか・着手されたかを読み取る。自己申告は使わない。
     受け取り＝担当が実行IDを付けて next を実行した記録。着手＝その工程が開いたあとに、作業票のフォルダの保存ファイルが動いた跡。"""
     events = job.get("events") or []
-    opened = next((e["at"] for e in reversed(events) if e.get("kind") in OPENERS), job.get("created_at") or "")
-    take = next((e for e in reversed(events) if e.get("kind") == "take" and e.get("stage") == job.get("stage") and not e.get("role") and e.get("at", "") >= opened), None)
+    start = next((e for e in reversed(events) if e.get("kind") in OPENERS), {})
+    opened = start.get("at") or job.get("created_at") or ""
+    take = current_take(job)
     out = {"opened_at": opened, "take_at": (take or {}).get("at", ""), "take_run": text_of((take or {}).get("run_id")), "take_model": text_of((take or {}).get("model")), "begun_at": "", "moved_at": ""}
     if not d or not opened:
         return out
@@ -1037,6 +1108,8 @@ def article_view(job, d=None):
         hand = handoff(job, d)
         phase = "doing" if hand["begun_at"] else "taken" if hand["take_at"] else "waiting"
         status = (status[0], PHASES[status[0]][phase])
+    if job.get("pending_publish") and job.get("state") != "held":
+        status = ("working", "予約済み・公開確認待ち")
     pub = next((p for p in reversed(job["passes"]) if p["stage"] == "publish" and not p.get("superseded")), None)
     url = text_of((pub or {}).get("summary", {}).get("url")) or text_of((job.get("recovered") or {}).get("url"))
     return {"job_id": job["job_id"], "keyword": job["keyword"], "status": status[0], "status_label": status[1],
@@ -1089,11 +1162,31 @@ def agent_note(plan, limit=None):
             f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、指定にいちばん近い、使える組み合わせで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。指定より上の推論レベルへ、勝手に上げない。"
             "\n運営Dot本体は、配るだけにする（today・start・受け渡し・本人への報告）。資料や本文を読まない・成果物を作らない・確認もしない。"
             "\n枠が1つ空いたら、ほかの担当の完了を待たずに today を実行して、次の仕事を配る。順番に1本ずつ進めない。新しい記事は、進行中の記事がないサイトから始める。"
-            "\n仕事ごとに時間の目安がある（today に出る）。超えたら、実行がまだ動いているかを確かめ、止まっていれば新しい担当を立てて、同じコマンドから続ける（保存したファイルは残っている）。"
+            "\n仕事ごとに時間の目安がある（today に出る）。超えたら、実行がまだ動いているかを確かめ、停止と保存物・投稿の状態を確認できた場合だけ、前担当を指定して引き継ぐ（保存したファイルは残っている）。"
             "\n同じ投稿の編集と公開は、1人ずつ。")
 
 def jst_day(value):
     return datetime.fromisoformat(value).astimezone(JST).strftime("%Y-%m-%d")
+
+
+def keyword_key(value):
+    """表記揺れを共通化。同義語や別の語順など、検索意図の重複は引き続き別途確認。"""
+    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def wip_limit(site):
+    """進行中と再試行保留を合わせた新規着手上限。日別の本数制限は別に守る。"""
+    return 3 if int(site.get("daily", 0) or 0) >= 3 else 2
+
+
+def normalize_scheduled(job):
+    """旧台帳の「予約で完了」を読み出し時に確認待ちとして扱う。予約や公開の再送はしない。"""
+    if job.get("stage") == "done":
+        pub = next((p for p in reversed(job.get("passes", [])) if p.get("stage") == "publish" and not p.get("superseded")), None)
+        if pub and pub.get("summary", {}).get("status") == "future":
+            pub["superseded"] = True
+            job.update(stage="publish", state="working", pending_publish=dict(pub["summary"]))
+    return job
 
 
 def day_counts(base, plan=None):
@@ -1102,19 +1195,26 @@ def day_counts(base, plan=None):
     today, jobs = datetime.now(JST).strftime("%Y-%m-%d"), []
     for p in sorted(Path(base).glob("*/job.json")):
         try:
-            jobs.append((json.loads(p.read_text(encoding="utf-8")), p.parent))
+            jobs.append((normalize_scheduled(json.loads(p.read_text(encoding="utf-8"))), p.parent))
         except (OSError, ValueError):
             continue
     out = {}
     for floor in dict.fromkeys(list(plan["sites"]) + [j["floor_id"] for j, _ in jobs]):
         site = plan["sites"].get(floor) if isinstance(plan["sites"].get(floor), dict) else {}
         mine = [j for j, _ in jobs if j["floor_id"] == floor]
-        used = {j["keyword"] for j in mine}
-        done_today = sum(1 for j in mine if j["stage"] == "done" and jst_day(j["updated_at"]) == today)
+        used = {keyword_key(j["keyword"]): j["keyword"] for j in mine}
+        done_today = sum(1 for j in mine if j["stage"] == "done" and jst_day(j["updated_at"]) == today
+                         and not (j.get("redo_of") or j.get("recovered"))
+                         and (j.get("state") != "done_draft" or site.get("publish_mode") == "draft_only"))
         active = sum(1 for j in mine if j["stage"] != "done" and j["state"] != "held")
         daily = int(site.get("daily", 0) or 0)
         pace = "daily" if site.get("pace") == "daily" else "continuous"
-        waiting = [k for k in site.get("keywords", []) if k not in used]
+        waiting = []
+        for kw in site.get("keywords", []):
+            key = keyword_key(kw)
+            if key and key not in used:
+                waiting.append(kw)
+                used[key] = kw
         left_today = max(0, daily - done_today - active)
         out[floor] = {"floor": floor, "site": text_of(site.get("site")), "daily": daily, "done_today": done_today, "open": active,
                       "held": sum(1 for j in mine if j["state"] == "held"), "done_total": sum(1 for j in mine if j["stage"] == "done"),
@@ -1131,7 +1231,7 @@ def board_data(base):
     for p in sorted(Path(base).glob("*/job.json")):
         try:
             job = json.loads(p.read_text(encoding="utf-8"))
-            view = article_view(job, p.parent)
+            view = article_view(normalize_scheduled(job), p.parent)
         except (OSError, ValueError, KeyError, TypeError, StopIteration):
             continue
         floor = floors.setdefault(job["floor_id"], {"floor_id": job["floor_id"], "site_url": "", "articles": []})
@@ -1632,6 +1732,36 @@ def balloon_sides(job, page):
     return []
 
 
+class ArticleImages(HTMLParser):
+    """同じ画像のサムネイル・遅延読み込み・CDNのパスを照合する。altや単純な枚数だけでは合格にしない。"""
+    def __init__(self, html):
+        super().__init__()
+        self.paths = Counter()
+        self.feed(re.sub(r"(?is)<(script|style|noscript|template)\b.*?</\1>", "", html))
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "img":
+            return
+        attrs = dict(attrs)
+        for field in ("data-src", "data-lazy-src", "data-original", "src", "data-srcset", "srcset"):
+            url = text_of(attrs.get(field))
+            if not url or url.lower().startswith("data:"):
+                continue
+            if field.endswith("srcset"):
+                url = url.split()[0]
+            try:
+                path = unquote(urlsplit(url).path)
+            except ValueError:
+                continue
+            path = re.sub(r"^.*?/wp-content/uploads/", "/wp-content/uploads/", path)
+            path = re.sub(r"\.(png|jpe?g|gif|webp)\.(webp|avif)$", r".\1", path, flags=re.I)
+            path = re.sub(r"-\d{2,5}x\d{2,5}(?=\.[^./]+$)", "", path)
+            if path:
+                self.paths[path] += 1
+                return
+
+
 def verify_public(job, d, pub, errors, flags):
     """公開できたかを、担当の申告ではなく、公開ページそのもので確かめる。作業票が開けないときは、担当が保存した公開ページ（published.html）を照合する。"""
     url, article = pub["url"], read_text(d / "article_final.html")
@@ -1650,6 +1780,10 @@ def verify_public(job, d, pub, errors, flags):
             errors.append("published.html の中に、この記事のURLが見当たりません。別のページを保存していないか確かめ、公開URLのページを保存し直してください")
             return {}
     errors.extend(balloon_sides(job, page))
+    images = ArticleImages(article).paths
+    missing = images - ArticleImages(page).paths
+    if missing or not images:
+        errors.append(f"検品した本文の画像を公開ページで確認できません（不足{sum(missing.values())}枚／本文{sum(images.values())}枚）。再投稿せず、同じ投稿の画像と公開ページを照合してください")
     m = public_match(article, page)
     if m["permit_left"]:
         errors.append("公開ページの本文に、許可証の1行（aio-permit）が残っています。関所の入っていないサイトでは、許可証を本文に足しません。本文から取り除いてください")
@@ -1661,7 +1795,7 @@ def verify_public(job, d, pub, errors, flags):
     got = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)', page or "", flags=re.I)
     if want and got and want not in loose(html_lib.unescape(got.group(1))):
         flags.append("検索結果に出る説明文が、書いた説明文（meta.json の description）になっていません。本文の冒頭が自動で使われています。テーマやプラグインの説明文の欄へ入れる方法を確かめます")
-    return {"public_check": how, "public_h2": f"{m['h2_found']}/{m['h2']}"}
+    return {"public_check": how, "public_h2": f"{m['h2_found']}/{m['h2']}", "public_images": sum(images.values()) - sum(missing.values())}
 
 
 def cmd_connect(a):
@@ -1725,7 +1859,25 @@ def cmd_connect(a):
 
 def cmd_trouble(a):
     base = Path(a.jobs_dir).expanduser().resolve()
-    if a.resolve:
+    if (a.bind or a.block) and a.resolve:
+        sys.exit("詰まりの解決と対象操作の指定は別々に行ってください")
+    if a.bind or a.block:
+        if not a.block or not (a.bind or a.note):
+            sys.exit("対象操作 --block と、既存の番号 --bind または新規の記録 --note が必要です")
+        if a.floor:
+            if a.floor.startswith("*.") and not re.fullmatch(r"\*\.[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", a.floor):
+                sys.exit("ドメインの指定は '*.example.org' の形で指定してください")
+            if not any(block_applies(a.floor, f, c.get("site")) for f, c in load_plan(base)["sites"].items()):
+                sys.exit("この範囲に一致するサイトがノルマ表にありません")
+    if a.bind:
+        entries = load_office_log(base)
+        hit = next((e for e in entries if e.get("id") == a.bind and e.get("type") == "trouble" and not e.get("resolved_at")), None)
+        if hit is None:
+            sys.exit("未解決の詰まりが見つかりません")
+        hit.update(block=a.block, block_scope=a.floor or hit.get("floor", ""))
+        write_json(base / "office_log.json", entries)
+        print(f"{a.bind} が解決するまで、{hit['block_scope'] or 'オフィス全体'} の {a.block} を配布しません。")
+    elif a.resolve:
         entries = load_office_log(base)
         hit = next((e for e in entries if e.get("id") == a.resolve and e.get("type") == "trouble"), None)
         if hit is None:
@@ -1736,7 +1888,7 @@ def cmd_trouble(a):
     elif a.note:
         if len(a.note.strip()) < 12:
             sys.exit("--note に、何をしようとして、何が起きて、何が足りないかを書いてください")
-        e = add_office_log(base, "trouble", kind=a.kind, floor=a.floor, note=a.note.strip()[:400])
+        e = add_office_log(base, "trouble", kind=a.kind, floor=a.floor, note=a.note.strip()[:400], block=a.block)
         print(f"詰まりを記録しました（{e['id']}・{TROUBLE_KINDS[a.kind]}）。この操作だけを止めて、依存しない仕事を進めます。解決したら trouble --resolve {e['id']} で閉じます。")
     open_now = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
     print(f"\n未解決の詰まり：{len(open_now)}件" + "".join(f"\n  {e['id']}｜{TROUBLE_KINDS.get(e.get('kind'), TROUBLE_KINDS['other'])}｜{text_of(e.get('floor')) or 'オフィス全体'}｜{text_of(e.get('note'))[:90]}" for e in open_now))
@@ -1834,7 +1986,7 @@ def local_publishes(jobs, floor):
     """この保存先の作業票に残っている「公開した」記録（公開の工程の合格と、復元した記録）。"""
     times = []
     for job, _ in jobs:
-        if job.get("floor_id") != floor:
+        if job.get("floor_id") != floor or job.get("pending_publish"):
             continue
         for e in job.get("events", []):
             if isinstance(e, dict) and ((e.get("kind") == "pass" and e.get("stage") == "publish" and job.get("state") != "done_draft") or e.get("kind") == "adopt"):
@@ -1962,7 +2114,7 @@ def cmd_adopt(a):
             sys.exit("--job <作業票のフォルダ> か、--jobs-dir・--floor・--keyword の3つを指定してください")
         base = Path(a.jobs_dir).expanduser().resolve()
         jobs = all_jobs(base)
-        same = [(j, p) for j, p in jobs if j.get("floor_id") == a.floor and j.get("keyword") == a.keyword.strip() and not j.get("redo_of")]
+        same = [(j, p) for j, p in jobs if j.get("floor_id") == a.floor and keyword_key(j["keyword"]) == keyword_key(a.keyword) and not j.get("redo_of")]
         if same:
             job, d = same[0]
         else:
@@ -1976,6 +2128,8 @@ def cmd_adopt(a):
             created = True
     if job["stage"] == "done":
         sys.exit("この作業票は、すでに完了しています")
+    if job.get("state") == "held" or job.get("pending_publish"):
+        sys.exit("保留・見送り・予約中は adopt で完了にできません。予約済みなら元の投稿を照合してください")
     site = text_of(job.get("site_url"))
     if not is_url(a.url) or (URL.match(site) and host_of(a.url) != host_of(site)):
         sys.exit("--url に、この作業票のサイトの公開URLを書いてください")
@@ -2056,7 +2210,9 @@ def backup_gap(base):
     """最後の写しより後に動いた作業票の数と、最後の写しの記録。"""
     bk = json_file(Path(base) / "backup.json", {})
     since = text_of(bk.get("latest_event"))
-    moved = [job for job, _ in all_jobs(base) if text_of(job.get("updated_at")) > since]
+    hashes = bk.get("job_hashes", {})
+    moved = [job for job, d in all_jobs(base) if text_of(job.get("updated_at")) > since
+             or (hashes and hashes.get(d.name) != sha(d / "job.json"))]
     return len(moved), bk
 
 
@@ -2076,20 +2232,36 @@ def cmd_backup(a):
     if out == base or base in out.parents:
         sys.exit("写しの出力先は、作業票の保存先の外にしてください")
     out.mkdir(parents=True, exist_ok=True)
-    done = {d.name for job, d in jobs if job["stage"] == "done"}
+    done = {d.name for job, d in jobs if job["stage"] == "done" and job["state"] == "done"}
     target, count, skipped = out / f"aio-jobs-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip", 0, 0
-    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD}
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
-        for path in sorted(base.rglob("*")):
-            rel = path.relative_to(base)
-            if not path.is_file() or "__pycache__" in rel.parts or rel.name == "backup.json":
-                continue
-            if rel.parts[0] in done and path.suffix.lower() in IMAGE_EXT:
-                skipped += 1          # 公開済みの記事の画像は、サイトにあるので入れない（写しを軽くする）
-                continue
-            z.write(path, rel.as_posix())
-            count += 1
-        z.writestr("aio-backup.json", json.dumps(info, ensure_ascii=False))
+    if target.exists():
+        target = target.with_name(f"{target.stem}-{os.urandom(4).hex()}.zip")
+    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD,
+            "job_hashes": {d.name: sha(d / "job.json") for _, d in jobs}}
+    mtimes = {}
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        incoming = Path(temp) / target.name
+        with zipfile.ZipFile(incoming, "w", zipfile.ZIP_DEFLATED) as z:
+            for path in sorted(base.rglob("*")):
+                rel = path.relative_to(base)
+                if (not path.is_file() or path.is_symlink() or "__pycache__" in rel.parts
+                        or rel.name in ("backup.json", "aio-backup.json") or rel.suffix in (".tmp", ".lock")):
+                    continue
+                if rel.parts[0] in done and path.suffix.lower() in IMAGE_EXT:
+                    skipped += 1
+                    continue
+                before = path.stat()
+                z.write(path, rel.as_posix())
+                after = path.stat()
+                if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+                    sys.exit("バックアップ中にファイルが動きました。直前の写しを残します。保存が終わってから再試行してください")
+                mtimes[rel.as_posix()] = before.st_mtime_ns
+                count += 1
+            z.writestr("aio-backup.json", json.dumps(dict(info, mtimes_ns=mtimes), ensure_ascii=False))
+        with zipfile.ZipFile(incoming) as z:
+            if z.testzip():
+                sys.exit("バックアップの検証に失敗しました。直前の写しを残します")
+        os.replace(incoming, target)
     write_json(record, dict(info, file=str(target)))
     print(f"写しを作りました：{target}（{target.stat().st_size // 1024}KB・作業票{len(jobs)}件・ファイル{count}個" + (f"・公開済みの記事の画像{skipped}枚は除外" if skipped else "") + "）")
     print("この写しを、再接続や再起動のあとも消えない場所（運営Dotのライブラリや、接続しているクラウドストレージ）へ置きます。")
@@ -2097,31 +2269,100 @@ def cmd_backup(a):
     return 0
 
 
-def cmd_restore(a):
-    base = Path(a.jobs_dir).expanduser().resolve()
-    src = Path(a.source).expanduser().resolve()
-    if not src.is_file() or not zipfile.is_zipfile(src):
-        sys.exit(f"写しのZIPを読めません：{src}")
+def stage_restore(src, staged):
+    """壊れた写しで稼働中の票を途中まで書き換えない。別の場所で全件照合する。"""
     with zipfile.ZipFile(src) as z:
         try:
             info = json.loads(z.read("aio-backup.json").decode("utf-8"))
         except (KeyError, ValueError):
             sys.exit("このZIPは、backup で作った写しではありません（aio-backup.json がありません）")
-        names = [n for n in z.namelist() if n != "aio-backup.json" and not n.endswith("/")]
-        for n in names:
-            if not (base / n).resolve().is_relative_to(base):
+        if len(z.namelist()) != len(set(z.namelist())):
+            sys.exit("写しの中に同名ファイルがあります")
+        mtimes = info.pop("mtimes_ns", {})
+        # 旧版のZIP日時は作成元の現地時刻。UTCの作成記録から時差を15分単位で復元する。
+        wall = datetime(*z.getinfo("aio-backup.json").date_time, tzinfo=timezone.utc)
+        made = datetime.fromisoformat(info.get("made_at", wall.isoformat()))
+        offset = round((wall - made).total_seconds() / 900) * 900
+        source_zone = timezone(timedelta(seconds=offset))
+        for member in z.infolist():
+            n = member.filename
+            if n == "aio-backup.json" or member.is_dir():
+                continue
+            if (not n or Path(n).is_absolute() or "\\" in n or any(x in ("", ".", "..") for x in n.split("/"))
+                    or (member.external_attr >> 16) & 0o170000 == 0o120000):
                 sys.exit(f"写しの中に、保存先の外へ書き出す名前があります（{n[:60]}）。この写しは使いません")
+            data = z.read(member)   # すべてのエントリーをCRC照合。ロックと別端末の配信設定は復元しない。
+            if n in ("board.json", "backup.json", "reconcile.json") or n.endswith((".lock", ".tmp")):
+                continue
+            path = staged / n
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            # 旧版のZIPは秒単位。展開時刻で「作業中」と誤判定しない。
+            t = mtimes.get(n, int(datetime(*member.date_time, tzinfo=source_zone).timestamp()) * 1_000_000_000)
+            os.utime(path, ns=(t, t))
+    dirs = [p.parent for p in staged.glob("*/job.json")]
+    if len(dirs) != info["jobs"]:
+        sys.exit("写しの作業票数が一致しません")
+    for d in dirs:
+        job = load_job(d)
+        if job["job_id"] != d.name or job["stage"] not in STAGES + ["done"] or job["state"] not in ("working", "held", "done", "done_draft"):
+            sys.exit(f"作業票の識別子・状態が不正です：{d.name}")
+        if "job_hashes" in info and info["job_hashes"].get(d.name) != sha(d / "job.json"):
+            sys.exit(f"作業票の検証値が一致しません：{d.name}")
+        if job["stage"] != "done":
+            for passed in job["passes"]:
+                if passed.get("superseded"):
+                    continue
+                for name, digest in passed.get("files", {}).items():
+                    f = d / name
+                    if not f.resolve().is_relative_to(d) or not f.is_file() or sha(f) != digest:
+                        sys.exit(f"進行中の合格済みファイルが不足または変更されています：{d.name}/{name}")
+    if latest_event(staged) != info["latest_event"]:
+        sys.exit("作業票の最新日時と写しの記録が一致しません")
+    board_data(staged)
+    return info
+
+
+def cmd_restore(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    src = Path(a.source).expanduser().resolve()
+    if not src.is_file() or not zipfile.is_zipfile(src):
+        sys.exit(f"写しのZIPを読めません：{src}")
+    if src.is_relative_to(base) or base == base.parent:
+        sys.exit("写しは保存先の外へ置き、専用の作業票フォルダを指定してください")
+    with tempfile.TemporaryDirectory(dir=base.parent, prefix=".aio-restore-") as name:
+        staged = Path(name)
+        try:
+            info = stage_restore(src, staged)
+        except (OSError, ValueError, RuntimeError, OverflowError, KeyError, AttributeError, TypeError, zipfile.BadZipFile) as exc:
+            sys.exit(f"写しの検証に失敗しました。元の保存先は変更しません：{exc}")
         have = latest_event(base) if base.is_dir() else ""
         if have and have >= text_of(info.get("latest_event")) and not a.force:
             sys.exit(f"戻しません：いまの保存先のほうが新しいか、同じです（いま {stamp(have)}・写し {stamp(info.get('latest_event'))}）。"
                      "それでも写しの内容で上書きするときだけ --force を付けます（写しより後の作業は失われます）")
-        base.mkdir(parents=True, exist_ok=True)
-        for n in names:
-            (base / n).parent.mkdir(parents=True, exist_ok=True)
-            (base / n).write_bytes(z.read(n))
-    write_json(base / "backup.json", dict(info, file=str(src), restored_at=now()))
+        if not a.force:
+            for path in base.glob("*/job.json"):
+                old = load_job(path.parent)
+                new = load_job(staged / path.parent.name)
+                events = old.get("events", [])
+                if old["updated_at"] > new["updated_at"] or events != new.get("events", [])[:len(events)]:
+                    sys.exit(f"作業履歴に分岐があるため戻しません：{path.parent.name}")
+        write_json(staged / "backup.json", dict(info, file=str(src), restored_at=now()))
+        # 同じファイルシステム内で切り替える。切替失敗時は旧台帳を戻す。旧台帳は混ぜずに残す。
+        previous = base.with_name(f".{base.name}.before-restore-{os.urandom(8).hex()}")
+        if base.exists():
+            os.replace(base, previous)
+        try:
+            os.replace(staged, base)
+        except BaseException:
+            if previous.exists():
+                os.replace(previous, base)
+            raise
+        if previous.exists():
+            print(f"復元前の保存先を退避しました：{previous}")
     print(f"写しから戻しました：作業票{len(all_jobs(base))}件（写しの時点 {stamp(info.get('latest_event'))}）。")
     print(f"写しより後に公開した記事がないかを、突き合わせます：{Path(sys.argv[0])} reconcile --jobs-dir {base}")
+    print("別環境への誤配信を防ぐため、進行ボードの配信先は復元しません。必要時は board --out-dir で再設定してください")
     print(write_board(base))
     return 0
 
@@ -2788,10 +3029,15 @@ def check_draft(job, d, run_id=None):
         if not isinstance(wp.get("featured_media"), int) or wp["featured_media"] <= 0:
             errors.append("wordpress.json の featured_media に、アイキャッチのメディアIDを入れてください")
         site = text_of(job.get("site_url")).rstrip("/")
-        if site and not text_of(wp.get("site")).rstrip("/").startswith(site):
+        if site and text_of(wp.get("site")).rstrip("/") != site:
             errors.append(f"保存先のサイト（{wp.get('site')}）が、作業票のサイト（{site}）と違います")
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text_of(wp.get("verified_on"))):
             errors.append("wordpress.json の verified_on に、本文の事実を最後に確かめた日（例：2026-12-12）を書いてください。内容を確かめた日と、記事を更新した日を分けて記録します")
+        if job.get("redo_of"):
+            prev = d.parent / Path(job["redo_of"]).name
+            original = json_file(prev / "wordpress.json", {})
+            if original.get("post_id") != wp.get("post_id") or original.get("slug") != wp.get("slug"):
+                errors.append("前回の作業票と投稿ID・スラッグが一致しません。投稿を増やさず、前回の投稿を照合してください")
         if job.get("redo_of") and len(text_of(wp.get("change_note"))) < 8:
             errors.append("作り直しでは、内容のどこを変えたかを wordpress.json の change_note に書いてください。内容を変えずに、日付や更新日だけを新しくしません")
         cats = [text_of(c) for c in wp.get("categories", []) if text_of(c)] if isinstance(wp.get("categories"), list) else []
@@ -2868,6 +3114,8 @@ def check_inspect(job, d, run_id):
 
 def check_publish(job, d, run_id=None):
     errors, flags, files = [], [], ["publish.json"]
+    if job.get("publish_mode") == "draft_only":
+        errors.append("下書き限定の作業票です。公開しません")
     pub = read_json(d / "publish.json", errors, "公開の結果")
     inspected = next((p for p in reversed(job["passes"]) if p["stage"] == "inspect" and not p.get("superseded")), None)
     final = d / "article_final.html"
@@ -2880,8 +3128,13 @@ def check_publish(job, d, run_id=None):
         errors.append("publish.json の post_id が、下書き保存した投稿と違います。新しく投稿し直さず、同じ投稿を公開してください")
     if pub.get("status") not in ("publish", "future"):
         errors.append("status は publish（公開）か future（予約）にしてください")
-    if pub.get("status") == "future" and not text_of(pub.get("scheduled_for")):
-        errors.append("予約投稿のときは scheduled_for に公開予定の日時を書いてください")
+    if pub.get("status") == "future":
+        try:
+            when = datetime.fromisoformat(text_of(pub.get("scheduled_for")).replace("Z", "+00:00"))
+            if not when.tzinfo:
+                raise ValueError
+        except ValueError:
+            errors.append("予約投稿のときは scheduled_for に時差を含む公開予定の日時を書いてください")
     site = text_of(job.get("site_url"))
     if not is_url(pub.get("url")):
         errors.append("url に、記事のURLを書いてください")
@@ -2898,6 +3151,7 @@ def check_publish(job, d, run_id=None):
         summary.update(verify_public(job, d, pub, errors, flags))
         files = files + (["published.html"] if (d / "published.html").is_file() else [])
     elif not errors:
+        summary["scheduled_for"] = pub["scheduled_for"]
         flags.append("予約投稿のため、公開ページの照合は未実施（公開時刻のあとに公開URLを開いて確かめる）")
     return errors, flags, summary, files
 
@@ -3337,7 +3591,14 @@ def asset_line(job):
 def brief(job, d):
     stage = job["stage"]
     if job["state"] == "held":
+        if job.get("hold_kind") in ("owner", "dropped"):
+            return f"この作業票は{hold_label(job)[1]}です。自動では再開しません。"
         return f"この作業票は{hold_label(job)[1]}です（理由：{job.get('hold_reason', '')}）。再開するときは resume を実行します。"
+    if job.get("pending_publish"):
+        return ("予約済み・公開確認待ち。公開操作と予約操作を繰り返しません。予定日時（"
+                + text_of(job["pending_publish"].get("scheduled_for")) + "）後に同じ投稿IDを読み直し、実際に公開されたときだけ publish.json を更新して submit します。")
+    if stage == "publish" and job.get("publish_mode") == "draft_only":
+        return "下書き限定の作業票です。公開・予約しません。"
     if stage == "done":
         return "この作業票は完了しています。次の記事の作業票を start で作ってください。"
     me = f"python3 {Path(__file__).resolve()}"
@@ -3494,7 +3755,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 サイトに関所（公開ゲート）が入っているときは、公開の前に許可証を付ける。
 入っているかは、GET <サイト>/wp-json/aio-gate/v1/status が「動いています」を返すかで分かる（認証は要らない。WP-CLIなら wp aio-gate status）。
-  1. {me} permit --job {d}
+  1. {me} permit --job {d} --run-id <公開担当の実行ID>
      aio1. で始まる1行（公開の許可証）が出る。permit.txt にも保存される。72時間有効で、この投稿にだけ使える。
   2. その1行を投稿に付ける。使っている接続でできるものを1つ選ぶ。
      どの接続でも使える：permit が出した「<!-- aio-permit:… -->」の1行を、本文の末尾にそのまま足して保存する（公開のときに関所が取り除く）。
@@ -3509,6 +3770,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 保存するもの（{d}/）
   publish.json  投稿ID、状態（publish／future）、予約日時、URL、読み直した日時、使った接続の名前（via）"""}[stage]
+    if stage in ("draft", "publish"):
+        body = ("操作の前に作業票の担当を再確認し、投稿ID・スラッグで公開・予約・下書きとメディアを照合する。"
+                "再開後に保存済みと判明したら同じものを読み直す。結果不明のまま作成・更新・公開を再送しない。"
+                "作り直しでは公開中の投稿を下書きに戻さず、公開を維持できないときは手元に保存して保留する。\n" + body)
     if stage == "draft" and not job.get("redo_of") and URL.match(text_of(job.get("site_url"))) and job_slug(d):
         ok, post = published_with_slug(job["site_url"], job_slug(d))
         if post:
@@ -3654,7 +3919,7 @@ def load_job(d):
     job = json.loads(path.read_text(encoding="utf-8"))
     if "events" not in job and job.get("passes"):  # 前の版で作った作業票は、合格の記録からこれまでの動きを補う
         job["events"] = [{"at": p["at"], "kind": "pass", "stage": p["stage"], "run_id": p.get("run_id")} for p in job["passes"]]
-    return job
+    return normalize_scheduled(job)
 
 
 def research_line(job):
@@ -3668,17 +3933,20 @@ def research_line(job):
 
 
 HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自身が next を --run-id つきで実行する（＝受け取った）。保存ファイルが動けば「作業中」、submit で提出になる。"
-                "\n「受け取り待ち」「未着手」のまま動かない作業票は、渡したつもりで届いていない。待たずに、担当を立て直して next から実行させる。")
+                "\n渡したつもりで届いていないときも、受け取り済みは再配布しない。時間超過、前担当の停止と保存物・投稿の状態をすべて確認した場合だけ next または shots に --takeover-from <前担当の実行ID> を付けて引き継ぐ。")
 
 
 def task_of(job, d, me):
     """途中の作業票の、次の仕事。だれが行うか・サブエージェントの枠を使うか・受け取るコマンド。配る人（運営Dot本体）が読む。"""
     stage = job["stage"]
+    if job.get("pending_publish"):
+        return {"kind": "publish", "slot": False, "line": f"予約済み。予定日時（{job['pending_publish'].get('scheduled_for', '要確認')}）後に同一投稿の状態のみ確認する。再投稿・再予約禁止。{me} next --job {shlex.quote(str(d))} --run-id <確認の実行ID>"}
+    folder, d = d, shlex.quote(str(d))
     take = lambda who: f'{me} next --job {d} --run-id <{who}の実行ID> --model "<使ったモデル・推論レベル>"'
-    if article_view(job, d)["status"] == "review":
+    if article_view(job, folder)["status"] == "review":
         return {"kind": "review", "slot": True, "line": f"確かめる係（担当とは別の、新しいサブエージェント）が確かめる：{me} submit --job {d} --run-id <確かめる係の実行ID> --worker-id <担当の実行ID>"
                                                          f"（確かめる対象が出る。reviews/{stage}.json に記入して、もう一度実行する）"}
-    if stage == "images" and wants_shots(job, d):
+    if stage == "images" and wants_shots(job, folder):
         return {"kind": "shots", "slot": True, "line": f"撮る係（新しいサブエージェント）が、公式画面のスクリーンショットを先に撮る：{me} shots --job {d} --run-id <撮る係の実行ID>"}
     line = {"research": f"調べる係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
             "write": f"書く係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
@@ -3698,7 +3966,7 @@ def clock_note(job, kind):
         taken, m = run is not None, run or 0
     elif kind == "review":
         wait = next((e for e in reversed(events) if e.get("kind") == "review_wait" and e.get("stage") == job["stage"]), {"at": job.get("updated_at")})
-        take = next((e for e in reversed(events) if e.get("kind") == "take" and e.get("role") == "supervisor" and e.get("stage") == job["stage"] and e.get("at", "") >= wait["at"]), None)
+        take = current_take(job, "supervisor")
         taken, m = bool(take), minutes_since((take or wait)["at"])
     else:
         hand = handoff(job)
@@ -3707,7 +3975,7 @@ def clock_note(job, kind):
     if not taken:
         return f"まだ受け取られていない（{m}分）" + ("。渡したつもりで届いていない。担当を立てて、上のコマンドを実行させる" if m >= 10 else "")
     if m > limit:
-        return (f"受け取りから{m}分。目安の{limit}分を超えています：実行がまだ動いているかを確かめ、止まっていれば新しい担当を立てて、同じコマンドから続ける"
+        return (f"受け取りから{m}分。目安の{limit}分を超えています：実行がまだ動いているかを確かめ、停止と保存物・投稿の状態を確認できた場合だけ、前担当を指定して引き継ぐ"
                 "（保存したファイルは残っている。動いていれば、あと1回だけ待つ）")
     return f"受け取りから{m}分（目安{limit}分）"
 
@@ -3717,7 +3985,7 @@ def task_lines(job, d, me):
     out = [f"    → {'［枠］' if t['slot'] else '［枠なし］'}{t['line']}", f"      {clock_note(job, t['kind'])}"]
     if job["stage"] in ("write", "finish") and wants_shots(job, d):
         run = shots_running(job)
-        out.append(f"    ＋ ［枠］同時に、撮る係（新しいサブエージェント）が公式画面のスクリーンショットを撮る：{me} shots --job {d} --run-id <撮る係の実行ID>"
+        out.append(f"    ＋ ［枠］同時に、撮る係（新しいサブエージェント）が公式画面のスクリーンショットを撮る：{me} shots --job {shlex.quote(str(d))} --run-id <撮る係の実行ID>"
                    + (f"\n      {clock_note(job, 'shots')}" if run is not None else ""))
     return t, out
 
@@ -3737,17 +4005,43 @@ def status_line(job, d=None):
 def cmd_start(a):
     base = Path(a.jobs_dir).expanduser().resolve()
     base.mkdir(parents=True, exist_ok=True)
+    if not keyword_key(a.keyword) or not a.floor.strip():
+        sys.exit("空白だけのキーワードやフロア名では開始できません")
     key = hashlib.sha1((a.floor + "\n" + a.keyword.strip()).encode()).hexdigest()[:8]
     redo_of = ""
+    wip = 0
     for other in sorted(base.glob("*/job.json")):
-        j = json.loads(other.read_text(encoding="utf-8"))
-        if j.get("floor_id") == a.floor and j.get("keyword") == a.keyword.strip():
+        j = load_job(other.parent)
+        if j.get("floor_id") != a.floor:
+            continue
+        if j["stage"] != "done" and (j["state"] != "held" or (j.get("hold_kind") or "retry") == "retry"):
+            wip += 1
+        if keyword_key(j["keyword"]) == keyword_key(a.keyword):
             if a.redo and j["stage"] == "done":
                 redo_of = str(other.parent)
                 continue
-            print(f"同じフロア・同じキーワードの作業票が既にあります：{other.parent}\n新しく作らず、こちらを続けてください。\n")
-            print(brief(j, other.parent))
+            print(f"同じフロア・同じキーワードの作業票が既にあります：{other.parent}\n新しく作らず、受取済み・完了・保留・見送りはそのままにしてください。\n")
+            print(status_line(j, other.parent))
             return 0
+    plan = load_plan(base)
+    conf = plan["sites"].get(a.floor)
+    blocked = operation_blocked(base, a.floor, a.site, "research")
+    if blocked:
+        sys.exit(f"{blocked} のため、対象の調査は新しく開始しません")
+    if isinstance(conf, dict):
+        if a.site and conf.get("site") and a.site.rstrip("/") != conf["site"].rstrip("/"):
+            sys.exit("作業開始のサイトURLがノルマ表の登録先と一致しません")
+        if not redo_of and wip >= wip_limit(conf):
+            sys.exit(f"{a.floor} は進行中・再試行待ちが上限に達しています。別サイトの作業を進めます")
+        if not redo_of and conf.get("pace") == "daily" and not day_counts(base, plan)[1][a.floor]["left_today"]:
+            sys.exit(f"{a.floor} は今日の着手上限に達しています")
+        if conf.get("publish_mode") == "draft_only":
+            a.publish_mode = "draft_only"
+        if conf.get("assets") == "no_official":
+            a.assets = "no_official"
+        if conf.get("review_level") == "full" or (not conf.get("review_level") and conf.get("mode") in ("asp_focused", "asp_broad")):
+            a.review_level = "full"
+            a.supervise = "on"
     if URL.match(text_of(a.site)) and category_count(base, a.floor, a.site) == 0:
         sys.exit(f"作業票を作りません：{a.floor}\n{CATEGORY_STOP}\nカテゴリーを作ったら、もう一度 start を実行します。")
     floor = re.sub(r"[^A-Za-z0-9_-]", "-", a.floor)[:24]
@@ -3760,11 +4054,14 @@ def cmd_start(a):
     size = re.fullmatch(r"(\d{3,4})x(\d{3,4})", a.body_size or "")
     if size:
         job["body_size"] = [int(size.group(1)), int(size.group(2))]
-    conf = load_plan(base)["sites"].get(a.floor)
     if isinstance(conf, dict) and isinstance(conf.get("talk"), dict) and text_of(conf["talk"].get("reader")) and text_of(conf["talk"].get("guide")):
         job["talk"] = dict(conf["talk"])
     if redo_of:
         job["redo_of"] = redo_of
+        old = load_job(redo_of)
+        for key, strict in (("publish_mode", "draft_only"), ("assets", "no_official"), ("review_level", "full"), ("supervision", "on")):
+            if old.get(key) == strict:
+                job[key] = strict
     seed(job, d, "research")
     log(job, "start", "research")
     reuse = ""
@@ -3801,7 +4098,7 @@ def cmd_start(a):
         was = json_file(Path(redo_of) / "job.json", {}).get("recovered")
         if isinstance(was, dict) and text_of(was.get("url")):
             print(f"前回の記事は、公開だけを確かめて記録したものです（{was['url']}）。前回の調査や投稿IDの記録はないので、投稿IDは、この公開URLの投稿を接続先で探して確かめます。")
-        print(f"作り直し：前回の作業票は {redo_of}。" + ("" if job["stage"] == "write" else "リサーチからやり直し、") + f"下書き保存では前回と同じ投稿（wordpress.json の post_id）を下書きに戻して更新します。新しい投稿を作りません。URL（スラッグ）は変えません。検品に合格して公開し直すまで、記事は非公開になります。")
+        print(f"作り直し：前回の作業票は {redo_of}。" + ("" if job["stage"] == "write" else "リサーチからやり直し、") + "下書き保存では前回と同じ投稿（wordpress.json の post_id）を照合します。公開中・予約中を下書きに戻しません。別の投稿を作らず、公開状態を維持できない場合は手元に保存して保留します。")
     print(brief(job, d))
     print("\n" + write_board(base, a.board_dir))
     return 0
@@ -3817,9 +4114,30 @@ def cmd_next(a):
         events = job.get("events") or []
         last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
         role = "supervisor" if last and last.get("kind") == "review_wait" else ""
-        opened = next((e["at"] for e in reversed(events) if e.get("kind") in OPENERS + ("review_wait",)), job["created_at"])
-        if not any(e.get("kind") == "take" and e.get("stage") == job["stage"] and e.get("run_id") == run and text_of(e.get("role")) == role and e["at"] >= opened for e in events):
-            log(job, "take", job["stage"], run_id=run, role=role, model=text_of(getattr(a, "model", ""))[:60])
+        blocked = operation_blocked(d.parent, job["floor_id"], job.get("site_url"), "review" if role else job["stage"])
+        if blocked and not job.get("pending_publish"):
+            sys.exit(f"{blocked} のため、対象の工程を受け取りません")
+        if job["stage"] in ("draft", "publish"):
+            if job["stage"] == "publish" and job.get("publish_mode") == "draft_only":
+                sys.exit("下書き限定の作業票です。公開しません")
+            if not job.get("pending_publish"):
+                routes = load_connections(d.parent).get(job["floor_id"], [])
+                why = route_problem(job, routes, job["stage"])
+                if why:
+                    sys.exit(why)
+            if job.get("pending_publish"):
+                try:
+                    due = datetime.fromisoformat(job["pending_publish"].get("scheduled_for", "").replace("Z", "+00:00"))
+                    if due > datetime.now(timezone.utc):
+                        sys.exit("確認は予約時刻の後です。公開や予約の操作を再送しません")
+                except (TypeError, ValueError, AttributeError):
+                    sys.exit("予約時刻を確認してください。公開や予約の操作を再送しません")
+            for other, folder in all_jobs(d.parent):
+                if folder != d and other["floor_id"] == job["floor_id"] and other["stage"] in ("draft", "publish") and current_take(other):
+                    sys.exit(f"同じサイトのWordPress作業が進行中です。先に {folder.name} を確認してください")
+        previous = getattr(a, "takeover_from", "").strip()
+        if check_take(job, run, role, previous):
+            log(job, "take", job["stage"], run_id=run, role=role, replaces=previous, model=text_of(getattr(a, "model", ""))[:60])
             job["updated_at"] = now()
             write_json(d / "job.json", job)
         note = f"\n受け取りを記録しました（実行 {run}）。着手は、このフォルダの保存ファイルが動いた時刻から自動で読み取ります。"
@@ -3854,6 +4172,7 @@ def submit(a):
     if not run_id:
         sys.exit("--run-id に、この実行を区別できるIDを指定してください")
     stage = job["stage"]
+    check_submitter(job, run_id, a.worker_id.strip())
     note_begin(job, d)
     job["attempts"][stage] += 1
     errors = []
@@ -3929,6 +4248,17 @@ def submit(a):
         return 1
     entry = {"stage": stage, "at": now(), "run_id": run_id, "agent_id": a.agent_id or "", "summary": summary, "flags": flags,
              "files": {n: sha(d / n) for n in files if (d / n).is_file()}, "inputs": inputs}
+    if stage == "publish" and summary.get("status") == "future":
+        if job.get("pending_publish") != summary:
+            entry["superseded"] = True
+            job["passes"].append(entry)
+            job["pending_publish"] = summary
+            log(job, "scheduled", stage, run_id=run_id, line="予約済み。予定日時後に同じ投稿の公開状態を照合")
+            write_json(d / "job.json", job)
+        print("予約済み。公開確認待ちです。公開・予約を再送しません。")
+        return 0
+    if stage == "publish":
+        job.pop("pending_publish", None)
     if stage == "inspect":
         entry["article_sha256"] = sha(d / "article_final.html")
     if review is not None:
@@ -3990,7 +4320,7 @@ def cmd_status(a):
     if a.open:
         me, found = f"python3 {Path(__file__).resolve()}", []
         for p in sorted(Path(a.jobs_dir).expanduser().resolve().glob("*/job.json")):
-            j = json.loads(p.read_text(encoding="utf-8"))
+            j = load_job(p.parent)
             if j["stage"] != "done" and j["state"] != "held":
                 found.append((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, p.parent))
         found.sort(key=lambda x: (x[0], x[1]))
@@ -4007,7 +4337,7 @@ def cmd_status(a):
     if a.job:
         jobs = [load_job(Path(a.job).expanduser())]
     else:
-        jobs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(Path(a.jobs_dir).expanduser().glob("*/job.json"))]
+        jobs = [load_job(p.parent) for p in sorted(Path(a.jobs_dir).expanduser().glob("*/job.json"))]
         if a.since:
             jobs = [j for j in jobs if j["updated_at"][:10] >= a.since]
     if a.json:
@@ -4021,6 +4351,8 @@ def cmd_status(a):
 def cmd_hold(a):
     d = Path(a.job).expanduser().resolve()
     job = load_job(d)
+    if job["stage"] == "done" or job.get("hold_kind") in ("owner", "dropped"):
+        sys.exit("完了・本人待ち・見送りの状態を保留で上書きしません")
     if len(a.reason.strip()) < 8:
         sys.exit("--reason に、保留にする理由と次に確かめることを書いてください")
     if a.kind == "owner" and SETTLED.search(a.reason):
@@ -4049,7 +4381,7 @@ def wants_shots(job, d):
 
 def shots_running(job):
     """撮る係が受け取ってからの分。受け取っていなければ None。"""
-    take = next((e for e in reversed(job.get("events", [])) if e.get("kind") in ("side_take", "side_pass")), None)
+    take = current_take(job, "shots")
     return minutes_since(take["at"]) if take and take["kind"] == "side_take" else None
 
 
@@ -4116,7 +4448,12 @@ def cmd_shots(a):
         sys.exit("リサーチが合格してから実行してください（撮るページは、リサーチの記録から決めます）")
     if not run:
         sys.exit("--run-id に、この実行を区別できるIDを指定してください")
+    active = current_take(job, "shots")
+    if not a.submit and operation_blocked(d.parent, job["floor_id"], job.get("site_url"), "shots"):
+        sys.exit("撮影の障害が記録されているため、対象の撮影を受け取りません")
     if a.submit:
+        if not active or active["run_id"] != run:
+            sys.exit("撮る係の実行IDが現在の担当と一致しません。重ねて提出しません")
         errors, files = check_shots(job, d)
         if errors:
             log(job, "side_fail", "shots", run_id=run, reasons=[e[:300] for e in errors[:8]])
@@ -4133,11 +4470,13 @@ def cmd_shots(a):
         print(f"✓ スクリーンショット：{len(files)}枚そろいました。" if files else "✓ スクリーンショットは撮れませんでした（理由を記録）。画像の工程は、スクリーンショットなしの型で進みます。")
         print("運営Dot本体へ「スクリーンショットを撮り終えた」とだけ返す。\n\n" + write_board(d.parent))
         return 0
+    previous = getattr(a, "takeover_from", "").strip()
+    taking = check_take(job, run, "shots", previous)
     if not (d / "shots.json").exists():
         write_json(d / "shots.json", {"is_template": True, "shots": [{"file": "images/shot-01.png", "source_url": "", "shows": "何の画面で、読者に何を見せるか"}],
                                       "shortfall": {"reason": "", "tried": []}})
-    if not any(e.get("kind") == "side_take" and e.get("run_id") == run for e in job.get("events", [])):
-        log(job, "side_take", "shots", run_id=run, model=text_of(a.model)[:60])
+    if taking:
+        log(job, "side_take", "shots", run_id=run, replaces=previous, model=text_of(a.model)[:60])
         write_json(d / "job.json", job)
     res = json_file(d / "research.json", {})
     urls = list(dict.fromkeys([text_of(o.get("url")) for o in rows(res.get("official")) if is_url(o.get("url"))]
@@ -4176,6 +4515,10 @@ def cmd_back(a):
     if job["state"] == "held":
         sys.exit("保留中の作業票です。先に resume で保留を解いてから、工程を戻してください")
     cur, to, reason = job["stage"], a.to, a.reason.strip()
+    if job.get("pending_publish"):
+        sys.exit("予約済みのため、先に同じ投稿の公開状態を確認してください")
+    if current_take(job) and current_take(job)["run_id"] != a.run_id.strip():
+        sys.exit("現在の担当の実行IDと一致しないため、工程を戻しません")
     earlier = [st for st in PRODUCTION if STAGES.index(st) < STAGES.index(cur)]
     if to not in earlier:
         sys.exit(f"--to には、いまの工程（{LABELS[cur]}）より前の工程を指定してください：" + ("／".join(earlier) if earlier else "いまが最初の工程なので、戻せる工程がありません"))
@@ -4203,6 +4546,8 @@ def cmd_back(a):
 def cmd_drop(a):
     d = Path(a.job).expanduser().resolve()
     job = load_job(d)
+    if job.get("hold_kind") in ("owner", "dropped") or job.get("pending_publish"):
+        sys.exit("本人待ち・見送り・予約中を上書きしません")
     if job["stage"] == "done":
         sys.exit("完了した作業票は、見送りにできません")
     if len(a.reason.strip()) < 8:
@@ -4224,6 +4569,14 @@ def cmd_permit(a):
     job = load_job(d)
     if job.get("state") == "held":
         print(f"この作業票は保留中です（理由：{job.get('hold_reason', '')}）。許可証は出せません。")
+        return 1
+    plan = load_plan(d.parent)["sites"].get(job["floor_id"]) or {}
+    if plan.get("publish_mode") == "draft_only" or operation_blocked(d.parent, job["floor_id"], job.get("site_url"), "publish"):
+        print("サイトが下書き限定または停止中です。許可証は出せません。")
+        return 1
+    taken = current_take(job)
+    if taken and taken["run_id"] != getattr(a, "run_id", "").strip():
+        print("現在の公開担当の --run-id が必要です。許可証は出せません。")
         return 1
     token, why, post_id = permit_token(job, d)
     if not token:
@@ -4275,15 +4628,25 @@ def cmd_gate_zip(a):
 def cmd_resume(a):
     d = Path(a.job).expanduser().resolve()
     job = load_job(d)
+    if job["state"] != "held" or job["stage"] == "done":
+        sys.exit("保留中ではありません。現在の担当や完了記録は変更しません")
+    if job.get("hold_kind") == "dropped" or job.get("drop_kind"):
+        sys.exit("見送りの作業票は自動再開できません。既存記事への重複を確認してください")
+    decision = getattr(a, "owner_decision", "").strip()
+    if job.get("hold_kind") == "owner" and len(decision) < 8:
+        sys.exit("本人待ちです。本人が回答した場合のみ --owner-decision に回答を記録してください")
     job.update(state="working", updated_at=now())
-    for key in ("hold_kind", "drop_kind"):
+    for key in ("hold_kind", "hold_reason", "held_at"):
         job.pop(key, None)
-    # ノルマ表の設定（公式素材を使うか・公開か下書きか）が変わっていたら、再開のときに今の設定へ合わせる
+    # 票ごとの禁止や下書き限定を全体設定の変更で解除しない。
     site = load_plan(d.parent)["sites"].get(job["floor_id"])
-    changed = [(k, job.get(k), site[k]) for k in ("assets", "publish_mode") if isinstance(site, dict) and site.get(k) in {"assets": ("official_ok", "no_official"), "publish_mode": ("auto", "draft_only")}[k] and site[k] != job.get(k)]
+    changed = [(k, job.get(k), strict) for k, strict in (("assets", "no_official"), ("publish_mode", "draft_only"))
+               if isinstance(site, dict) and site.get(k) == strict and job.get(k) != strict]
+    if job["stage"] == "publish" and (job.get("publish_mode") == "draft_only" or any(k == "publish_mode" for k, _, _ in changed)):
+        sys.exit("下書き限定に変更されています。公開工程は再開しません")
     for key, _, new in changed:
         job[key] = new
-    log(job, "resume", **({"settings": {k: new for k, _, new in changed}} if changed else {}))
+    log(job, "resume", owner_decision=decision, **({"settings": {k: new for k, _, new in changed}} if changed else {}))
     write_json(d / "job.json", job)
     names = {"assets": "公式素材", "publish_mode": "公開の設定", "official_ok": "使う（本人が許可済み）", "no_official": "使わない", "auto": "公開まで", "draft_only": "下書きまで"}
     for key, old, new in changed:
@@ -4388,10 +4751,143 @@ def cmd_plan(a):
     return 0
 
 
+def block_applies(scope, floor, site):
+    """対象なしは全体。*.example.org は配下のホストだけを指す。"""
+    return not scope or scope == floor or (scope.startswith("*.") and host_of(site).endswith(scope[1:].lower()))
+
+
+def dispatch_blocks(troubles, floor, site):
+    """作業票外の障害が解決するまでは、該当する操作だけを配らない。"""
+    blocked = {}
+    for item in troubles:
+        scope = text_of(item.get("block_scope", item.get("floor")))
+        if not block_applies(scope, floor, site):
+            continue
+        op = item.get("block")
+        if not op and item.get("kind") == "connection":
+            # 旧記録。原因の明らかな保存失敗だけを扱う。グループは --bind で明示する。
+            note = text_of(item.get("note"))
+            if "画像" in note and re.search(r"ファイルは返らなかった|ファイル保存は.{0,30}未実行", note):
+                op = "images"
+            elif re.search(r"アイキャッチを登録できない|画像アップロードが 403", note):
+                op = "media"
+        if op in STAGES + ["media", "review", "shots"]:
+            blocked["draft" if op == "media" else op] = "障害 " + text_of(item.get("id"))
+    return blocked
+
+
+def operation_blocked(base, floor, site, kind):
+    """配布後、受け取りまでの間に障害が記録されていないか正本でもう一度確認。"""
+    troubles = (e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at"))
+    conf = load_plan(base)["sites"].get(floor)
+    if site_stopped(conf):
+        return "サイト停止中"
+    if kind == "publish" and (conf or {}).get("publish_mode") == "draft_only":
+        return "下書き限定"
+    site = (conf or {}).get("site") or site
+    return dispatch_blocks(troubles, floor, site).get(kind)
+
+
+def site_stopped(conf):
+    return isinstance(conf, dict) and (conf.get("paused") or conf.get("stopped") or int(conf.get("daily") or 0) <= 0)
+
+
+def fair_order(active):
+    """工程の優先順位をサイト内で保ち、サイト間では一巡してから二番手を配る。"""
+    seen, ranked = {}, []
+    for row in active:
+        floor = row[2]["floor_id"]
+        turn = seen.get(floor, 0)
+        ranked.append((turn, row))
+        seen[floor] = turn + 1
+    return [row for _, row in sorted(ranked, key=lambda pair: pair[0])]
+
+
+def route_problem(job, routes, kind):
+    if kind == "draft" and any(not any(op in c.get("operations", []) and c.get("verified_at") for c in routes) for op in ("draft", "media")):
+        return "下書きと画像を保存できる接続を確認。本文だけの入稿はしない"
+    if kind == "publish" and (job.get("publish_mode") != "auto" or not any("publish" in c.get("operations", []) and c.get("gate_checked_at") and c.get("verified_at") for c in routes)):
+        return "公開の委任・接続・関所の拒否テストを確認"
+    return None
+
+
+def dispatch_work(active, me, limit, blocks, conns, suspect):
+    """既に受け取った仕事は枠に含めて再配布しない。画面撮影にも別に枠を確保する。"""
+    jobs, lanes, taken = [], set(), 0
+    for _, _, j, d in fair_order(active):
+        t, lines = task_lines(j, d, me)
+        floor, kind = j["floor_id"], t["kind"]
+        lane = (floor, "wp" if kind in ("draft", "publish") else kind) if not t["slot"] else None
+        busy = dispatch_taken(j, kind)
+        camera = len(lines) > 2 and bool(dispatch_taken(j, "shots"))
+        taken += int(t["slot"] and bool(busy)) + int(camera)
+        if lane and busy:
+            lanes.add(lane)
+        jobs.append((j, d, t, lines, lane, busy, camera))
+
+    slots, assigned = max(0, limit - taken), 0
+    for j, d, t, lines, lane, busy, camera in jobs:
+        floor, kind = j["floor_id"], t["kind"]
+        blocked = blocks.get(floor, {})
+        reason = blocked.get(kind)
+        if j.get("pending_publish"):
+            try:
+                due = datetime.fromisoformat(j["pending_publish"].get("scheduled_for", "").replace("Z", "+00:00"))
+                if due > datetime.now(timezone.utc):
+                    reason = "予約時刻後に確認。再投稿禁止"
+            except (TypeError, ValueError, AttributeError):
+                reason = "予約時刻を確認。再投稿禁止"
+        elif kind in ("draft", "publish"):
+            routes = conns.get(floor, [])
+            if floor in suspect:
+                reason = "台帳と投稿の突き合わせ待ち"
+            else:
+                reason = reason or route_problem(j, routes, kind)
+        print("  " + status_line(j, d))
+        if busy:
+            print(f"    ［受取済］再配布しない。前担当 {busy.get('run_id')}。" + clock_note(j, kind))
+        elif reason:
+            print(f"    ［待機］{reason}")
+        elif lane and lane in lanes:
+            print("    ［順番待ち］同じサイトの同じ作業は1件ずつ")
+        elif t["slot"] and not slots:
+            print("    ［順番待ち］サブエージェントの空き待ち")
+        else:
+            print("\n".join(lines[:2]))
+            assigned += 1
+            slots -= int(t["slot"])
+            if lane:
+                lanes.add(lane)
+        if len(lines) > 2:
+            if camera:
+                print("    ［撮影受取済］再配布しない。" + clock_note(j, "shots"))
+            elif "shots" in blocked:
+                print("    ［撮影待機］" + blocked["shots"])
+            elif slots:
+                print(lines[2])
+                assigned += 1
+                slots -= 1
+    return slots, assigned
+
+
+def dispatch_taken(job, kind):
+    return current_take(job, {"review": "supervisor", "shots": "shots"}.get(kind, ""))
+
+
+def shell_text(value):
+    """既存の表示形式を保ち、外部から入ったキーワード等のシェル展開を防ぐ。"""
+    value = str(value)
+    if any(c in value for c in "\r\n\x00"):
+        raise ValueError("キーワードやサイト名に改行・NULを含めることはできません")
+    if any(c in value for c in '\"`$\\'):
+        return shlex.quote(value)
+    return '"' + value + '"'
+
+
 def cmd_today(a):
     base = Path(a.jobs_dir).expanduser().resolve()
     plan = load_plan(base)
-    me, limit = f"python3 {Path(__file__).resolve()}", max(1, a.parallel or plan["parallel"])
+    me, limit = f"python3 {shlex.quote(str(Path(__file__).resolve()))}", max(1, a.parallel or plan["parallel"])
     today, counts, jobs = day_counts(base, plan)
     planned = [c for c in counts.values() if c["planned"]]
     active = sorted(((("redo", "review", "working").index(article_view(j)["status"]), j["updated_at"], j, d) for j, d in jobs if j["stage"] != "done" and j["state"] != "held"),
@@ -4403,6 +4899,12 @@ def cmd_today(a):
         print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")
         for e in open_troubles[:6]:
             print(f"  {e.get('id', '')}｜{TROUBLE_KINDS.get(e.get('kind'), TROUBLE_KINDS['other'])}｜{text_of(e.get('floor')) or 'オフィス全体'}｜{text_of(e.get('note'))[:80]}")
+    blocks = {floor: dispatch_blocks(open_troubles, floor, c["site"]) for floor, c in counts.items()}
+    for floor, conf in plan["sites"].items():
+        if site_stopped(conf):
+            blocks[floor] = dict.fromkeys(STAGES + ["shots", "review"], "サイト停止中")
+        elif conf.get("publish_mode") == "draft_only":
+            blocks[floor]["publish"] = "下書き限定"
     held = [(j, d) for j, d in jobs if j["state"] == "held" and (j.get("hold_kind") or "retry") != "dropped"]
     review = sorted((x for x in held if (x[0].get("hold_kind") or "retry") == "retry"), key=lambda x: x[0].get("held_at", ""))
     if review:
@@ -4410,7 +4912,7 @@ def cmd_today(a):
               "  理由が解消できる → resume --job <作業票>　｜　作らないと決めた（同じ検索意図の記事がある・根拠が足りない）→ drop --job <作業票> --kind <duplicate|evidence|other> --reason \"…\"\n"
               "  本人にしかできない操作・判断が要る → hold --job <作業票> --kind owner --reason \"…\"　｜　決まりどうしが食い違っている → trouble --kind policy に書いて、依存しない記事を進める\n"
               "  前の工程の根拠や成果物に誤りを見つけて止めていた → resume のあと back --job <作業票> --to <工程> --reason \"…\" --run-id <実行ID> で、その工程からやり直す")
-        print("  いまは解消できないものは、そのままにして次の起動でもう一度見直す。保留のまま2日を超えたら、drop か hold --kind owner のどちらかに決める。")
+        print("  いまは解消できないものは、そのままにして次の起動でもう一度見直す。保留のまま2日を超えたら原因を切り分ける。経過時間だけで見送りや本人待ちに変更しない。")
         for j, d in review[:8]:
             try:
                 days = (datetime.now(timezone.utc) - datetime.fromisoformat(j.get("held_at") or j["updated_at"])).days
@@ -4421,14 +4923,15 @@ def cmd_today(a):
             print(f"  ほか{len(review) - 8}件（status --open で全件）")
     def is_settled(j):
         why = text_of(j.get("hold_reason"))
-        return bool((j.get("hold_kind") == "owner" and SETTLED.search(why))
-                    or (j["stage"] == "images" and SETTLED_IMAGE.search(why) and not re.search(r"保存でき|受け取れ|上限|使えな|エラー|落ち", why)))
+        return ((j.get("hold_kind") or "retry") == "retry" and j["stage"] == "images"
+                and "images" not in blocks.get(j["floor_id"], {}) and SETTLED_IMAGE.search(why)
+                and not re.search(r"保存でき|受け取れ|上限|使えな|エラー|落ち", why))
     settled = [(j, d) for j, d in held if is_settled(j)]
     if settled:
-        print(f"\n保留のうち{len(settled)}件は、決まりで答えが出ています。本人の返事も、次の見直しも待たずに、いま resume して進めます（もう一度、同じ理由で保留にしない）。\n  " + SETTLED_NOTE + "\n  " + IMAGE_NOTE)
+        print(f"\n保留のうち{len(settled)}件は、決まりで答えが出ています。保留理由の解消と再開条件を確認し、満たす分だけ resume します。\n  " + SETTLED_NOTE + "\n  " + IMAGE_NOTE)
         for j, d in settled[:14]:
-            print(f"  {j['floor_id']}｜{j['keyword']}｜{LABELS[j['stage']]}｜{text_of(j.get('hold_reason'))[:44]}\n    → {me} resume --job {d}")
-    owner = [j for j, _ in held if j.get("hold_kind") == "owner" and not is_settled(j)]
+            print(f"  {j['floor_id']}｜{j['keyword']}｜{LABELS[j['stage']]}｜{text_of(j.get('hold_reason'))[:44]}\n    → {me} resume --job {shlex.quote(str(d))}")
+    owner = [j for j, _ in held if j.get("hold_kind") == "owner"]
     if owner:
         print(f"\n本人待ちの保留：{len(owner)}件（1日のまとめに、まとめて1回だけ載せる。返事を待つあいだも、ほかの記事を進める）")
     memo, suspect = json_file(base / "reconcile.json", {}), {}
@@ -4469,25 +4972,25 @@ def cmd_today(a):
     for c in planned:
         if not conns.get(c["floor"]):
             print(f"\n注意：{c['floor']} は接続の一覧が未登録です。どの接続で下書き保存・画像・公開をするかを、connect で登録します（rules/access-keys.md の6節）。")
-    demand = backlog = 0
+    slots, assigned = limit, 0
     if active:
-        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。やり直し中 → 上司の確認待ち → 受け取り待ち → 未着手 → 作業中 の順で、進んだ工程が先）"
-              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。［枠なし］の仕事は、枠と関係なく、すぐ進める。")
-        for _, _, j, d in active:
-            t, lines = task_lines(j, d, me)
-            demand += t["slot"] + sum(1 for x in lines if x.startswith("    ＋ ［枠］"))
-            backlog += not t["slot"]
-            print("  " + status_line(j, d))
-            print("\n".join(lines))
+        print(f"\n1. 途中の作業票を先に進める（{len(active)}件。サイトを一巡しながら、各サイトで差し戻し・確認・終わりに近い工程を優先）"
+              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。同じサイトの画像生成とWordPress操作はそれぞれ1件ずつ。")
+        slots, assigned = dispatch_work(active, me, limit, blocks, conns, suspect)
         print(HANDOFF_NOTE)
-    # 枠を使うのは、調べる・書く・撮る・確かめる仕事。画像・下書き保存・公開は新規チャットで行うので、枠に数えない。
-    # ただし、その待ちがたまっているときは、新しい記事を始めない（作りかけを増やさない）
-    jam = backlog >= max(3, limit)
-    slots, picks = (0 if jam else max(0, limit - demand)), []
+    picks, blocked_new = [], []
     for c in planned:
-        c["had"] = len(c["waiting"])  # 配る前の、着手予定の件数
-        if c["floor"] in suspect or c["floor"] in nocat:
-            c["room"] = 0             # 突き合わせが済むまで／カテゴリーができるまで、新しい記事を配らない
+        floor = c["floor"]
+        c["had"] = len(c["waiting"])
+        cap = wip_limit(plan["sites"][floor])
+        used = c["open"] + sum(j["floor_id"] == floor for j, _ in review)
+        c["room"] = min(c["room"], max(0, cap - used))
+        if floor in suspect or floor in nocat or "research" in blocks.get(floor, {}) or c["daily"] <= 0:
+            c["room"] = 0
+        if used >= cap:
+            blocked_new.append(f"{floor} {used}/{cap}")
+    if blocked_new:
+        print("\nサイト別の新規着手上限（進行中＋再試行保留）。このサイトの既存分から進めます。\n  " + "、".join(blocked_new))
 
     def hand_out(c):
         nonlocal slots
@@ -4508,16 +5011,21 @@ def cmd_today(a):
     if picks:
         print(f"\n2. 新しく始める記事（{len(picks)}件。start を実行したら、記事ごとに調べる係（新しいサブエージェント）を立てて、同時に渡す）")
         for c, kw in picks:
-            site = f" --site {c['site']}" if c["site"] else ""
-            print(f"  {c['floor']}：{me} start --jobs-dir {base} --floor \"{c['floor']}\"{site} --keyword \"{kw}\" --publish-mode {c['publish_mode']} --assets {c['assets']}" + (f" --body-size {c['body_size']}" if c["body_size"] else ""))
+            site = " --site " + shlex.quote(c["site"]) if c["site"] else ""
+            body = " --body-size " + shlex.quote(c["body_size"]) if c["body_size"] else ""
+            try:
+                floor, key = shell_text(c["floor"]), shell_text(kw)
+            except ValueError as error:
+                print(f"  新規候補をスキップしました。{error}")
+                continue
+            print(f"  {c['floor']}：{me} start --jobs-dir {shlex.quote(str(base))} --floor {floor}{site} --keyword {key} --publish-mode {shlex.quote(c['publish_mode'])} --assets {shlex.quote(c['assets'])}{body}")
     elif any(c["room"] and c["waiting"] for c in planned):
-        print(f"\n2. 画像・下書き保存・公開の待ちが{backlog}件たまっています。新しい記事は始めず、先にその仕事（［枠なし］）を進めます。" if jam else
-              "\n2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら（仕事が1つ終わった・保留にした）、ほかの担当を待たずに、もう一度 today を実行します。")
+        print("\n2. 同時に進める上限に達しています。サブエージェントの枠が1つ空いたら（仕事が1つ終わった・保留にした）、ほかの担当を待たずに、もう一度 today を実行します。")
     short = [c for c in planned if c["left_today"] and not c["waiting"]]
     for c in planned:
-        if len(c["waiting"]) < max(1, c["daily"]):
+        if c["daily"] > 0 and len(c["waiting"]) < 2 * c["daily"]:
             print(f"\n注意：{c['floor']} はキーワードが足りません（着手予定の残り{len(c['waiting'])}本・1日の最低ライン{c['daily']}本" + (f"・今日あと{c['left_today']}記事分" if c in short else "") + "）。"
-                  f"本人に聞かずに、rules/genre-keyword.md の手順で次のキーワードを選び、plan --floor \"{c['floor']}\" --add で足す。"
+                  f"許可された範囲で最大3日分（あと{3*c['daily']-len(c['waiting'])}本）を目安に、指定済みのキーワード候補を先に確認。自動選定も委任されていれば、本人に聞かずに、rules/genre-keyword.md の手順で次のキーワードを選び、plan --floor {shell_text(c['floor'])} --add で足す。"
                   "足す前に、(1) 同じ検索意図に答えている記事がサイトにない、(2) 公式・販売店のページを開いて確かめられる、の2つを確かめる。"
                   "既存の記事が答えを担当しているキーワードは、新規にせず、更新候補として台帳に載せる。選べなかったときだけ、理由を1日のまとめへ書く。")
     for c in planned:
@@ -4531,14 +5039,16 @@ def cmd_today(a):
             print("  " + line)
     if not planned:
         print("\nノルマ表がありません。plan でサイトと1日の記事数を登録してください。")
-    elif not active and not picks and not any(c["room"] and c["waiting"] for c in planned):
-        if any(c["pace"] == "daily" and c["waiting"] for c in planned):
+    elif not picks and not assigned:
+        if active or held or any(c["waiting"] and (c["pace"] != "daily" or c["left_today"]) for c in planned):
+            print("\n今回配れる作業はありません。完了扱いにせず、受取済み・保留・接続障害・上限の理由を記録。担当の完了、障害の解消または次の定期実行で today を見直します。空回りの連続実行は禁止です。")
+        elif any(c["pace"] == "daily" and c["waiting"] for c in planned):
             print("\n1日の記事数で止める設定のサイトは、今日の分が終わりました。日付が変わったら、続きをすぐ始めます。")
         else:
             print("\n着手予定の記事は、すべて終わりました。上の注意のとおりキーワードを補充したら、時間帯を問わず、すぐにもう一度 today を実行します。" if not short else "\nいま進められる記事はここまでです（キーワードの補充が先。上の注意）。")
     else:
         print(agent_note(plan, limit))
-        print("\n表示された作業が終わったら、すぐにもう一度 today を実行します。昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します。合格を報告しただけで止まりません。次の定期実行を待ちません。")
+        print("\n表示された作業が終わったら、すぐにもう一度 today を実行します。昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します。合格を報告しただけで止まりません。次の定期実行を待ちません。同じ作業の連続配布は禁止。新しい成果物も状態変化もなければ、理由を残し次の起動まで待ちます。")
     return 0
 
 
@@ -4572,8 +5082,13 @@ def main(argv=None):
         s = sub.add_parser(name)
         s.add_argument("--job", required=True)
         if name == "next":
+            s.add_argument("--takeover-from", default="", help="時間超過後、停止と外部処理を確認した前の実行ID")
             s.add_argument("--run-id", default="", help="この工程を受け取る担当の実行ID。付けると「受け取った」と記録される")
             s.add_argument("--model", default="", help="この担当が動いているモデルと推論レベル（例：GPT-6.3 Astra・Extra High）。受け取りと一緒に記録される")
+        if name == "resume":
+            s.add_argument("--owner-decision", default="", help="本人待ちを解くときの本人の回答")
+        if name == "permit":
+            s.add_argument("--run-id", default="", help="現在の公開担当の実行ID")
         s.set_defaults(fn=fn)
     s = sub.add_parser("submit")
     s.add_argument("--job", required=True)
@@ -4655,6 +5170,7 @@ def main(argv=None):
     s.add_argument("--force", action="store_true", help="いまの保存先のほうが新しくても、写しの内容で上書きする")
     s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("shots")
+    s.add_argument("--takeover-from", default="", help="時間超過後、停止を確認した前の実行ID")
     s.add_argument("--job", required=True)
     s.add_argument("--run-id", required=True)
     s.add_argument("--model", default="")
@@ -4689,6 +5205,8 @@ def main(argv=None):
     s.add_argument("--floor", default="")
     s.add_argument("--note", default="", help="何をしようとして、何が起きて、何が足りないか")
     s.add_argument("--resolve", default="", help="解決済みにする記録の番号（例：T001）")
+    s.add_argument("--block", choices=STAGES + ["media", "review", "shots"], help="解決するまで配らない操作。media は下書き保存も待つ。--floor にサイト名または '*.example.org'。新規で範囲を省くと全体")
+    s.add_argument("--bind", default="", help="既存の未解決記録へ --block を付ける。--floor を省くと元の範囲を使う")
     s.set_defaults(fn=cmd_trouble)
     s = sub.add_parser("upkeep")
     s.add_argument("--jobs-dir", required=True)
@@ -4708,7 +5226,14 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.cmd == "status" and not (a.job or a.jobs_dir):
         p.error("status には --job か --jobs-dir が必要です")
-    return a.fn(a)
+    if a.cmd in ("gate-zip", "status", "retro"):
+        return a.fn(a)
+    job = getattr(a, "job", None)
+    base = Path(job).expanduser().resolve().parent if job else getattr(a, "jobs_dir", None)
+    if not base:
+        p.error("作業票のフォルダか保存先が必要です")
+    with locked(base):
+        return a.fn(a)
 
 
 if __name__ == "__main__":

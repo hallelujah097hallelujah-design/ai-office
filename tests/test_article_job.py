@@ -655,7 +655,8 @@ class ArticleJobTests(unittest.TestCase):
             if d.is_dir() and (d / "job.json").is_file() and json.loads((d / "job.json").read_text(encoding="utf-8"))["stage"] != "done":
                 run(["hold", "--job", str(d), "--reason", "公式ページが開けず確認できないため保留"])
         out = run(["today", "--jobs-dir", jobs])[1]
-        self.assertIn("着手予定の記事は、すべて終わりました。上の注意のとおりキーワードを補充したら、時間帯を問わず、すぐにもう一度 today を実行します", out)
+        self.assertIn("今回配れる作業はありません。完了扱いにせず", out)
+        self.assertNotIn("着手予定の記事は、すべて終わりました", out)
         self.assertIn("注意：floor-1 はキーワードが足りません（着手予定の残り0本・1日の最低ライン1本）", out)
         self.assertIn("保留の見直し（2件。本人の指示を待たずに、1件ずつどれかに決める）", out)
 
@@ -799,7 +800,7 @@ class ArticleJobTests(unittest.TestCase):
         j.through(None)
         code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--supervise", "off"])
         self.assertIn("作り直し：前回の作業票は", out)
-        self.assertIn("同じ投稿（wordpress.json の post_id）を下書きに戻して更新します", out)
+        self.assertIn("同じ投稿（wordpress.json の post_id）を照合します。公開中・予約中を下書きに戻しません", out)
         dirs = [p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file()]
         self.assertEqual(len(dirs), 2)
         new = next(json.loads((p / "job.json").read_text(encoding="utf-8")) for p in dirs if p != j.dir)
@@ -1925,6 +1926,15 @@ class PublicCheckTests(unittest.TestCase):
         aj.fetch_public = lambda url: self.fail("予約投稿は開かない")
         self.assertEqual(j.submit()[0], 0)
         self.assertTrue(any("予約投稿のため、公開ページの照合は未実施" in f for f in j.job["passes"][-1]["flags"]))
+        self.assertEqual(j.job["stage"], "publish")
+        self.assertEqual(aj.day_counts(Path(j.tmp.name))[1]["floor-1"]["done_today"], 0)
+        self.assertIn("公開操作と予約操作を繰り返しません", run(["next", "--job", str(j.dir)])[1])
+        self.assertEqual(run(["permit", "--job", str(j.dir)])[0], 1)
+        aj.fetch_public = lambda url: (200, public_page(FINAL))
+        j.put("publish.json", pub)
+        self.assertEqual(j.submit()[0], 0)
+        self.assertEqual(j.job["stage"], "done")
+        self.assertEqual(aj.day_counts(Path(j.tmp.name))[1]["floor-1"]["done_today"], 1)
 
     def test_wordpress_rewriting_quotes_and_dashes_does_not_break_the_comparison(self):
         article = '<h2>"ケノン"の価格は 69,800円 -- 公式ショップ</h2><p>ケノンは公式ショップで買うと、保証が3年付きます。価格は69,800円で、送料はかかりません。</p>'
@@ -2057,7 +2067,7 @@ class HoldAndDropTests(unittest.TestCase):
         today = run(["today", "--jobs-dir", j.tmp.name])[1]
         self.assertIn("保留の見直し（1件。本人の指示を待たずに、1件ずつどれかに決める）", today)
         self.assertIn("｜ケノン 口コミ｜工程1/7｜保留から0日｜公式ページが一時的に開けず", today)
-        self.assertIn("保留のまま2日を超えたら、drop か hold --kind owner のどちらかに決める", today)
+        self.assertIn("経過時間だけで見送りや本人待ちに変更しない", today)
 
     def test_owner_hold_is_the_only_hold_that_asks_the_owner(self):
         j = Job(self)
@@ -2094,10 +2104,12 @@ class HoldAndDropTests(unittest.TestCase):
         self.assertNotIn("保留の見直し", today)
         self.assertIn("見送り（同じ検索意図の記事がある）", run(["status", "--job", str(j.dir)])[1])
         self.assertIn("見送り：1（同じ検索意図の記事がある 1）", run(["retro", "--jobs-dir", j.tmp.name])[1])
-        # 見送りは取り消せる（事情が変わったら resume）
-        run(["resume", "--job", str(j.dir)])
-        self.assertEqual(j.job["state"], "working")
-        self.assertNotIn("drop_kind", j.job)
+        # 自動再開や通常の保留へ戻す操作では、重複見送りを解除できない。
+        with self.assertRaises(SystemExit):
+            run(["resume", "--job", str(j.dir)])
+        with self.assertRaises(SystemExit):
+            run(["hold", "--job", str(j.dir), "--reason", "次の起動で改めて確認します"])
+        self.assertEqual(j.job, job)
 
     def test_many_drops_point_at_checking_keywords_before_adding_them(self):
         j = Job(self)
@@ -2114,7 +2126,7 @@ class HoldAndDropTests(unittest.TestCase):
             done.through(None)
             run(["drop", "--job", str(done.dir), "--kind", "other", "--reason", "完了した記事は見送りにできない"])
 
-    def test_resume_applies_the_floor_setting_that_was_changed_after_the_job_started(self):
+    def test_resume_does_not_relax_individual_asset_restrictions(self):
         j = Job(self)
         run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "イクダム 効果", "--supervise", "off", "--assets", "no_official"])
         d = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and p != j.dir)
@@ -2127,9 +2139,9 @@ class HoldAndDropTests(unittest.TestCase):
         run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "3", "--assets", "official_ok"])
         run(["hold", "--job", str(d), "--reason", "公式素材を使わない設定と画像の確認が食い違う"])
         out = run(["resume", "--job", str(d)])[1]
-        self.assertIn("ノルマ表の今の設定に合わせました：公式素材 使わない → 使う（本人が許可済み）", out)
-        self.assertEqual(load()["assets"], "official_ok")
-        self.assertEqual(load()["events"][-1]["settings"], {"assets": "official_ok"})
+        self.assertNotIn("ノルマ表の今の設定に合わせました", out)
+        self.assertEqual(load()["assets"], "no_official")
+        self.assertNotIn("settings", load()["events"][-1])
 
     def test_image_review_does_not_ask_for_logos_on_a_floor_that_does_not_use_official_assets(self):
         for assets, wanted, unwanted in (("no_official", "写真・ロゴがないことは差し戻しの理由にしない", "商品の写真かロゴが入っているか"),
@@ -3129,9 +3141,11 @@ class PoolTests(unittest.TestCase):
         return [line.split("：")[0].strip() for line in out.splitlines() if " start --jobs-dir " in line]
 
     def at_stage(self, jobs, floor, kw, stage):
-        run(["start", "--jobs-dir", jobs, "--floor", floor, "--keyword", kw, "--supervise", "off"])
-        d = next(p for p in Path(jobs).iterdir() if p.is_dir() and json.loads((p / "job.json").read_text(encoding="utf-8"))["keyword"] == kw)
-        job = json.loads((d / "job.json").read_text(encoding="utf-8"))
+        # 旧台帳には現行の着手上限を超えた作業票も存在する。新規の start と分けて再現する。
+        d = Path(jobs) / kw
+        d.mkdir()
+        job = dict(job_id=kw, keyword=kw, floor_id=floor, state="working", publish_mode="auto",
+                   created_at=aj.now(), updated_at=aj.now(), passes=[], events=[])
         job["stage"] = stage
         (d / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         return d
@@ -3203,11 +3217,12 @@ class PoolTests(unittest.TestCase):
         job["sides"] = {"shots": {"at": job["created_at"], "run_id": "cam-1", "files": []}}
         (d / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         self.assertEqual(self.starts(run(["today", "--jobs-dir", tmp.name])[1]), ["B"])
-        for kw in ("A2", "A3", "A4"):                        # 画像・下書き保存・公開の待ちがたまったら、新しい記事を始めない
+        for kw in ("A2", "A3", "A4"):                        # 画像・下書き保存・公開がたまったサイトだけ、新しい記事を始めない
             self.at_stage(tmp.name, "A", kw, "publish")
         out = run(["today", "--jobs-dir", tmp.name])[1]
-        self.assertEqual(self.starts(out), [])
-        self.assertIn("2. 画像・下書き保存・公開の待ちが3件たまっています。新しい記事は始めず、先にその仕事（［枠なし］）を進めます", out)
+        self.assertEqual(self.starts(out), ["B"])
+        self.assertIn("サイト別の新規着手上限", out)
+        self.assertIn("A 4/2", out)
 
     def test_articles_nearer_the_end_are_listed_first(self):
         tmp = tempfile.TemporaryDirectory()
@@ -3310,7 +3325,7 @@ class PoolTests(unittest.TestCase):
         self.assertIn("受け取りから0分（目安60分）", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
         backdate(j.dir, 70)
         out = run(["status", "--open", "--jobs-dir", j.tmp.name])[1]
-        self.assertIn("受け取りから70分。目安の60分を超えています：実行がまだ動いているかを確かめ、止まっていれば新しい担当を立てて、同じコマンドから続ける", out)
+        self.assertIn("受け取りから70分。目安の60分を超えています：実行がまだ動いているかを確かめ、停止と保存物・投稿の状態を確認できた場合だけ、前担当を指定して引き継ぐ", out)
 
     def test_pictures_and_wordpress_are_done_in_new_chats_outside_the_slots(self):
         j = Job(self, supervise="on")
@@ -3465,14 +3480,14 @@ class OwnerFeedbackTests(unittest.TestCase):
         out = run(["today", "--jobs-dir", j.tmp.name])[1]
         self.assertIn("本人待ちの保留：1件", out)
         self.assertNotIn("決まりで答えが出ています", out)
-        # 3.6.0までに本人待ちにしてあった分は、today が「待たずに再開する」と出す
+        # 既存の本人待ちを理由の文字列だけで解除しない
         job = j.job
         job["hold_reason"] = "使える公式素材の指定か、記事ごとのオリジナル図解の許可が必要"
         (j.dir / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         out = run(["today", "--jobs-dir", j.tmp.name])[1]
-        self.assertIn("保留のうち1件は、決まりで答えが出ています。本人の返事も、次の見直しも待たずに、いま resume して進めます", out)
-        self.assertIn(f"resume --job {j.dir}", out)
-        self.assertNotIn("本人待ちの保留：1件", out)
+        self.assertNotIn("いま resume して進めます", out)
+        self.assertNotIn(f"resume --job {j.dir}", out)
+        self.assertIn("本人待ちの保留：1件", out)
 
     def test_pictures_that_cannot_match_the_official_material_switch_to_a_plain_form_and_go_on(self):
         j = Job(self, supervise="on")
