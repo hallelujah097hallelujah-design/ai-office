@@ -58,6 +58,10 @@ class JobRecoveryTests(unittest.TestCase):
         j["events"][-1]["at"]=(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()
         with self.assertRaises(SystemExit):
             aj.handover_review(j,self.d,"new-review","other","old-review")
+        aj.write_json(self.d/"job.json", j)
+        with self.assertRaises(SystemExit):
+            self.invoke("next", *self.arg, "--run-id", "new-review", "--takeover-from", "old-review")
+        self.assertEqual(aj.current_take(self.job(),"supervisor")["run_id"],"old-review")
         aj.handover_review(j,self.d,"new-review","worker","old-review")
         self.assertEqual(aj.current_take(self.job(),"supervisor")["run_id"],"new-review")
         self.assertEqual(aj.current_take(self.job())["run_id"],"worker")

@@ -119,3 +119,14 @@ test('overlap and failure after reserving a wake cannot double-dispatch',()=>{
   f.locked=false;f.fail=true;assert.throws(g.officeTick);
   f.fail=false;g.officeTick();assert.equal(f.sent.length,1);assert.equal(f.sent[0].to,dot);
 });
+
+test('closing a verified failed trial preserves history and only a manual trial can send again',()=>{
+  const f=build(),g=f.api;
+  f.setup();g.testResume();const old=f.history[0][2];
+  f.prompt=old;assert.throws(g.closeTest);
+  f.history[0][5]='検証中';assert.throws(g.closeTest);
+  f.history[0][5]='保留';g.closeTest();assert.equal(f.sent.length,1);
+  assert.equal(f.history[0][5],'保留');assert.equal(f.history[1][1],'試験終了');
+  f.prompt=site+' '+job;g.testResume();assert.notEqual(f.history[2][2],old);
+  assert.equal(f.sent.length,2);assert.throws(g.startMonitor);
+});

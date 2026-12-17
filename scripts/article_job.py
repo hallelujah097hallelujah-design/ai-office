@@ -4136,6 +4136,8 @@ def cmd_next(a):
                 if folder != d and other["floor_id"] == job["floor_id"] and other["stage"] in ("draft", "publish") and current_take(other):
                     sys.exit(f"同じサイトのWordPress作業が進行中です。先に {folder.name} を確認してください")
         previous = getattr(a, "takeover_from", "").strip()
+        if role and (previous or (current_take(job) or {}).get("run_id") == run):
+            sys.exit("制作担当と別の実行で確認してください。確認担当の交代は submit --worker-id <制作担当ID> --takeover-from <旧確認担当ID> を使います")
         if check_take(job, run, role, previous):
             log(job, "take", job["stage"], run_id=run, role=role, replaces=previous, model=text_of(getattr(a, "model", ""))[:60])
             job["updated_at"] = now()
