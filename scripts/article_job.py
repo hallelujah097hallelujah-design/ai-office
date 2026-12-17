@@ -62,7 +62,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-17b"
+BUILD = "2026-12-17c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -952,6 +952,9 @@ BACK_KINDS = ("inspect_return", "self_return")
 HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
 # 決まりで答えが出ていること。本人に聞かずに進める
 SETTLED = re.compile(r"公式素材|素材の(?:指定|許可|判断|可否)|(?:図解|イラスト).{0,10}(?:許可|判断|可否|指定)|オリジナル(?:の)?図解|ロゴ.{0,10}(?:許可|指定|判断)|(?:縦|横)(?:長|画像).{0,14}(?:作り直|判断|許可)")
+SETTLED_IMAGE = re.compile(r"公式素材|公式(?:の)?(?:画像|撮影|写真)|真正素材|素材|ロゴ|パッケージ|商品写真|見本|候補|再生成|各\s*\d+\s*回|一致")
+IMAGE_NOTE = ("画像の工程は、素材が合わないことを理由に保留にしません。ロゴ・商品・画面の文字が公式と違う画像は、作り直しを1回までにし、それでも違えば、その画像だけ"
+              "公式の写真・ロゴを入れない形（正式名称を大きな文字で入れた、写真背景か図解）に切り替えて、images.json のその画像に plain と理由を書いて進めます。")
 SETTLED_NOTE = ("公式素材の使用は、本人が許可済みです。手に入らない素材や、公式と同じに出せないロゴは、本人に聞かずに、正式名称を文字で入れたオリジナルの画像（図解・写真）で進めます。"
                 "画像の寸法は、フロアの設定（標準はアイキャッチも本文も1200×630）どおりに作り直します。")
 DROP_KINDS = {"duplicate": "同じ検索意図の記事がある", "evidence": "根拠が足りない", "other": "そのほか"}
@@ -2307,7 +2310,10 @@ def check_research(job, d, run_id=None):
     if len(comp_ok) != len(comp):
         errors.append("competitors_read は、本文を読んだ記事だけを書いてください（url、chars＝読めた本文の文字数、points＝扱っている論点）")
     need = MIN["competitors"][kind]
-    if len(comp_ok) < need:
+    if not comp_ok and len(serp_urls) >= 5:
+        errors.append(f"検索結果を{len(serp_urls)}件記録しているのに、本文まで読んだ競合記事が0本です。目標に届かないときでも、検索結果の記事を少なくとも3本は開いて、本文を読んでください"
+                      "（上位記事にない情報を見つけるには、上位記事を読むことが要ります）")
+    elif len(comp_ok) < need:
         if shortfall_ok(r.get("competitors_shortfall"), not comp_ok):
             flags.append(f"競合本文 {len(comp_ok)}本（目標{need}本）")
         else:
@@ -2346,6 +2352,10 @@ def check_research(job, d, run_id=None):
             hint = "transcript（文字起こしを読んだ）か comments（読んだコメント数）" if key == "youtube" else "question（質問を読んだ）と answers（読んだ回答数）"
             errors.append(f"{key}.deep は、実際に深く読んだものだけを書いてください（url、{hint}、findings＝分かったこと。なければ空の一覧）")
         counts[key] = (len(listed), len(deep))
+        floor_deep = min(3, len(listed))
+        if len(deep) < floor_deep:
+            errors.append(f"{label}：一覧が{len(listed)}件あるのに、深く読んだものが{len(deep)}件です。目標に届かないときでも、一覧にあるものは少なくとも{floor_deep}件、中身を開いて読んでください"
+                          "（読んでも記事に使える内容がなければ、findings を空にして記録します）")
         if len(listed) < MIN["listed"] or len(deep) < MIN["deep"]:
             gap = search_gap(sec.get("shortfall"), names, len(listed), label) if len(listed) < MIN["listed"] else None
             if shortfall_ok(sec.get("shortfall"), not listed) and not gap:
@@ -2678,6 +2688,10 @@ def check_images(job, d, run_id=None):
     if long_prompts:
         flags.append(f"画像生成の指示が400字を超える画像が{len(long_prompts)}枚（指示は短いほうが、きれいに出る）")
     passed_in = lambda item: [text_of(x) for x in item.get("inputs", [])] if isinstance(item, dict) and isinstance(item.get("inputs"), list) else []
+    plain = lambda item: isinstance(item, dict) and len(text_of(item.get("plain"))) >= 10   # 公式の写真・ロゴ・画面を外した形に切り替えた画像（理由つき）
+    switched = [f"本文の画像{i}" for i, b in enumerate(body, 1) if plain(b)] + (["アイキャッチ"] if plain(data.get("hero")) else [])
+    if switched:
+        flags.append(f"公式の写真・ロゴを外した形に切り替えた画像が{len(switched)}枚（{'、'.join(switched[:4])}）")
     shots = in_body = 0
     shot_files = []
     for shot in rows(data.get("screenshots")):
@@ -2696,11 +2710,11 @@ def check_images(job, d, run_id=None):
             files.append(rel)
             shot_files.append(rel)
             owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
-            if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner):
+            if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and not plain(owner):
                 errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
                               "スクリーンショットは、あとから貼り重ねず、素材として画像生成に渡して、1枚の画像の中に作らせてください")
     hero = data.get("hero") if isinstance(data.get("hero"), dict) else {}
-    if shot_files and text_of(hero.get("made")) == "ai_one_shot" and not any(x in shot_files for x in passed_in(hero)):
+    if shot_files and text_of(hero.get("made")) == "ai_one_shot" and not any(x in shot_files for x in passed_in(hero)) and not plain(hero):
         errors.append("アイキャッチの inputs に、公式ページのスクリーンショットがありません。アイキャッチは、写真の背景に公式の画面を大きく見せる型を、スクリーンショットを素材に渡して、AIに1枚で作らせてください")
     short = data.get("screenshot_shortfall")
     fin_html = fin.read_text(encoding="utf-8", errors="replace") if fin.is_file() else ""
@@ -3033,12 +3047,15 @@ def review_plan(job, d, stage, basis):
                                            "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
                      {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。" + ("正式名称が入り、何の商品の話かがひと目で分かるか" if no_official else "商品の写真かロゴが入っているか"), "answer": None, "note": ""},
                      {"id": "one_shot", "q": "画像を開いて確かめる。AIが1枚まるごと生成した画像か。背景の絵の上に、文字の箱・スクリーンショット・ロゴをあとから貼り重ねた画像（文字や素材だけが四角く切り貼りされ、背景の絵が箱で隠れている）は差し戻す。"
-                                             "スクリーンショットを素材に渡した画像では、画面の中の文字・数字・条件が、元の画面と違う内容に変わっていないかを見比べる（変わっていたら作り直す）", "answer": None, "note": ""},
+                                             "スクリーンショットを素材に渡した画像では、画面の中の文字・数字・条件が、元の画面と違う内容に変わっていないかを見比べる（変わっていたら作り直す）。"
+                                             "アニメ・ゲームのキャラクターや実在の人物を、AIが描いた画像は差し戻す（キャラクターは、公式ページのスクリーンショットをそのまま本文に載せて見せる）", "answer": None, "note": ""},
                      {"id": "big", "q": "アイキャッチと本文の画像で、読者が一番知りたい情報（答え・押す場所）が、スマホの画面で、目が悪い人でも読める大きさで一番大きく入っているか。公式画面のスクリーンショットを小さく貼っていないか（画像の半分以上の大きさで見せる）", "answer": None, "note": ""},
                      {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか", "answer": None, "note": ""},
                      {"id": "logo", "q": ("アイキャッチと本文のすべての画像に、正式名称が入っているか。このサイトは公式の商品写真・ロゴを使わない設定なので、写真・ロゴがないことは差し戻しの理由にしない。文字だけで、何の商品か分からない画像が1枚でもあれば差し戻す"
                                           if no_official else "アイキャッチと本文のすべての画像に、商品の写真かロゴと正式名称が入っているか。文字とアイコンだけの画像が1枚でもあれば差し戻す。"
-                                          "ロゴは、素材として渡した公式のロゴと見比べる。形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば、作り直す"), "answer": None, "note": ""}]
+                                          "ロゴは、素材として渡した公式のロゴと見比べる。形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば、作り直す。"
+                                          "作り直しは1枚につき1回まで。2回目も公式と同じに出なければ、その画像は写真・ロゴを外した形に切り替えさせる（images.json のその画像に plain と理由。保留にしない）。"
+                                          "plain が書いてある画像は、写真・ロゴがないことを差し戻しの理由にせず、正式名称が大きな文字で入り、崩れたロゴや別物の商品が描かれていないことを確かめる"), "answer": None, "note": ""}]
     return items, questions
 
 
@@ -3338,7 +3355,8 @@ def brief(job, d):
                      "\n  新規チャットを使えない環境では、空いた枠のサブエージェントに、作業票の場所と実行IDを渡して任せる。")
         elif stage == "draft":
             head += ("作業票の場所を渡し、下の指示のとおりに保存させる。同じサイトでは1件ずつ行う（同じ投稿を2人が同時に触らない）。"
-                     "\n  新規チャットを使えない環境では、接続を持つ1人（空いた枠のサブエージェントか、運営Dot本体）が行う。")
+                     "\n  下書き保存は、画像ファイルを渡せる実行で行う。新規チャットに画像を渡せない・接続を使えないときは、待たずに、接続を持つ1人（運営Dot本体か、空いた枠のサブエージェント）がすぐ行う。"
+                     "「画像つきで入稿できる接続を待つ」という理由で止めない。")
         else:
             head += "作業票の場所と実行IDを渡し、担当自身に next を実行させる（指示を要約したり言い換えたりして渡さない）。運営Dot本体は、資料や本文を読まない・成果物を作らない。"
         head += "\n\n―― 担当への指示（ここから）――"
@@ -3591,6 +3609,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += f"""
 
 画像の作り方
+  ・できた画像で、ロゴ・商品・画面の文字が公式と違っていたら、その画像の作り直しは1回まで。2回目も違えば、その画像だけ、公式の写真・ロゴ・画面を入れない形
+    （正式名称を大きな文字で入れた、写真背景か図解）に切り替え、images.json のその画像に "plain": "<切り替えた理由>" を書いて進む。素材が合わないことを理由に、画像の工程を保留にしない。
+  ・アニメ・ゲームのキャラクターや実在の人物は、AIに描かせない（素材に渡しても、別の絵に変わるため）。キャラクターが関わる記事は、公式ページのスクリーンショットを本文にそのまま載せ、
+    生成する画像にはキャラクターを入れない（正式名称の文字と、場所・商品・手順の図で伝える。その画像にも plain と理由を書く）。
   ・撮る係が撮ったスクリーンショット（shots.json と images/shot-*.png）があれば、それを使う。足りない画面だけ、追加で撮る。
   ・なければ、公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
@@ -3662,7 +3684,7 @@ def task_of(job, d, me):
             "write": f"書く係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
             "finish": f"書く係が実行する（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係。受け取りの記録になる）：{take('担当')}",
             "images": f"画像の係＝運営Dot本体が、新規チャットで生成する（受け取りの記録になる）：{take('運営Dot本体')}",
-            "draft": f"WordPressの係＝新規チャットで下書き保存する（同じサイトでは1件ずつ。受け取りの記録になる）：{take('担当')}",
+            "draft": f"WordPressの係＝新規チャットで下書き保存する（同じサイトでは1件ずつ。新規チャットに画像を渡せないときは、待たずに運営Dot本体が行う。受け取りの記録になる）：{take('担当')}",
             "inspect": f"確かめる係（検品。担当とも上司とも別の、新しいサブエージェント）が実行する（受け取りの記録になる）：{take('検品担当')}",
             "publish": f"WordPressの係＝新規チャットで公開する（1記事ずつ）：{me} next --job {d} --run-id <実行ID>"}[stage]
     return {"kind": stage, "slot": stage in SLOT_STAGES, "line": line}
@@ -4003,6 +4025,8 @@ def cmd_hold(a):
         sys.exit("--reason に、保留にする理由と次に確かめることを書いてください")
     if a.kind == "owner" and SETTLED.search(a.reason):
         sys.exit("この理由では、本人待ちにできません（決まりで答えが出ています）。" + SETTLED_NOTE + "保留にせず、そのまま進めてください")
+    if job["stage"] == "images" and SETTLED_IMAGE.search(a.reason) and not re.search(r"保存でき|受け取れ|上限|使えな|エラー|落ち", a.reason):
+        sys.exit("この理由では、保留にできません。" + IMAGE_NOTE + "画像の道具そのものが使えない・ファイルを保存できないときだけ、その事実を理由に書いて保留にします")
     job.update(state="held", hold_kind=a.kind, hold_reason=a.reason.strip(), held_at=now(), updated_at=now())
     job.pop("drop_kind", None)
     log(job, "hold", reasons=[a.reason.strip()], hold_kind=a.kind)
@@ -4395,12 +4419,16 @@ def cmd_today(a):
             print(f"  {d}｜{j['keyword']}｜工程{STAGES.index(j['stage']) + 1}/7｜保留から{days}日｜{text_of(j.get('hold_reason'))[:70]}")
         if len(review) > 8:
             print(f"  ほか{len(review) - 8}件（status --open で全件）")
-    settled = [(j, d) for j, d in held if j.get("hold_kind") == "owner" and SETTLED.search(text_of(j.get("hold_reason")))]
+    def is_settled(j):
+        why = text_of(j.get("hold_reason"))
+        return bool((j.get("hold_kind") == "owner" and SETTLED.search(why))
+                    or (j["stage"] == "images" and SETTLED_IMAGE.search(why) and not re.search(r"保存でき|受け取れ|上限|使えな|エラー|落ち", why)))
+    settled = [(j, d) for j, d in held if is_settled(j)]
     if settled:
-        print(f"\n本人待ちのうち{len(settled)}件は、決まりで答えが出ています。本人の返事を待たずに、resume して進めます。\n  " + SETTLED_NOTE)
-        for j, d in settled[:10]:
-            print(f"  {j['floor_id']}｜{j['keyword']}｜{text_of(j.get('hold_reason'))[:50]}\n    → {me} resume --job {d}")
-    owner = [j for j, _ in held if j.get("hold_kind") == "owner" and not SETTLED.search(text_of(j.get("hold_reason")))]
+        print(f"\n保留のうち{len(settled)}件は、決まりで答えが出ています。本人の返事も、次の見直しも待たずに、いま resume して進めます（もう一度、同じ理由で保留にしない）。\n  " + SETTLED_NOTE + "\n  " + IMAGE_NOTE)
+        for j, d in settled[:14]:
+            print(f"  {j['floor_id']}｜{j['keyword']}｜{LABELS[j['stage']]}｜{text_of(j.get('hold_reason'))[:44]}\n    → {me} resume --job {d}")
+    owner = [j for j, _ in held if j.get("hold_kind") == "owner" and not is_settled(j)]
     if owner:
         print(f"\n本人待ちの保留：{len(owner)}件（1日のまとめに、まとめて1回だけ載せる。返事を待つあいだも、ほかの記事を進める）")
     memo, suspect = json_file(base / "reconcile.json", {}), {}

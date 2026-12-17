@@ -3470,7 +3470,77 @@ class OwnerFeedbackTests(unittest.TestCase):
         job["hold_reason"] = "使える公式素材の指定か、記事ごとのオリジナル図解の許可が必要"
         (j.dir / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         out = run(["today", "--jobs-dir", j.tmp.name])[1]
-        self.assertIn("本人待ちのうち1件は、決まりで答えが出ています。本人の返事を待たずに、resume して進めます", out)
+        self.assertIn("保留のうち1件は、決まりで答えが出ています。本人の返事も、次の見直しも待たずに、いま resume して進めます", out)
         self.assertIn(f"resume --job {j.dir}", out)
         self.assertNotIn("本人待ちの保留：1件", out)
+
+    def test_pictures_that_cannot_match_the_official_material_switch_to_a_plain_form_and_go_on(self):
+        j = Job(self, supervise="on")
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for word in ("その画像の作り直しは1回まで。2回目も違えば、その画像だけ、公式の写真・ロゴ・画面を入れない形", '"plain": "<切り替えた理由>"', "素材が合わないことを理由に、画像の工程を保留にしない",
+                     "アニメ・ゲームのキャラクターや実在の人物は、AIに描かせない", "公式ページのスクリーンショットを本文にそのまま載せ"):
+            self.assertIn(word, brief)
+        # 素材が合わないことを理由にした保留は、種類を問わず受け付けない。道具が使えないときは保留にできる
+        for reason in ("公式素材を実参照した6点で各2回生成したが、独自の表示が公式と一致しない", "新規チャットで見本2点・元フルショットを添付し各2回、計10候補。公式のロゴが再現できない"):
+            with self.assertRaises(SystemExit) as stop:
+                run(["hold", "--job", str(j.dir), "--reason", reason])
+            self.assertIn("この理由では、保留にできません。画像の工程は、素材が合わないことを理由に保留にしません", str(stop.exception))
+        # アイキャッチにスクリーンショットを渡さない形は、理由（plain）があれば通る
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        data["hero"]["inputs"] = []
+        j.put("images.json", data)
+        code, out = j.submit("maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("アイキャッチの inputs に、公式ページのスクリーンショットがありません", out)
+        data["hero"]["plain"] = "2回生成しても、公式の画面の文字が別の内容に変わったため"
+        data["body"][0]["plain"] = "2回生成しても、公式のロゴが崩れたため"
+        j.put("images.json", data)
+        code, out = j.submit("maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
+        logo = next(q["q"] for q in rev["questions"] if q["id"] == "logo")
+        self.assertIn("作り直しは1枚につき1回まで。2回目も公式と同じに出なければ、その画像は写真・ロゴを外した形に切り替えさせる", logo)
+        self.assertIn("plain が書いてある画像は、写真・ロゴがないことを差し戻しの理由にせず", logo)
+        self.assertIn("キャラクターや実在の人物を、AIが描いた画像は差し戻す", next(q["q"] for q in rev["questions"] if q["id"] == "one_shot"))
+        self.assertEqual(run(["hold", "--job", str(j.dir), "--reason", "画像生成の道具がエラーで、ファイルを保存できない。別の方法も試した"])[0], 0)
+        # 3.6.0までに画像の工程で保留にしてあった分は、today が「いま再開する」と出す
+        job = j.job
+        job["hold_reason"] = "公式素材を実参照した6点で各2回生成、独自の表示が一致しない"
+        (j.dir / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "1", "--add", "K2"])
+        out = run(["today", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("保留のうち1件は、決まりで答えが出ています", out)
+        self.assertIn("その画像だけ公式の写真・ロゴを入れない形", out)
+        self.assertIn(f"resume --job {j.dir}", out)
+
+    def test_the_draft_is_saved_by_whoever_can_carry_the_pictures_without_waiting(self):
+        j = Job(self, supervise="on")
+        j.through("draft")
+        out = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("下書き保存は、画像ファイルを渡せる実行で行う。新規チャットに画像を渡せない・接続を使えないときは、待たずに", out)
+        self.assertIn("「画像つきで入稿できる接続を待つ」という理由で止めない", out)
+        self.assertIn("新規チャットに画像を渡せないときは、待たずに運営Dot本体が行う", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+
+    def test_listed_voices_and_search_results_must_actually_be_opened_even_when_the_target_is_missed(self):
+        j = Job(self)
+        j.do_research()
+        data = research(youtube=8, chiebukuro=42)
+        data["youtube"]["deep"] = []
+        data["youtube"]["shortfall"] = {"reason": "商品名の動画が少なく、関係する動画が8本しかなかった", "tried": ["商品名で検索", "商品名＋解約で検索"],
+                                        "searches": [{"query": "ケノン", "found": 8}, {"query": "ケノン 口コミ", "found": 5}, {"query": "ケノン レビュー", "found": 3}]}
+        j.put("research.json", data)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("一覧が8件あるのに、深く読んだものが0件です。目標に届かないときでも、一覧にあるものは少なくとも3件、中身を開いて読んでください", out)
+        data = research()
+        data["competitors_read"] = []
+        data["competitors_shortfall"] = {"reason": "競合記事を開く時間がなかった", "tried": ["検索結果を確認", "タイトルを確認"]}
+        j.put("research.json", data)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("検索結果を10件記録しているのに、本文まで読んだ競合記事が0本です", out)
+        j.do_research()
+        self.assertEqual(j.submit()[0], 0)
 
