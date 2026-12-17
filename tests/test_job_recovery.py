@@ -47,6 +47,23 @@ class JobRecoveryTests(unittest.TestCase):
             self.assertNotIn(b"Traceback", err)
         return [p.returncode for p in procs]
 
+    def test_confirmed_reviewer_takeover_keeps_worker_and_fences_old_review(self):
+        j = self.job()
+        j["supervision"]="on"
+        aj.log(j, "take", run_id="worker")
+        aj.log(j, "review_wait", run_id="worker")
+        aj.log(j, "take", run_id="old-review", role="supervisor")
+        with self.assertRaises(SystemExit):
+            aj.handover_review(j,self.d,"new-review","worker","old-review")
+        j["events"][-1]["at"]=(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()
+        with self.assertRaises(SystemExit):
+            aj.handover_review(j,self.d,"new-review","other","old-review")
+        aj.handover_review(j,self.d,"new-review","worker","old-review")
+        self.assertEqual(aj.current_take(self.job(),"supervisor")["run_id"],"new-review")
+        self.assertEqual(aj.current_take(self.job())["run_id"],"worker")
+        with self.assertRaises(SystemExit):
+            aj.check_submitter(self.job(),"old-review","worker")
+
     def test_at_most_one_claim_per_stage_across_processes(self):
         commands = [["next", *self.arg, "--run-id", f"run{n}"] for n in range(6)]
         codes = self.parallel(commands)

@@ -3933,7 +3933,7 @@ def research_line(job):
 
 
 HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自身が next を --run-id つきで実行する（＝受け取った）。保存ファイルが動けば「作業中」、submit で提出になる。"
-                "\n渡したつもりで届いていないときも、受け取り済みは再配布しない。時間超過、前担当の停止と保存物・投稿の状態をすべて確認した場合だけ next または shots に --takeover-from <前担当の実行ID> を付けて引き継ぐ。")
+                "\n渡したつもりで届いていないときも、受け取り済みは再配布しない。時間超過、前担当の停止と保存物・投稿の状態をすべて確認した場合だけ next・shots・確認担当の submit に --takeover-from <前担当の実行ID> を付けて引き継ぐ。")
 
 
 def task_of(job, d, me):
@@ -4149,6 +4149,25 @@ def cmd_next(a):
     return 0
 
 
+def handover_review(job, d, run, worker, previous):
+    """確認中の工程でのみ、前確認者の停止を確認後に担当交代する。"""
+    stage = job["stage"]
+    maker = current_take(job)
+    if (not worker or not maker or maker["run_id"] != worker or worker in (run,previous)
+            or run == previous or not supervised(job) or stage not in SUPERVISED
+            or operation_blocked(d.parent, job["floor_id"], job.get("site_url"), "review")):
+        sys.exit("確認の引き継ぎには別の実行IDと元の制作担当の記録が必要です")
+    if not check_take(job, run, "supervisor", previous):
+        sys.exit("確認担当は交代済みです。再度引き継がず現在の記録を確認してください")
+    # 前任の回答を通さない。調査・本文・画像・既存の確認履歴は保持する。
+    f = d / "reviews" / f"{stage}.json"
+    if f.exists():
+        f.rename(f.with_name(f"{stage}-handover-{os.urandom(8).hex()}.json"))
+    log(job, "take", stage, run_id=run, role="supervisor", replaces=previous)
+    job["updated_at"] = now()
+    write_json(d / "job.json", job)
+
+
 def cmd_submit(a):
     code = submit(a)
     print("\n" + write_board(Path(a.job).expanduser().resolve().parent))
@@ -4172,6 +4191,9 @@ def submit(a):
     if not run_id:
         sys.exit("--run-id に、この実行を区別できるIDを指定してください")
     stage = job["stage"]
+    previous = getattr(a, "takeover_from", "").strip()
+    if previous:
+        handover_review(job, d, run_id, a.worker_id.strip(), previous)
     check_submitter(job, run_id, a.worker_id.strip())
     note_begin(job, d)
     job["attempts"][stage] += 1
@@ -5095,6 +5117,7 @@ def main(argv=None):
     s.add_argument("--run-id", required=True)
     s.add_argument("--agent-id", default="")
     s.add_argument("--worker-id", default="", help="成果物を作った担当の実行ID（上司が submit するときに付ける）")
+    s.add_argument("--takeover-from", default="", help="停止確認済みの旧確認担当の実行ID。--worker-id と併用")
     s.set_defaults(fn=cmd_submit)
     s = sub.add_parser("status")
     s.add_argument("--job")
