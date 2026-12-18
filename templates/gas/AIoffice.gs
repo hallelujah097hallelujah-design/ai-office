@@ -91,18 +91,19 @@ function keywords_(ctx,sites) {
   const tab=table_(ctx,'キーワード'), count=tab.getLastRow()-1, queue=Object.create(null);
   if (!count) return queue;
   const range=tab.getRange(2,1,count,6), rows=range.getValues(), formulas=range.getFormulas(), seen=new Set();
-  for (const r of rows) if (r[4] && (r[5] || ['取込済','保留'].includes(r[3]))) seen.add(r[4]);
+  // 受付ID付きの「重複」は台帳で判定済み。チェックの変更や別行への再入力でも再受付しない。
+  for (const r of rows) if (r[4] && (r[5] || ['取込済','保留','重複'].includes(r[3]))) seen.add(r[4]);
   // 新規入力より先に、これまで受け付けた行を確保する。
   const order=rows.map((r,i)=>i).sort((a,b)=>Number(rows[b][3]==='受付済')-Number(rows[a][3]==='受付済'));
   for (const i of order) {
     const [site,word,ok,state,old,job]=rows[i];
-    if (job || !['','受付済','取消','重複','入力確認'].includes(state)) continue;
+    if (job || (state==='重複' && old) || !['','受付済','取消','重複','入力確認'].includes(state)) continue;
     if (ok!==true && !state && !old) continue;
     const key=sites.includes(site) && kwId_(site,word);
     let next, id=old;
     if (ok!==true) next='取消';
     else if (!key || formulas[i].some(Boolean) || (old && old!==key)) next='入力確認';
-    else if (seen.has(key)) next='重複';
+    else if (seen.has(key)) { next='重複'; id=''; } // シート内の重複には受付IDを付けない。
     else {
       next='受付済'; id=key; seen.add(key);
       if (!queue[site]) queue[site]=key;
