@@ -130,3 +130,70 @@ test('closing a verified failed trial preserves history and only a manual trial 
   f.prompt=site+' '+job;g.testResume();assert.notEqual(f.history[2][2],old);
   assert.equal(f.sent.length,2);assert.throws(g.startMonitor);
 });
+
+test('bridge duplicate with receipt and no job stays terminal across checkbox edits and another entry',()=>{
+  const f=build(),g=f.api,site=f.status[0][0];
+  const first=[site,'ＡＢ　Ｃ',true];
+  f.queue.push(first);
+  g.checkKeywords();
+  const receipt=first[4];
+  assert.match(receipt,/^kw-[0-9a-f]{24}$/);
+  first[3]='重複';first[5]=''; // Matching candidate in the ledger has no job yet.
+  for(const checked of [true,false,true]){
+    first[2]=checked;g.checkKeywords();
+    assert.equal(first[3],'重複');
+    assert.equal(first[4],receipt);
+    assert.equal(first[5],'');
+  }
+  const again=[site,'abc',true];
+  f.queue.unshift(again);
+  g.checkKeywords();g.checkKeywords();
+  assert.equal(again[3],'重複');
+  assert.equal(again[4]||'','');
+  assert.equal(first[4],receipt);
+  assert.equal(f.sent.length,0);
+});
+
+test('sheet-only duplicate without receipt can be accepted if the original was cancelled',()=>{
+  const f=build(),g=f.api,site=f.status[0][0];
+  const first=[site,'同一 語',true],other=[site,'同一語',true];
+  f.queue.push(first,other);g.checkKeywords();g.checkKeywords();
+  assert.equal(first[3],'受付済');
+  assert.equal(other[3],'重複');
+  assert.equal(other[4]||'','');
+  first[2]=false;g.checkKeywords();g.checkKeywords();
+  assert.equal(first[3],'取消');
+  assert.equal(other[3],'受付済');
+  assert.equal(other[4],first[4]);
+  assert.equal(f.sent.length,0);
+});
+
+test('copying a full accepted row does not retire the original receipt on the next scan',()=>{
+  const f=build(),g=f.api,site=f.status[0][0];
+  const first=[site,'コピー',true];
+  f.queue.push(first);g.checkKeywords();
+  const receipt=first[4],copy=first.slice();
+  f.queue.push(copy);
+  g.checkKeywords();g.checkKeywords();
+  assert.equal(first[3],'受付済');
+  assert.equal(first[4],receipt);
+  assert.equal(copy[3],'重複');
+  assert.equal(copy[4]||'','');
+  assert.equal(f.sent.length,0);
+});
+
+test('a ledger duplicate cannot trigger a wake, same word on a different site still can',()=>{
+  const f=build(),g=f.api;
+  f.status[0][1]='待機';f.status[0][4]=0;
+  f.status.push(['other','待機',iso(f.now-hours(2)),'p2',0,iso(f.now)]);
+  const first=[site,'同じ語',true];
+  f.queue.push(first);f.enable();g.officeTick();
+  first[3]='重複';first[5]='';
+  f.queue.push([site,'同じ 語',true],['other','同じ語',true]);
+  g.officeTick();
+  f.now+=hours(2);for(const r of f.status)r[5]=iso(f.now);
+  g.officeTick();g.officeTick();
+  assert.equal(f.sent.length,1);
+  assert.equal(f.history[2][3],'other');
+  assert.deepEqual(f.queue.map(r=>r[3]),['重複','重複','受付済']);
+});
