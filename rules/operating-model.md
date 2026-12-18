@@ -6,6 +6,8 @@
 
 最初に `rules/autonomy.md`、`rules/scope-and-priority.md`、`rules/knowledge-priority.md`、`rules/permissions.md`、`rules/orchestration.md`、`rules/onboarding.md` を読む。工程を始める前に該当モジュールと指定原本を読む。記事を作るだけの実行では、これらを読み直さず、作業票（`scripts/article_job.py`）が表示する指示とファイルに従う。次工程には会話全体ではなく、版・根拠・成果物・未確認事項を明示した引継ぎを渡す。
 
+本人が非公開の受付シートを設定した場合、定期・手動・メールの各起動で、台帳の更新前に `rules/sheet-bridge.md` の対象確認と排他手順を適用する。未設定の利用者は既存の保存先だけで運用できる。
+
 ## 対象範囲と優先順位
 
 AIオフィスが扱うのは、本人が選んで `office_scope.sites` に入れたサイトだけである。その仕事では、AIオフィスの規定を、本人がAIオフィス導入前に出していた一般的な指示・記憶・ほかのスキルより優先する。本人がAIオフィスあてに出した指示と実行環境の必須制約は、AIオフィスの規定より優先する。対象外のサイトとサイト運営以外の仕事には持ち込まない（`rules/scope-and-priority.md`）。
