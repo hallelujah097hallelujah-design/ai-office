@@ -50,6 +50,8 @@
 
 囲みボックスの中では装飾なしの `<!-- wp:list -->` / `<ul class="wp-block-list">` を使う。
 
+リストを線で囲うのは③仕上げで行う（ここでは囲まずに書く）。
+
 # 4. 情報の確認日（導入文の後に1回）
 
 ```html
@@ -60,11 +62,11 @@
 
 # 5. この記事でわかること（見出しタグは使わない）
 
-冒頭のボックスはこれ1つ。中身は「〜がわかる」ではなく結論そのものを書く（項目数は決めない）。③仕上げでも、別の結論ボックスを足さない。
+冒頭のボックスはこれ1つ。中身は「〜がわかる」ではなく結論そのものを書く（項目数は決めない）。中のリストも線で囲うので、ボックスに灰色の枠線を付けておく。③仕上げでも、別の結論ボックスを足さない。
 
 ```html
-<!-- wp:group {"style":{"border":{"radius":"8px"},"color":{"background":"var(--color_main_thin)"},"spacing":{"padding":{"top":"20px","bottom":"20px","left":"20px","right":"20px"}}},"layout":{"type":"constrained"}} -->
-<div class="wp-block-group has-background" style="border-radius:8px;background-color:var(--color_main_thin);padding-top:20px;padding-right:20px;padding-bottom:20px;padding-left:20px"><!-- wp:paragraph -->
+<!-- wp:group {"style":{"border":{"radius":"8px","width":"1px","color":"#cccccc"},"color":{"background":"var(--color_main_thin)"},"spacing":{"padding":{"top":"20px","bottom":"20px","left":"20px","right":"20px"}}},"layout":{"type":"constrained"}} -->
+<div class="wp-block-group has-border-color has-background" style="border-color:#cccccc;border-width:1px;border-radius:8px;background-color:var(--color_main_thin);padding-top:20px;padding-right:20px;padding-bottom:20px;padding-left:20px"><!-- wp:paragraph -->
 <p><strong>この記事でわかること</strong></p>
 <!-- /wp:paragraph -->
 

@@ -13,11 +13,13 @@ import json
 import re
 import sys
 
-# 答えを言わずに始まる導入文の型（共感・予告）
-PREFACE = re.compile(
+# 導入文の型。寄り添う一言（共感）は1文目に1回だけ置いてよい。予告は、答えを言わないので置かない
+EMPATHY = re.compile(
     r"(ではないでしょうか|と思っていませんか|気になりますよね|悩んでいませんか|迷っていませんか"
-    r"|という(方|人)も多い|方も多い(はず|でしょう|です)"
-    r"|この記事では|本記事では|今回は"
+    r"|という(方|人)も多い|方も多い(はず|でしょう|です))"
+)
+ANNOUNCE = re.compile(
+    r"(この記事では|本記事では|今回は"
     r"|について(詳しく)?(解説|紹介|説明)|を(詳しく)?(解説|紹介|説明)(します|していきます)"
     r"|をまとめました|ぜひ(参考|最後まで))"
 )
@@ -104,16 +106,27 @@ def main():
         lead = sentences("".join(intro_paras))[:3]
         s1 = lead[0] if lead else ""
         s2 = lead[1] if len(lead) > 1 else ""
-        if PREFACE.search(s1):
-            errors.append(f"導入文の1文目が共感・予告になっていて、答えを言っていません：「{s1[:40]}…」")
-        elif s2 and PREFACE.search(s2):
-            errors.append(f"導入文の2文目が共感・予告になっています。2文目には理由（数字つき）を書いてください：「{s2[:40]}…」")
-        head2 = s1 + s2
-        has_signal = bool(re.search(r"\d", head2) or SIGNAL.search(head2) or any(x in head2 for x in names))
-        if not has_signal:
-            errors.append("導入文の最初の2文に、答えの手がかり（商品名・店名・数字・「おすすめ」など）が1つもありません。1文目で答えを言い切ってください")
-        if names and not any(x in s1 for x in names):
-            warnings.append("導入文の1文目に正式名称が入っていません")
+
+        def answers(sentence):
+            return bool(re.search(r"\d", sentence) or SIGNAL.search(sentence) or any(x in sentence for x in names))
+
+        # 読者の悩みに寄り添う一言は、1文目に1回だけ置いてよい。そのすぐ後（2文目）で答えを言い切る
+        opens_with_empathy = bool(EMPATHY.search(s1)) and not ANNOUNCE.search(s1)
+        if ANNOUNCE.search(s1):
+            errors.append(f"導入文の1文目が予告になっていて、答えを言っていません：「{s1[:40]}…」")
+        elif opens_with_empathy:
+            if not s2 or EMPATHY.search(s2) or ANNOUNCE.search(s2):
+                errors.append(f"導入文が共感・予告だけで続いていて、答えを言っていません。寄り添う一言は1文までにし、2文目で答えを言い切ってください：「{(s2 or s1)[:40]}…」")
+            elif not answers(s2):
+                errors.append("寄り添う一言のすぐ後（2文目）に、答えの手がかり（商品名・店名・数字・「おすすめ」など）がありません。2文目で答えを言い切ってください")
+        else:
+            if s2 and (EMPATHY.search(s2) or ANNOUNCE.search(s2)):
+                errors.append(f"導入文の2文目が共感・予告になっています。2文目には理由（数字つき）を書いてください：「{s2[:40]}…」")
+            if not answers(s1 + s2):
+                errors.append("導入文の最初の2文に、答えの手がかり（商品名・店名・数字・「おすすめ」など）が1つもありません。1文目で答えを言い切ってください")
+        named_in = s1 + s2 if opens_with_empathy else s1
+        if names and not any(x in named_in for x in names):
+            warnings.append("導入文の答えの文に正式名称が入っていません")
     if not re.search(r"<p[^>]*>※[^<]*(時点)", html):
         errors.append("情報の確認日（※〜時点）の段落がありません")
 

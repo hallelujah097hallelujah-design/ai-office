@@ -505,10 +505,18 @@ class SourceRecordTests(unittest.TestCase):
                 self.assertNotEqual(record["original_sha256"], record["sha256"])
                 self.assertTrue(record["note"])
         modified = sorted(r["path"] for r in records if r["preservation"] == "modified")
-        self.assertEqual(modified, ["sources/article-skills/yamaken-seo-writing/SKILL.md",
+        self.assertEqual(modified, ["sources/article-skills/yamaken-seo-finish/SKILL.md",
+                                    "sources/article-skills/yamaken-seo-finish/references/decoration_rules.md",
+                                    "sources/article-skills/yamaken-seo-finish/references/image_requests.md",
+                                    "sources/article-skills/yamaken-seo-finish/references/parts.md",
+                                    "sources/article-skills/yamaken-seo-finish/references/preview_check.md",
+                                    "sources/article-skills/yamaken-seo-writing/SKILL.md",
                                     "sources/article-skills/yamaken-seo-writing/references/check_delivery.md",
+                                    "sources/article-skills/yamaken-seo-writing/references/review_articles.md",
                                     "sources/article-skills/yamaken-seo-writing/references/structure.md",
+                                    "sources/article-skills/yamaken-seo-writing/references/swell_html.md",
                                     "sources/article-skills/yamaken-seo-writing/references/writing.md",
+                                    "sources/article-skills/yamaken-seo-writing/scripts/check_article.py",
                                     "sources/site-structure/site-structure-manual.md"])
 
     def test_distributed_material_names_no_private_person_or_client_site(self):

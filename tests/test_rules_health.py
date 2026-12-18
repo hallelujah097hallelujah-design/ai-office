@@ -96,6 +96,46 @@ class RulesHealthTests(unittest.TestCase):
         twice = sorted(s[:60] for s, n in seen.items() if n > 1)
         self.assertEqual(twice, [], "同じ文が、別々の決まりに書かれています。片方を直すと食い違います。1か所に寄せて、もう片方は案内だけにしてください")
 
+    def test_decoration_samples_in_the_sources_pass_the_job_check(self):
+        """原本にある装飾の見本を、そのまま使っても作業票の装飾検査に落ちない。
+
+        見本と検査が食い違うと、担当は見本どおりに作って不合格になり、エラー文から正しい形を当てることになる。
+        """
+        heading = ('<!-- wp:heading -->\n<h2 class="wp-block-heading">見出し</h2>\n<!-- /wp:heading -->\n<!-- wp:paragraph -->\n<p>本文です。<strong>太字</strong></p>\n<!-- /wp:paragraph -->\n'
+                   '<!-- wp:group -->\n<div class="wp-block-group has-border-color" style="border-color:#cccccc;border-width:1px"><!-- wp:paragraph -->\n<p>囲み</p>\n<!-- /wp:paragraph --></div>\n<!-- /wp:group -->\n')
+        finish = "sources/article-skills/yamaken-seo-finish/references/parts.md"
+        intro_box = re.search(r"# 5\. この記事でわかること.*?```html\n(.*?)```", text("sources/article-skills/yamaken-seo-writing/references/swell_html.md"), flags=re.S).group(1)
+        samples = [(finish, block) for block in re.findall(r"```html\n(.*?)```", text(finish), flags=re.S)] + [("swell_html.md の「この記事でわかること」", intro_box)]
+        self.assertGreaterEqual(len(samples), 9)
+        failed = []
+        for where, block in samples:
+            html = block if "<!-- wp:" in block else f"<!-- wp:paragraph -->\n<p>{block}</p>\n<!-- /wp:paragraph -->\n"
+            failed += [f"{where}：{error[:60]}" for error in aj.decor_check({"site_url": "https://example.com"}, heading + html)]
+        self.assertEqual(failed, [], "原本の見本が、作業票の装飾検査に落ちます。見本か検査のどちらかを直してください")
+
+    def test_intro_check_accepts_one_line_of_empathy_then_the_answer(self):
+        """導入文は「寄り添う一言（1文まで）→ 答え」で書く決まり。原本の検品スクリプトが、その形をエラーにしない。予告と、共感だけの続きはエラーのまま。"""
+        import json
+        import subprocess
+        import tempfile
+        script = ROOT / "sources/article-skills/yamaken-seo-writing/scripts/check_article.py"
+
+        def intro_errors(lead):
+            html = (f"<!-- wp:paragraph -->\n<p>{lead}</p>\n<!-- /wp:paragraph -->\n<!-- wp:paragraph -->\n<p>※2026年12月19日時点の情報です</p>\n<!-- /wp:paragraph -->\n"
+                    '<!-- wp:heading -->\n<h2 class="wp-block-heading">ケノンを買う場所のまとめ</h2>\n<!-- /wp:heading -->\n<!-- wp:paragraph -->\n<p>ケノンは公式ショップで買うと保証が2年つきます。</p>\n<!-- /wp:paragraph -->\n')
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "article.html"
+                path.write_text(html, encoding="utf-8")
+                out = subprocess.run([sys.executable, str(script), "--file", str(path), "--names", "ケノン"], capture_output=True, text=True).stdout
+            return [e for e in json.loads(out)["errors"] if "導入文" in e or "寄り添う" in e]
+
+        answer = "ケノンを買うなら、保証が2年つくケノン公式ショップがおすすめです。"
+        self.assertEqual(intro_errors(answer + "正規店の価格はどこも79,800円で同じです。"), [])
+        self.assertEqual(intro_errors("ケノンを買う場所で迷っていませんか？" + answer), [])
+        self.assertTrue(intro_errors("ケノンを買う場所で迷っていませんか？どこが安いのか気になりますよね。" + answer))
+        self.assertTrue(intro_errors("この記事では、ケノンの販売店を紹介します。" + answer))
+        self.assertTrue(intro_errors("買う場所で迷っていませんか？順番に見ていきましょう。"))
+
     def test_publisher_only_documents_are_not_handed_to_users(self):
         self.assertNotIn("docs", build_release.ROOTS)
         self.assertTrue((ROOT / "docs/release-management.md").is_file())
