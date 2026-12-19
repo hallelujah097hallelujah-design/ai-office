@@ -3246,12 +3246,23 @@ class PoolTests(unittest.TestCase):
         job["sides"] = {"shots": {"at": job["created_at"], "run_id": "cam-1", "files": []}}
         (d / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
         self.assertEqual(self.starts(run(["today", "--jobs-dir", tmp.name])[1]), ["B"])
-        for kw in ("A2", "A3", "A4"):                        # 画像・下書き保存・公開がたまったサイトだけ、新しい記事を始めない
+        for kw in ("A2", "A3", "A4"):                        # 公開の接続を待つだけの記事は、制作枠に数えない（ほかの記事を進める）
             self.at_stage(tmp.name, "A", kw, "publish")
         out = run(["today", "--jobs-dir", tmp.name])[1]
         self.assertEqual(self.starts(out), ["B"])
-        self.assertIn("サイト別の新規着手上限", out)
-        self.assertIn("A 4/2", out)
+        self.assertIn("接続・障害の解決を待っている記事（制作枠には数えず、ほかの記事を進める。サイトごとに5本まで）", out)
+        self.assertIn("A 3本", out)
+        self.assertNotIn("サイト別の新規着手上限", out)
+        run(["plan", "--jobs-dir", tmp.name, "--floor", "A", "--add", "A5", "--add", "A6", "--add", "A7"])
+        self.assertIn("A", self.starts(run(["today", "--jobs-dir", tmp.name, "--parallel", "5"])[1]))    # 待ちが3本あっても、新しい記事は始められる
+        for kw in ("A5", "A6"):                              # ためてよいのは5本まで。超えたら、解決が先
+            self.at_stage(tmp.name, "A", kw, "publish")
+        out = run(["today", "--jobs-dir", tmp.name, "--parallel", "5"])[1]
+        self.assertIn("A 5本（上限。新しい記事は、解決してから）", out)
+        self.assertNotIn("A", self.starts(out))
+        with self.assertRaises(SystemExit) as stop:
+            run(["start", "--jobs-dir", tmp.name, "--floor", "A", "--keyword", "A7"])
+        self.assertIn("接続や障害の解決を待つ記事が5本たまっています", str(stop.exception))
 
     def test_articles_nearer_the_end_are_listed_first(self):
         tmp = tempfile.TemporaryDirectory()
@@ -3592,7 +3603,7 @@ class OwnerFeedbackTests(unittest.TestCase):
 class ConnectionLimitTests(unittest.TestCase):
     """本文の保存・書き換えしかできない接続（画像をアップロードできない中継）しかないサイトの扱い。"""
 
-    def test_a_site_whose_connection_cannot_upload_pictures_gets_no_new_articles_and_the_cause_is_shown(self):
+    def test_a_site_whose_connection_cannot_upload_pictures_keeps_producing_and_waits_before_the_upload(self):
         j = Job(self)
         base = j.tmp.name
         run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--daily", "2", "--add", "ケノン 口コミ", "--add", "K2"])
@@ -3601,12 +3612,12 @@ class ConnectionLimitTests(unittest.TestCase):
         run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "中継（本文だけ）", "--kind", "relay", "--ops", "draft,update"])
         run(["connect", "--jobs-dir", base, "--floor", "B", "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "draft,media,update,publish"])
         out = run(["today", "--jobs-dir", base])[1]
-        self.assertIn("止まる原因：floor-1 には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）", out)
-        self.assertIn("記事を作っても入稿で止まるので、新しい記事を始めません", out)
+        self.assertIn("入稿で待つ原因：floor-1 には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）", out)
+        self.assertIn("調査・執筆・画像までは止めずに進め、入稿の手前で待たせる（制作枠には数えない。サイトごとに5本まで）", out)
         self.assertIn("本人に「画像をアップロードできる接続（アイキャッチ・カテゴリー・公開もできるもの）」を頼む", out)
         self.assertIn("作り直し（公開済みの本文の更新）は、いまの接続で進める", out)
         starts = [line.split("：")[0].strip() for line in out.splitlines() if " start --jobs-dir " in line]
-        self.assertEqual(starts, ["B"])
+        self.assertCountEqual(starts, ["floor-1", "B"])     # 接続がなくても、新しい記事は止めない
 
     def test_a_redo_is_published_through_a_connection_that_can_update_live_posts(self):
         j = Job(self)

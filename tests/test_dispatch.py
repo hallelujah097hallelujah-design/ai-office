@@ -92,6 +92,102 @@ class DispatchTests(unittest.TestCase):
         self.invoke("trouble", "--resolve", "T001", "--note", "試験専用の障害を解消")
         self.assertEqual(self.invoke("today").count(" next --job "), 3)
 
+    def redo(self, floor, key, stage, new_image=False):
+        """公開済みの記事の作り直し。前回の作業票の画像を引き継ぎ、new_image のときだけ1枚を差し替える。"""
+        old = self.job(floor, key + "-old", "done")
+        (old / "images").mkdir()
+        (old / "images" / "hero.png").write_bytes(b"old hero")
+        (old / "images" / "h2-01.png").write_bytes(b"old body")
+        aj.write_json(old / "wordpress.json", dict(post_id=7, slug=key, status="publish"))
+        new = self.job(floor, key, stage, redo_of=str(old))
+        (new / "images").mkdir()
+        (new / "images" / "hero.png").write_bytes(b"new hero" if new_image else b"old hero")
+        (new / "images" / "h2-01.png").write_bytes(b"old body")
+        aj.write_json(new / "images.json", dict(hero=dict(file="images/hero.png"), body=[dict(h2="見出し", file="images/h2-01.png")]))
+        return new
+
+    def take(self, folder):
+        self.invoke("today")     # ノルマ表と接続を書き出す
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                aj.main(["next", "--job", str(folder), "--run-id", "worker-1"])
+        except SystemExit as stop:
+            return "止まった：" + str(stop)
+        return buf.getvalue()
+
+    def test_a_text_only_redo_is_not_stopped_by_a_picture_upload_incident(self):
+        self.site("A")
+        self.routes["A"] = [dict(name="本文だけ", operations=["update"], verified_at=aj.now())]
+        text_only = self.redo("A", "7now-receipt", "draft")
+        self.invoke("trouble", "--kind", "connection", "--floor", "A", "--note", "アイキャッチを登録できない。画像の入口がない", "--block", "media")
+        self.assertEqual(aj.redo_new_images(aj.load_job(text_only), text_only), [])
+        out = self.invoke("today")
+        self.assertIn(" next --job ", out)
+        self.assertNotIn("［待機］", out)
+        got = self.take(text_only)
+        self.assertNotIn("止まった", got)
+        self.assertIn("差し替える画像がないので、この工程ではアップロードをしない", got)
+
+    def test_a_redo_with_a_new_picture_waits_for_the_upload_route(self):
+        self.site("A")
+        self.routes["A"] = [dict(name="本文だけ", operations=["update"], verified_at=aj.now())]
+        with_picture = self.redo("A", "h2onest", "draft", new_image=True)
+        self.assertEqual(aj.redo_new_images(aj.load_job(with_picture), with_picture), ["images/hero.png"])
+        out = self.invoke("today")
+        self.assertIn("［待機］差し替える画像1枚をアップロードできる接続を確認", out)
+        self.assertIn("止まった：差し替える画像1枚", self.take(with_picture))
+        self.routes["A"].append(dict(name="画像", operations=["media"], verified_at=aj.now()))
+        self.assertIn(" next --job ", self.invoke("today"))
+        self.invoke("trouble", "--kind", "connection", "--floor", "A", "--note", "画像アップロードが 403 で返る。原因は調査中", "--block", "media")
+        self.assertIn("［待機］障害 T001", self.invoke("today"))
+        self.assertIn("止まった：障害 T001", self.take(with_picture))
+
+    def test_a_redo_goes_live_through_a_route_that_can_update_and_respects_a_stopped_site(self):
+        self.site("A")
+        self.routes["A"] = [dict(name="本文だけ", operations=["update"], verified_at=aj.now())]
+        going_live = self.redo("A", "dr-deodorant", "publish")
+        self.assertIn(" next --job ", self.invoke("today"))      # 公開・関所つきの接続がなくても、公開済みの更新ができれば進む
+        self.routes["A"][0].pop("verified_at")
+        self.assertIn("［待機］公開済みの本文を更新できる接続を確認", self.invoke("today"))
+        self.routes["A"][0]["verified_at"] = aj.now()
+        self.sites["A"]["paused"] = True
+        self.assertIn("サイト停止中", self.take(going_live))
+
+    def test_a_take_that_went_quiet_past_its_time_is_handed_to_a_new_worker(self):
+        self.site("A")
+        long_ago = (datetime.now(timezone.utc) - timedelta(minutes=aj.TIME_LIMIT["write"] + 45)).isoformat()
+        stuck = self.job("A", "stuck", "write", events=[dict(kind="take", stage="write", at=long_ago, run_id="gone-1")])
+        (stuck / "article.html").write_text("<p>途中</p>", encoding="utf-8")
+        out = self.invoke("today")
+        self.assertIn("［受取済］再配布しない", out)                     # 保存が動いたばかりなら、まだ動いている扱い
+        old = (datetime.now() - timedelta(minutes=aj.QUIET_MINUTES + 5)).timestamp()
+        import os
+        os.utime(stuck / "article.html", (old, old))
+        out = self.invoke("today")
+        self.assertIn(" next --job ", out)
+        self.assertIn("--takeover-from gone-1", out)
+        self.assertIn("［引き継ぎ］前担当 gone-1 は", out)
+        self.assertIn("保存済みのファイルは残っているので、続きから進める", out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            aj.main(["next", "--job", str(stuck), "--run-id", "fresh-1", "--takeover-from", "gone-1"])
+        self.assertEqual(aj.current_take(aj.load_job(stuck))["run_id"], "fresh-1")
+        self.assertIn("［受取済］再配布しない。前担当 fresh-1", self.invoke("today"))
+
+    def test_articles_waiting_on_an_incident_do_not_use_up_the_site_work_limit(self):
+        self.site("A", "new1", "new2")
+        self.job("A", "img1")
+        self.job("A", "img2")
+        self.assertEqual(self.starts(self.invoke("today")), [])                 # 進行中2本で、上限（2）
+        self.invoke("trouble", "--kind", "connection", "--floor", "A", "--note", "画像ファイルを受け取れない。生成はできるが保存に渡せない", "--block", "images")
+        out = self.invoke("today")
+        self.assertIn("接続・障害の解決を待っている記事", out)
+        self.assertIn("A 2本", out)
+        self.assertEqual(self.starts(out), ["A", "A"])                         # 待っている2本は数えず、調査・執筆を進める
+        self.invoke("trouble", "--resolve", "T001", "--note", "受け取れることを確かめた")
+        self.assertEqual(self.starts(self.invoke("today")), [])
+
     def test_claimed_article_is_not_reassigned_or_treated_as_completed(self):
         self.site("A")
         self.job("A", "taken", "research", events=[dict(kind="take", stage="research", at=aj.now(), run_id="x1")])

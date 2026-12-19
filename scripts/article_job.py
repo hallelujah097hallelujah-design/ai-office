@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-19b"
+BUILD = "2026-12-19c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3822,7 +3822,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         conns = load_connections(d.parent).get(job["floor_id"], [])
         op = ("media" if stage == "draft" else "update") if job.get("redo_of") else ("draft" if stage == "draft" else "publish")
         able = [c for c in conns if op in c.get("operations", [])]
-        body += "\n\n使う接続\n" + (connection_lines(able) + f"\n  {OPS[op]}は、この一覧の接続で行い、その名前を via に書く。ほかの接続で行わない。" if able
+        if job.get("redo_of") and stage == "draft" and not redo_new_images(job, d):
+            body += "\n\n使う接続\n  差し替える画像がないので、この工程ではアップロードをしない（画像入稿の障害や、画像の接続がなくても進める）。公開中の本文の読み出しは、読める接続ならどれでもよい。"
+        else:
+            body += "\n\n使う接続\n" + (connection_lines(able) + f"\n  {OPS[op]}は、この一覧の接続で行い、その名前を via に書く。ほかの接続で行わない。" if able
                                     else f"  このサイトの{OPS[op]}に使う接続が、まだ登録されていません。{me} connect --jobs-dir {d.parent} で一覧を見て、使う接続を登録する（rules/access-keys.md の6節）。")
     if stage == "write":
         voices = voice_samples(d.parent)
@@ -3972,7 +3975,8 @@ def research_line(job):
 
 
 HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自身が next を --run-id つきで実行する（＝受け取った）。保存ファイルが動けば「作業中」、submit で提出になる。"
-                "\n渡したつもりで届いていないときも、受け取り済みは再配布しない。時間超過、前担当の停止と保存物・投稿の状態をすべて確認した場合だけ next・shots・確認担当の submit に --takeover-from <前担当の実行ID> を付けて引き継ぐ。")
+                "\n渡したつもりで届いていないときも、受け取り済みは再配布しない。時間の目安を超え、保存も止まった仕事は、上の一覧に［引き継ぎ］として --takeover-from つきのコマンドが出る。"
+                "それを新しい担当に実行させる（確かめ直しを待って止めない）。［引き継ぎ］が出ていない仕事を、自分の判断で奪わない。")
 
 
 def task_of(job, d, me):
@@ -4048,12 +4052,16 @@ def cmd_start(a):
         sys.exit("空白だけのキーワードやフロア名では開始できません")
     key = hashlib.sha1((a.floor + "\n" + a.keyword.strip()).encode()).hexdigest()[:8]
     redo_of = ""
-    wip = 0
+    wip = outside = 0
+    floor_routes = load_connections(base).get(a.floor, [])
+    floor_blocks = {k: r for k in STAGES for r in [operation_blocked(base, a.floor, a.site, k)] if r}
     for other in sorted(base.glob("*/job.json")):
         j = load_job(other.parent)
         if j.get("floor_id") != a.floor:
             continue
-        if j["stage"] != "done" and (j["state"] != "held" or (j.get("hold_kind") or "retry") == "retry"):
+        if waits_outside(j, other.parent, floor_blocks, floor_routes):
+            outside += 1
+        elif j["stage"] != "done" and (j["state"] != "held" or (j.get("hold_kind") or "retry") == "retry"):
             wip += 1
         if keyword_key(j["keyword"]) == keyword_key(a.keyword):
             if a.redo and j["stage"] == "done":
@@ -4072,6 +4080,8 @@ def cmd_start(a):
             sys.exit("作業開始のサイトURLがノルマ表の登録先と一致しません")
         if not redo_of and wip >= wip_limit(conf):
             sys.exit(f"{a.floor} は進行中・再試行待ちが上限に達しています。別サイトの作業を進めます")
+        if not redo_of and outside >= OUTSIDE_MAX:
+            sys.exit(f"{a.floor} は、接続や障害の解決を待つ記事が{outside}本たまっています。先に解決してから、新しい記事を始めます")
         if not redo_of and conf.get("pace") == "daily" and not day_counts(base, plan)[1][a.floor]["left_today"]:
             sys.exit(f"{a.floor} は今日の着手上限に達しています")
         if conf.get("publish_mode") == "draft_only":
@@ -4155,13 +4165,16 @@ def cmd_next(a):
         last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
         role = "supervisor" if last and last.get("kind") == "review_wait" else ""
         blocked = operation_blocked(d.parent, job["floor_id"], job.get("site_url"), "review" if role else job["stage"])
+        routes = load_connections(d.parent).get(job["floor_id"], [])
+        redo = bool(job.get("redo_of")) and not role and job["stage"] in ("draft", "publish")
+        if redo:
+            blocked = redo_wait(job, d, job["stage"], blocked, routes)
         if blocked and not job.get("pending_publish"):
             sys.exit(f"{blocked} のため、対象の工程を受け取りません")
         if job["stage"] in ("draft", "publish"):
             if job["stage"] == "publish" and job.get("publish_mode") == "draft_only":
                 sys.exit("下書き限定の作業票です。公開しません")
-            if not job.get("pending_publish"):
-                routes = load_connections(d.parent).get(job["floor_id"], [])
+            if not job.get("pending_publish") and not redo:
                 why = route_problem(job, routes, job["stage"])
                 if why:
                     sys.exit(why)
@@ -4867,6 +4880,54 @@ def fair_order(active):
     return [row for _, row in sorted(ranked, key=lambda pair: pair[0])]
 
 
+def redo_new_images(job, d):
+    """作り直しで、アップロードが要る画像（前回の作業票の画像と中身が違うもの）。前回のまま使う画像は数えない。"""
+    data = json_file(d / "images.json", {})
+    files = [text_of((data.get("hero") or {}).get("file"))] + [text_of(x.get("file")) for x in rows(data.get("body"))]
+    prev = d.parent / Path(text_of(job.get("redo_of"))).name / "images"
+    old = {sha(x) for x in prev.iterdir() if x.is_file()} if prev.is_dir() else set()
+    return [rel for rel in files if rel and (d / rel).is_file() and sha(d / rel) not in old]
+
+
+def redo_wait(job, d, kind, reason, routes):
+    """公開したままの作り直し：下書きは作らない。画像のアップロードは、差し替える画像があるときだけ要る。"""
+    able = lambda op: any(op in c.get("operations", []) and c.get("verified_at") for c in routes)
+    if kind == "draft":
+        new = redo_new_images(job, d)
+        if not new:    # 本文だけの更新。下書き保存・画像入稿の障害や接続は、この記事に関係しない
+            return None if text_of(reason).startswith("障害") else reason
+        return reason or (None if able("media") else f"差し替える画像{len(new)}枚をアップロードできる接続を確認")
+    return reason or (None if able("update") else "公開済みの本文を更新できる接続を確認")
+
+
+OUTSIDE_MAX = 5      # 接続や障害の解決を待つ記事を、サイトごとにためてよい本数。これを超えたら、そのサイトの新しい記事は始めない
+QUIET_MINUTES = 20   # 受け取った仕事で、保存が止まっていると見なすまでの時間
+
+
+def waits_outside(job, d, blocked, routes):
+    """制作は進められるところまで終わっていて、接続や障害の解決だけを待っている記事か。制作枠には数えない。"""
+    kind = job.get("stage")
+    if kind == "done" or job.get("state") == "held" or job.get("pending_publish"):
+        return False
+    reason = blocked.get(kind)
+    if kind not in ("draft", "publish"):
+        return bool(reason)
+    if job.get("redo_of"):
+        return bool(redo_wait(job, d, kind, reason, routes))
+    return bool(reason or route_problem(job, routes, kind))
+
+
+def stalled_take(job, d, kind, take):
+    """受け取ったまま、時間の目安を超え、保存も止まっている仕事か。止まっていれば、新しい担当に引き継がせる。"""
+    if not take or minutes_since(take.get("at")) <= TIME_LIMIT.get(kind, 30):
+        return False
+    try:
+        newest = max((x.stat().st_mtime for x in d.rglob("*") if x.is_file() and x.name != "job.json"), default=0)
+    except OSError:
+        return False
+    return time.time() - newest > QUIET_MINUTES * 60
+
+
 def route_problem(job, routes, kind):
     if kind == "draft" and any(not any(op in c.get("operations", []) and c.get("verified_at") for c in routes) for op in ("draft", "media")):
         return "下書きと画像を保存できる接続を確認。本文だけの入稿はしない"
@@ -4883,14 +4944,15 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
         floor, kind = j["floor_id"], t["kind"]
         lane = (floor, "wp" if kind in ("draft", "publish") else kind) if not t["slot"] else None
         busy = dispatch_taken(j, kind)
+        stale = stalled_take(j, d, kind, busy)
         camera = len(lines) > 2 and bool(dispatch_taken(j, "shots"))
-        taken += int(t["slot"] and bool(busy)) + int(camera)
-        if lane and busy:
+        taken += int(t["slot"] and bool(busy) and not stale) + int(camera)
+        if lane and busy and not stale:
             lanes.add(lane)
-        jobs.append((j, d, t, lines, lane, busy, camera))
+        jobs.append((j, d, t, lines, lane, busy, camera, stale))
 
     slots, assigned = max(0, limit - taken), 0
-    for j, d, t, lines, lane, busy, camera in jobs:
+    for j, d, t, lines, lane, busy, camera, stale in jobs:
         floor, kind = j["floor_id"], t["kind"]
         blocked = blocks.get(floor, {})
         reason = blocked.get(kind)
@@ -4905,10 +4967,12 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             routes = conns.get(floor, [])
             if floor in suspect:
                 reason = "台帳と投稿の突き合わせ待ち"
+            elif j.get("redo_of"):
+                reason = redo_wait(j, d, kind, reason, routes)
             else:
                 reason = reason or route_problem(j, routes, kind)
         print("  " + status_line(j, d))
-        if busy:
+        if busy and not stale:
             print(f"    ［受取済］再配布しない。前担当 {busy.get('run_id')}。" + clock_note(j, kind))
         elif reason:
             print(f"    ［待機］{reason}")
@@ -4917,7 +4981,12 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
         elif t["slot"] and not slots:
             print("    ［順番待ち］サブエージェントの空き待ち")
         else:
-            print("\n".join(lines[:2]))
+            if stale:
+                print(f"{lines[0]} --takeover-from {shlex.quote(text_of(busy.get('run_id')))}")
+                print(f"      ［引き継ぎ］前担当 {busy.get('run_id')} は、受け取りから{minutes_since(busy.get('at'))}分たち、保存も{QUIET_MINUTES}分以上止まっている。打ち切って、新しい担当に上のコマンドで引き継がせる"
+                      + ("（WordPressの操作は、投稿ID・スラッグで保存済みかを照合してから。結果が分からないまま送り直さない）。" if kind in ("draft", "publish") else "（保存済みのファイルは残っているので、続きから進める）。"))
+            else:
+                print("\n".join(lines[:2]))
             assigned += 1
             slots -= int(t["slot"])
             if lane:
@@ -5041,26 +5110,32 @@ def cmd_today(a):
         elif not any("media" in x.get("operations", []) for x in mine):
             nomedia.append(c["floor"])
     if nomedia:
-        print(f"\n止まる原因：{'、'.join(nomedia)} には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）。記事を作っても入稿で止まるので、新しい記事を始めません。"
+        print(f"\n入稿で待つ原因：{'、'.join(nomedia)} には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）。"
+              f"調査・執筆・画像までは止めずに進め、入稿の手前で待たせる（制作枠には数えない。サイトごとに{OUTSIDE_MAX}本まで）。"
               "\n  以前に画像つきで入稿できた方法があるなら、その接続を connect で登録して使う。ないなら、本人に「画像をアップロードできる接続（アイキャッチ・カテゴリー・公開もできるもの）」を頼む。"
-              "1日のまとめの先頭に、この1行を書く。作り直し（公開済みの本文の更新）は、いまの接続で進める。")
+              "1日のまとめの先頭に、この1行を書く。接続が使えるようになったら、待たせた記事から入稿する。作り直し（公開済みの本文の更新）は、いまの接続で進める。")
     slots, assigned = limit, 0
     if active:
         print(f"\n1. 途中の作業票を先に進める（{len(active)}件。サイトを一巡しながら、各サイトで差し戻し・確認・終わりに近い工程を優先）"
               f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。同じサイトの画像生成とWordPress操作はそれぞれ1件ずつ。")
         slots, assigned = dispatch_work(active, me, limit, blocks, conns, suspect)
         print(HANDOFF_NOTE)
-    picks, blocked_new = [], []
+    picks, blocked_new, waiting_outside = [], [], []
     for c in planned:
         floor = c["floor"]
         c["had"] = len(c["waiting"])
         cap = wip_limit(plan["sites"][floor])
-        used = c["open"] + sum(j["floor_id"] == floor for j, _ in review)
+        outside = sum(j["floor_id"] == floor and waits_outside(j, d, blocks.get(floor, {}), conns.get(floor, [])) for j, d in jobs)
+        used = max(0, c["open"] + sum(j["floor_id"] == floor for j, _ in review) - outside)
         c["room"] = min(c["room"], max(0, cap - used))
-        if floor in suspect or floor in nocat or floor in nomedia or "research" in blocks.get(floor, {}) or c["daily"] <= 0:
+        if floor in suspect or floor in nocat or outside >= OUTSIDE_MAX or "research" in blocks.get(floor, {}) or c["daily"] <= 0:
             c["room"] = 0
+        if outside:
+            waiting_outside.append(f"{floor} {outside}本" + ("（上限。新しい記事は、解決してから）" if outside >= OUTSIDE_MAX else ""))
         if used >= cap:
             blocked_new.append(f"{floor} {used}/{cap}")
+    if waiting_outside:
+        print(f"\n接続・障害の解決を待っている記事（制作枠には数えず、ほかの記事を進める。サイトごとに{OUTSIDE_MAX}本まで）\n  " + "、".join(waiting_outside))
     if blocked_new:
         print("\nサイト別の新規着手上限（進行中＋再試行保留）。このサイトの既存分から進めます。\n  " + "、".join(blocked_new))
 
