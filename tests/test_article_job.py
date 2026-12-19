@@ -3655,3 +3655,110 @@ class ConnectionLimitTests(unittest.TestCase):
         out = j.submit()[1]
         self.assertIn("アイコンや名前は、サイトに登録済みのふきだしセットがあるときだけ付ける。なくてもよく、その表示の確認で止めない", out)
 
+
+
+class MaterialTests(unittest.TestCase):
+    """商品写真・ロゴ：公式サイトのスクリーンショットかAPIの画像は使える。通販サイト・比較サイトのページから取ったものは使えない。"""
+
+    def images(self, keyword=None, **change):
+        j = Job(self)
+        if keyword:
+            job = j.job
+            job["keyword"] = keyword
+            j.put("job.json", job)
+        j.through("images")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(data, **change))
+        return j
+
+    def test_a_product_photo_taken_from_the_official_site_can_be_used_and_is_reported(self):
+        j = self.images(materials=[{"file": "images/mat-01.png", "kind": "product", "source_url": "https://example.com/official/kenon", "via": "screenshot", "used_in": "比較表"},
+                                   {"file": "images/mat-02.png", "kind": "logo", "source_url": "https://example.com/official", "via": "screenshot", "used_in": "アイキャッチ"}])
+        j.put("images/mat-01.png", noisy_png(300, 300))
+        j.put("images/mat-02.png", noisy_png(160, 48))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("商品写真・ロゴの素材2点", out)
+
+    def test_an_unused_template_row_does_not_stop_the_stage(self):
+        j = self.images(materials=[{"file": "", "kind": "product／logo", "source_url": "", "via": "screenshot／api", "api": "", "used_in": "アイキャッチ／表／本文"}])
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("商品写真・ロゴの素材", out)
+
+    def test_a_picture_saved_from_a_shop_or_comparison_page_is_refused(self):
+        for url, name in (("https://item.rakuten.co.jp/shop/kenon/", "楽天市場"), ("https://www.amazon.co.jp/dp/B000000000", "Amazon"),
+                          ("https://kakaku.com/item/K0000000000/", "価格.com"), ("https://store.shopping.yahoo.co.jp/shop/kenon.html", "Yahoo!ショッピング")):
+            j = self.images(materials=[{"file": "images/mat-01.png", "kind": "product", "source_url": url, "via": "screenshot"}])
+            j.put("images/mat-01.png", noisy_png(300, 300))
+            code, out = j.submit()
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"{name}のページから取った画像は使えません", out)
+            self.assertIn("公式サイト（メーカー・ブランド・提供元）のページから取り直してください", out)
+
+    def test_a_screenshot_of_a_shop_page_is_refused_too(self):
+        j = self.images(screenshots=[dict(SHOTS[0], source_url="https://www.amazon.co.jp/dp/B000000000")])
+        code, out = j.submit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("スクリーンショット images/shot-01.png：Amazonのページから取った画像は使えません", out)
+
+    def test_a_picture_returned_by_an_api_can_be_used_even_from_a_shop(self):
+        j = self.images(materials=[{"file": "", "kind": "product", "source_url": "https://thumbnail.image.rakuten.co.jp/@0_mall/shop/cabinet/kenon.jpg", "via": "api", "api": "楽天市場API", "used_in": "比較表"}])
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("商品写真・ロゴの素材1点", out)
+        j = self.images(materials=[{"file": "", "kind": "product", "source_url": "https://thumbnail.image.rakuten.co.jp/@0_mall/shop/cabinet/kenon.jpg", "via": "api", "api": ""}])
+        code, out = j.submit()
+        self.assertEqual(code, 1, out)
+        self.assertIn("api に、画像を返したAPIの名前", out)
+
+    def test_a_shop_is_an_official_site_when_the_article_is_about_that_shop(self):
+        self.assertEqual(aj.shop_site({"keyword": "ケノン 口コミ"}, "https://www.amazon.co.jp/dp/B000000000"), "Amazon")
+        self.assertEqual(aj.shop_site({"keyword": "Amazonプライム 解約"}, "https://www.amazon.co.jp/gp/help/customer/display.html"), "")
+        self.assertEqual(aj.shop_site({"keyword": "楽天市場 お買い物マラソン いつ"}, "https://event.rakuten.co.jp/campaign/point-up/marathon/"), "")
+        self.assertEqual(aj.shop_site({"keyword": "ケノン 口コミ"}, "https://www.rakuten-card.co.jp/"), "")
+        self.assertEqual(aj.shop_site({"keyword": "ケノン 口コミ"}, "https://example.com/amazon.co.jp/"), "")
+
+    def test_a_material_needs_its_kind_how_it_was_taken_and_where_from(self):
+        j = self.images(materials=[{"file": "images/mat-01.png", "kind": "", "source_url": "https://example.com/official", "via": "screenshot"}])
+        j.put("images/mat-01.png", noisy_png(300, 300))
+        self.assertIn("kind に product（商品写真・パッケージ）か logo（ロゴ）", j.submit()[1])
+        j = self.images(materials=[{"file": "images/mat-01.png", "kind": "logo", "source_url": "https://example.com/official", "via": "保存"}])
+        j.put("images/mat-01.png", noisy_png(300, 300))
+        self.assertIn("via に、取得方法", j.submit()[1])
+        j = self.images(materials=[{"file": "images/mat-01.png", "kind": "logo", "source_url": "https://example.com/official", "via": "screenshot"}])
+        self.assertIn("素材 images/mat-01.png：画像ファイルがありません", j.submit()[1])
+
+    def test_official_product_pictures_are_enough_when_no_page_could_be_captured(self):
+        j = self.images(screenshots=[], materials=[{"file": "images/mat-01.png", "kind": "product", "source_url": "https://example.com/official/kenon", "via": "screenshot"}])
+        j.put("images/mat-01.png", noisy_png(300, 300))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("公式サイトから取得した商品写真・ロゴで作成", out)
+
+    def test_the_camera_does_not_shoot_shop_pages_and_is_told_to_take_product_pictures(self):
+        j = Job(self)
+        j.through("write")
+        brief = run(["shots", "--job", str(j.dir), "--run-id", "cam-1"])[1]
+        self.assertIn("商品写真・パッケージ・ロゴも撮る", brief)
+        self.assertIn("通販サイト、価格.comなどの比較サイトのページは撮らない", brief)
+        j.put("images/shot-01.png", noisy_png(640, 360))
+        j.put("shots.json", {"is_template": False, "shots": [{"file": "images/shot-01.png", "source_url": "https://kakaku.com/item/K0000000000/", "shows": "ケノンの価格が並んだ比較サイトの画面"}]})
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("価格.comのページから取った画像は使えません", out)
+
+    def test_the_brief_and_the_review_allow_product_pictures_in_the_body_and_in_tables(self):
+        j = Job(self, supervise="on")
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("表に商品写真やロゴを並べてよい", brief)
+        self.assertIn("APIが返した画像（楽天のAPIなど）は使ってよい", brief)
+        self.assertIn('"materials"', (j.dir / "images.json").read_text(encoding="utf-8"))
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(data, style_refs=[], style_shortfall={"reason": "画像つきの記事がまだ1本もないサイト", "tried": ["記事一覧を開いて確かめた"]}))
+        j.submit("boss-1", "maker-1")
+        asked = " ".join(q["q"] for q in json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))["questions"])
+        self.assertIn("本文や表にそのまま載せた画像は、合成として扱わない", asked)

@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20a"
+BUILD = "2026-12-20b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -2939,6 +2939,9 @@ def check_images(job, d, run_id=None):
         rel = text_of(shot.get("file"))
         target = (d / rel).resolve()
         if rel and d.resolve() in target.parents and target.is_file() and image_size(target) and is_url(shot.get("source_url")):
+            if shop_site(job, shot.get("source_url")):
+                errors.append("スクリーンショット " + shop_error(job, rel, shot.get("source_url")))
+                continue
             w, h = image_size(target)
             if w * h < SHOT_AREA:
                 errors.append(f"スクリーンショット {rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮ってください")
@@ -2954,8 +2957,13 @@ def check_images(job, d, run_id=None):
             if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and not plain(owner):
                 errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
                               "スクリーンショットは、あとから貼り重ねず、素材として画像生成に渡して、1枚の画像の中に作らせてください")
+    mat_errors, mat_files = check_materials(job, d, data)
+    errors += mat_errors
+    files += [x for x in mat_files if x not in files]
+    if mat_files or any(text_of(m.get("via")) == "api" for m in rows(data.get("materials"))):
+        flags.append(f"商品写真・ロゴの素材{len([m for m in rows(data.get('materials')) if is_url(m.get('source_url'))])}点（公式サイトのスクリーンショット／APIの画像）")
     hero = data.get("hero") if isinstance(data.get("hero"), dict) else {}
-    if shot_files and text_of(hero.get("made")) == "ai_one_shot" and not any(x in shot_files for x in passed_in(hero)) and not plain(hero):
+    if shot_files and text_of(hero.get("made")) == "ai_one_shot" and not any(x in shot_files + mat_files for x in passed_in(hero)) and not plain(hero):
         errors.append("アイキャッチの inputs に、公式ページのスクリーンショットがありません。アイキャッチは、写真の背景に公式の画面を大きく見せる型を、スクリーンショットを素材に渡して、AIに1枚で作らせてください")
     short = data.get("screenshot_shortfall")
     fin_html = fin.read_text(encoding="utf-8", errors="replace") if fin.is_file() else ""
@@ -2968,6 +2976,8 @@ def check_images(job, d, run_id=None):
     if not shots:
         if shortfall_ok(short, True):
             flags.append(f"公式ページのスクリーンショットなし（理由：{text_of(short.get('reason'))[:40]}）")
+        elif mat_files and not mat_errors:
+            flags.append("公式ページのスクリーンショットなし（公式サイトから取得した商品写真・ロゴで作成）")
         else:
             errors.append("公式ページのスクリーンショットがありません。公式の画面（商品ページ、手続きの画面、料金表など）を自分で撮って保存し、screenshots に file と source_url（撮ったページ）を書いてください。"
                           "アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型を使います。撮れない場合は、screenshot_shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます")
@@ -3314,7 +3324,8 @@ def review_plan(job, d, stage, basis):
         questions = [{"id": "taste", "q": ("デザイン見本（" + "、".join(samples[:3]) + "）と同じテイストか（色づかい・人物・余白・文字の量）" if samples else
                                            "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
                      {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。" + ("正式名称が入り、何の商品の話かがひと目で分かるか" if no_official else "商品の写真かロゴが入っているか"), "answer": None, "note": ""},
-                     {"id": "one_shot", "q": "画像を開いて確かめる。AIが1枚まるごと生成した画像か。背景の絵の上に、文字の箱・スクリーンショット・ロゴをあとから貼り重ねた画像（文字や素材だけが四角く切り貼りされ、背景の絵が箱で隠れている）は差し戻す。"
+                     {"id": "one_shot", "q": "画像を開いて確かめる。アイキャッチと見出しの画像は、AIが1枚まるごと生成した画像か。背景の絵の上に、文字の箱・スクリーンショット・ロゴをあとから貼り重ねた画像（文字や素材だけが四角く切り貼りされ、背景の絵が箱で隠れている）は差し戻す。"
+                                             "公式サイトから取得した商品写真・ロゴ（materials）を、本文や表にそのまま載せた画像は、合成として扱わない（そのまま通す）。materials の取得元が、通販サイト・比較サイトのページでないことを確かめる。"
                                              "スクリーンショットを素材に渡した画像では、画面の中の文字・数字・条件が、元の画面と違う内容に変わっていないかを見比べる（変わっていたら作り直す）。"
                                              "アニメ・ゲームのキャラクターや実在の人物を、AIが描いた画像は差し戻す（キャラクターは、公式ページのスクリーンショットをそのまま本文に載せて見せる）", "answer": None, "note": ""},
                      {"id": "big", "q": "アイキャッチと本文の画像で、読者が一番知りたい情報（答え・押す場所）が、スマホの画面で、目が悪い人でも読める大きさで一番大きく入っているか。公式画面のスクリーンショットを小さく貼っていないか（画像の半分以上の大きさで見せる）", "answer": None, "note": ""},
@@ -3550,6 +3561,7 @@ def seed(job, d, stage):
     elif stage == "images":
         put("images.json", {"is_template": True, "viewed": False, "size_exception": "", "engine": "", "style_refs": [],
                             "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し"}],
+                            "materials": [{"file": "", "kind": "product／logo", "source_url": "", "via": "screenshot／api", "api": "", "used_in": "アイキャッチ／表／本文"}],
                             "screenshot_shortfall": {"reason": "", "tried": []}, "style_shortfall": {"reason": "", "tried": []},
                             "hero": {"file": "images/hero.png", "alt": "", "made": "", "inputs": ["images/shot-01.png"], "prompt": ""},
                             "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": "", "made": "", "inputs": [], "prompt": ""}],
@@ -3924,6 +3936,11 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・なければ、公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
+  ・商品写真・パッケージ・ロゴも、公式サイト（メーカー・ブランド・提供元）のページからスクリーンショットで取得して使う。images.json の materials に、
+    file・kind（product／logo）・source_url（撮ったページ）・via（screenshot）を書く。使い道は2つ：素材として画像生成に渡す（アイキャッチ・見出しの画像に入れる）か、
+    取得した画像をそのまま本文や表（比較表のセルなど）に載せる。表に商品写真やロゴを並べてよい。
+    楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページからは、撮らない・保存しない（そのサイト自体がテーマの記事は別）。
+    APIが返した画像（楽天のAPIなど）は使ってよい：via を api、api にAPIの名前を書く。保存や加工の可否は、そのAPIの決まりに従う（URLのまま載せるなら file は空）。
   ・画像は1枚ごとに、画像生成AIに1回の指示で、1枚まるごと作らせる。スクリーンショット・商品写真・ロゴ・デザイン見本は、素材（参照画像）として画像生成に渡し、画像の中に作らせる。
     背景だけをAIで作って、文字・スクリーンショット・ロゴ・図をあとから重ねない（SVG・HTML・画像編集での合成をしない）。あとで行ってよいのは、寸法の調整と形式の変換だけ。
     文字や画面が崩れたら、合成で直さず、指示を短くするか、素材を見やすく切り出して、生成し直す。それでも崩れる文字は、画像に入れる文字を減らす。
@@ -4469,6 +4486,71 @@ def minutes_since(value):
         return 0
 
 
+# 通販サイト・比較サイト。そこに並んでいる商品の画像を、ページから撮らない・保存しない（そのサイト自体がテーマの記事は別）。APIが返した画像は使ってよい
+SHOP_SITES = {
+    "楽天市場": (("item.rakuten.co.jp", "www.rakuten.co.jp", "search.rakuten.co.jp", "product.rakuten.co.jp", "books.rakuten.co.jp", "biccamera.rakuten.co.jp", "brandavenue.rakuten.co.jp", "thumbnail.image.rakuten.co.jp", "image.rakuten.co.jp"), ("楽天", "rakuten")),
+    "Amazon": (("amazon.co.jp", "amazon.com", "amzn.to", "amzn.asia", "media-amazon.com", "ssl-images-amazon.com"), ("amazon", "アマゾン", "プライム", "kindle", "audible", "fire tv", "fire hd", "echo", "alexa", "アレクサ")),
+    "Yahoo!ショッピング": (("shopping.yahoo.co.jp", "paypaymall.yahoo.co.jp", "shopping.c.yimg.jp", "item-shopping.c.yimg.jp"), ("yahoo", "ヤフー", "paypay")),
+    "価格.com": (("kakaku.com", "kakaku.k-img.com"), ("価格.com", "価格コム", "kakaku")),
+    "Qoo10": (("qoo10.jp",), ("qoo10", "キューテン")),
+    "au PAY マーケット": (("wowma.jp",), ("au pay", "wowma")),
+    "メルカリ": (("mercari.com",), ("メルカリ", "mercari")),
+}
+MATERIAL_KINDS = ("product", "logo")
+MATERIAL_AREA = 3000   # 商品写真・ロゴの最小の大きさ（例：100×30）。ページのスクリーンショットほどの大きさは求めない
+
+
+def shop_site(job, url):
+    """このURLが、通販サイト・比較サイトのページ（または、その画像置き場）なら、サイト名を返す。そのサイト自体がテーマの記事では返さない。"""
+    host = host_of(url)
+    words = (text_of(job.get("keyword")) + " " + text_of(job.get("main_term"))).lower()
+    for name, (hosts, own) in SHOP_SITES.items():
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return "" if any(w in words for w in own) else name
+    return ""
+
+
+def shop_error(job, rel, url):
+    name = shop_site(job, url)
+    return (f"{rel}：{name}のページから取った画像は使えません（通販サイト・比較サイトのページからは、撮らない・保存しない）。"
+            "公式サイト（メーカー・ブランド・提供元）のページから取り直してください。APIが返した画像なら、materials に via を api、api にAPIの名前を書けば使えます") if name else ""
+
+
+def check_materials(job, d, data):
+    """商品写真・ロゴ（公式サイトのスクリーンショットか、APIの画像）。画像生成の素材にも、本文や表にそのまま載せるのにも使える。"""
+    errors, files = [], []
+    for m in rows(data.get("materials")):
+        rel = text_of(m.get("file"))
+        if not rel and not is_url(m.get("source_url")):
+            continue    # ひな形の空行
+        target = (d / rel).resolve()
+        via = text_of(m.get("via"))
+        if text_of(m.get("kind")) not in MATERIAL_KINDS:
+            errors.append(f"素材 {rel or '（file が空）'}：kind に product（商品写真・パッケージ）か logo（ロゴ）を書いてください")
+        elif via not in ("screenshot", "api"):
+            errors.append(f"素材 {rel or '（file が空）'}：via に、取得方法（screenshot＝公式サイトのページを撮った／api＝APIが返した画像）を書いてください")
+        elif not is_url(m.get("source_url")):
+            errors.append(f"素材 {rel or '（file が空）'}：source_url に、取得元のURL（撮ったページ、またはAPIが返した画像のURL）を書いてください")
+        elif via == "api":
+            if len(text_of(m.get("api"))) < 2:
+                errors.append(f"素材 {rel or text_of(m.get('source_url'))[:40]}：api に、画像を返したAPIの名前（例：楽天市場API）を書いてください")
+            elif rel and not (d.resolve() in target.parents and target.is_file() and image_size(target)):
+                errors.append(f"素材 {rel}：画像ファイルがありません（APIの画像をURLのまま載せるときは、file を空にする）")
+            elif rel:
+                files.append(rel)
+        elif shop_site(job, m.get("source_url")):
+            errors.append("素材 " + shop_error(job, rel, m.get("source_url")))
+        elif not (rel and d.resolve() in target.parents and target.is_file() and image_size(target)):
+            errors.append(f"素材 {rel or '（file が空）'}：画像ファイルがありません（images/mat-01.png のように、この作業票のフォルダに保存する）")
+        else:
+            w, h = image_size(target)
+            if w * h < MATERIAL_AREA:
+                errors.append(f"素材 {rel} は小さすぎます（{w}×{h}）。商品やロゴの形が分かる大きさで撮ってください")
+            else:
+                files.append(rel)
+    return errors, files
+
+
 def check_shots(job, d):
     errors, files = [], []
     data = json_file(d / "shots.json", {})
@@ -4481,6 +4563,8 @@ def check_shots(job, d):
             errors.append(f"{rel or '（file が空）'}：画像ファイルがありません（images/shot-01.png のように、この作業票のフォルダに保存する）")
         elif not is_url(shot.get("source_url")):
             errors.append(f"{rel}：source_url に、撮ったページのURLを書いてください")
+        elif shop_site(job, shot.get("source_url")):
+            errors.append(shop_error(job, rel, shot.get("source_url")))
         elif len(text_of(shot.get("shows"))) < 6:
             errors.append(f"{rel}：shows に、何の画面で、読者に何を見せるかを書いてください")
         else:
@@ -4569,6 +4653,8 @@ def cmd_shots(a):
 守ること
   ・ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲で撮る（目安：横600×縦340以上）。余白だらけにしない。
   ・アイキャッチに使う1枚（答えが一番よく分かる画面）を、必ず入れる。手順の記事は、手順の順に撮る。
+  ・商品写真・パッケージ・ロゴも撮る：公式サイト（メーカー・ブランド・提供元）のページで、商品やロゴが大きく写る範囲を撮る（画像の工程で、アイキャッチや表に使う）。
+  ・楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページは撮らない（そのサイト自体がテーマの記事は別）。
   ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
   ・ロボット確認（CAPTCHA）が出たページは、回避しない。撮れなかったページとして記録する。
   ・1ページに10分以上かけない。2通りの方法で撮れないページは、shortfall の tried に試した方法を書いて、次のページへ進む（止まらない）。
