@@ -175,6 +175,25 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(aj.current_take(aj.load_job(stuck))["run_id"], "fresh-1")
         self.assertIn("［受取済］再配布しない。前担当 fresh-1", self.invoke("today"))
 
+    def test_a_camera_take_that_went_quiet_is_handed_to_a_new_camera(self):
+        self.site("A")
+        long_ago = (datetime.now(timezone.utc) - timedelta(minutes=aj.TIME_LIMIT["shots"] + 40)).isoformat()
+        d = self.job("A", "shots-stuck", "write", assets="official", events=[dict(kind="side_take", stage="shots", at=long_ago, run_id="cam-gone")])
+        self.assertTrue(aj.wants_shots(aj.load_job(d), d))
+        (d / "article.html").write_text("<p>書く係は動いている</p>", encoding="utf-8")   # 書く係の保存では、撮る係が動いている扱いにしない
+        out = self.invoke("today")
+        self.assertIn(" shots --job ", out)
+        self.assertIn("--takeover-from cam-gone", out)
+        self.assertIn("［引き継ぎ］撮る係 cam-gone は", out)
+        self.assertNotIn("［撮影受取済］", out)
+        job = aj.load_job(d)
+        self.assertTrue(aj.check_take(job, "cam-new", "shots", "cam-gone"))               # 出たコマンドのとおりに、新しい撮る係が受け取れる
+        with self.assertRaises(SystemExit):
+            aj.check_take(job, "cam-new", "shots", "")                                    # 前担当を示さない受け取りは、これまでどおり止める
+        (d / "images").mkdir(exist_ok=True)
+        (d / "images" / "shot-01.png").write_bytes(b"fresh")                              # 撮る係の保存が動いたばかりなら、まだ動いている扱い
+        self.assertIn("［撮影受取済］再配布しない", self.invoke("today"))
+
     def test_articles_waiting_on_an_incident_do_not_use_up_the_site_work_limit(self):
         self.site("A", "new1", "new2")
         self.job("A", "img1")

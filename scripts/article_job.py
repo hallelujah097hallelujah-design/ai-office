@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-19c"
+BUILD = "2026-12-20a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -4922,7 +4922,10 @@ def stalled_take(job, d, kind, take):
     if not take or minutes_since(take.get("at")) <= TIME_LIMIT.get(kind, 30):
         return False
     try:
-        newest = max((x.stat().st_mtime for x in d.rglob("*") if x.is_file() and x.name != "job.json"), default=0)
+        files = [x for x in d.rglob("*") if x.is_file() and x.name != "job.json"]
+        if kind == "shots":    # 撮る係は、書く係と同時に動く。書く係の保存で「動いている」と見なさない
+            files = [x for x in files if x.name == "shots.json" or x.name.startswith("shot-")]
+        newest = max((x.stat().st_mtime for x in files), default=0)
     except OSError:
         return False
     return time.time() - newest > QUIET_MINUTES * 60
@@ -4945,14 +4948,18 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
         lane = (floor, "wp" if kind in ("draft", "publish") else kind) if not t["slot"] else None
         busy = dispatch_taken(j, kind)
         stale = stalled_take(j, d, kind, busy)
-        camera = len(lines) > 2 and bool(dispatch_taken(j, "shots"))
+        shooter = dispatch_taken(j, "shots") if len(lines) > 2 else None
+        if shooter and stalled_take(j, d, "shots", shooter):
+            camera = False     # 撮る係が止まっている。枠を空け、下で引き継ぎのコマンドを出す
+        else:
+            camera, shooter = bool(shooter), None
         taken += int(t["slot"] and bool(busy) and not stale) + int(camera)
         if lane and busy and not stale:
             lanes.add(lane)
-        jobs.append((j, d, t, lines, lane, busy, camera, stale))
+        jobs.append((j, d, t, lines, lane, busy, camera, stale, shooter))
 
     slots, assigned = max(0, limit - taken), 0
-    for j, d, t, lines, lane, busy, camera, stale in jobs:
+    for j, d, t, lines, lane, busy, camera, stale, shooter in jobs:
         floor, kind = j["floor_id"], t["kind"]
         blocked = blocks.get(floor, {})
         reason = blocked.get(kind)
@@ -4997,7 +5004,12 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             elif "shots" in blocked:
                 print("    ［撮影待機］" + blocked["shots"])
             elif slots:
-                print(lines[2])
+                if shooter:
+                    print(lines[2].split("\n")[0] + f" --takeover-from {shlex.quote(text_of(shooter.get('run_id')))}")
+                    print(f"      ［引き継ぎ］撮る係 {shooter.get('run_id')} は、受け取りから{minutes_since(shooter.get('at'))}分たち、スクリーンショットの保存も{QUIET_MINUTES}分以上止まっている。"
+                          "打ち切って、新しい撮る係に上のコマンドで引き継がせる（撮れた分は残っている）。")
+                else:
+                    print(lines[2])
                 assigned += 1
                 slots -= 1
     return slots, assigned
