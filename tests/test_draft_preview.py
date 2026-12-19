@@ -83,6 +83,23 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(before, dp.snapshot(self.folder)[1])
         self.assertEqual(self.result.stat().st_mode & 0o077, 0)
 
+    def test_recorded_screenshots_and_materials_are_not_counted_as_article_images(self):
+        spec = json.loads((self.folder / "images.json").read_text(encoding="utf-8"))
+        self.artifact("images/shot-01.png", b"official page screenshot", "images")
+        self.artifact("images/mat-01.png", b"official product photo", "images")
+        self.artifact("images.json", json.dumps(spec).encode(), "images")
+        with self.assertRaisesRegex(ValueError, "画像台帳と合格画像の対応"):
+            self.create()                       # 記録のないファイルが images/ にあるときは、これまでどおり止める
+        spec["screenshots"] = [{"file": "images/shot-01.png", "source_url": "https://example.org/official"}]
+        spec["materials"] = [{"file": "images/mat-01.png", "kind": "product", "source_url": "https://example.org/item", "via": "screenshot"},
+                             {"file": "", "kind": "product", "source_url": "https://example.org/api.jpg", "via": "api", "api": "example API"}]
+        self.artifact("images.json", json.dumps(spec).encode(), "images")
+        first = self.create()
+        self.assertEqual((first["status"], first["hero"], first["body"]), ("created", 1, 1))
+        page = (self.result / "preview.html").read_text(encoding="utf-8")
+        self.assertEqual(page.count("<img "), 2)
+        self.assertNotIn("official", page)
+
     def test_concurrent_cli(self):
         cmd = [sys.executable, str(SCRIPTS / "draft_preview.py"), "--jobs-dir", str(self.jobs),
                "--job-id", self.folder.name, "--out", str(self.out), "--request-id"]

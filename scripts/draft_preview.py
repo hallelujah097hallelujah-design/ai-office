@@ -143,9 +143,13 @@ def render(files):
     title = html.escape(json.loads(files["meta.json"])["title"])
     rows = [spec["hero"], *spec["body"]]
     names = [r["file"] for r in rows]
+    # 記事に載せない素材（公式画面のスクリーンショット、商品写真・ロゴ）も images/ に入る。画像台帳に記録があるものだけ、掲載画像のほかにあってよい。
+    sources = {r.get("file") for key in ("screenshots", "materials")
+               for r in (spec.get(key) if isinstance(spec.get(key), list) else []) if isinstance(r, dict)}
+    approved = {k for k in files if k.startswith("images/")}
     require(not spec.get("is_template") and len(rows) > 1 and len(names) == len(set(names))
             and [r["no"] for r in rows] == list(range(1, len(rows) + 1))
-            and set(names) == {k for k in files if k.startswith("images/")},
+            and set(names) <= approved and approved - set(names) <= sources,
             "画像台帳と合格画像の対応を確認できません")
     parser = SafeArticle(spec["body"], files)
     parser.feed(files["article_finished.html"].decode("utf-8"))
