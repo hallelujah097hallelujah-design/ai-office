@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20c"
+BUILD = "2026-12-20d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3787,6 +3787,11 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 確かめること（inspection.json の checks に、結果と確かめた内容を書く）
 """ + "\n".join(f"  {k}：{v}" for k, v in INSPECTION_CHECKS.items()) + f"""
+  display の確かめ方：WordPressにログインしているブラウザがあれば、下書きのプレビューを、PCの幅とスマホの幅（390px前後）で開く。
+    ログインしていない（プレビューが404やログイン画面になる）ときは、自前の中継の preview_post が返すURL（20分有効）を、同じ2つの幅で開いて確かめる。
+    このURLは、同じサイトの公開ページの見た目（テーマのCSS）に、下書きの本文・タイトル・アイキャッチを入れて表示する。スクリプトは動かないので、目次・開閉などの動きとアイコンは対象外。
+    note に、どちらの方法で、どの幅で確かめたかを書く。URLそのものは、記事にも記録にも書かない。
+    どちらの方法も使えないときは pass にしない。trouble --kind access --floor <サイト名> --block inspect で残して、次の記事へ進む（本人へのお願いは、1日のまとめで1回だけ）。
   誤字・リンク切れ・altなど意味を変えない不備は、その場で直して result を fixed にする。
   内容の誤り・根拠不足・画像の作り直しは、verdict を return にし、戻す工程（return_to）と具体的な指摘を書く。
 
