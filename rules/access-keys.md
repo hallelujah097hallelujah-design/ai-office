@@ -92,4 +92,4 @@ WordPressの下書き保存・画像・公開は、**WordPress.comの連携（Je
 
 本人がスマホのWordPressアプリから公開する操作も同じ経路を通るので、関所を入れたサイトでは止まる。本人は、ブラウザの管理画面から公開する。
 
-自前の中継を使うサイトでは、その中継の道具の一覧（`list_sites` の案内など）を見て、できる操作だけを `--ops` に登録する。画像アップロード（`upload_media`）・記事の設定（`set_post_fields`）・公開（`publish_post`）の道具がある中継なら、その中継ひとつに `draft,media,update,publish` を登録してよい。使う順番は、`upload_media`（画像を1枚ずつ。返ったURLを本文に入れる）→ `create_draft` → `set_post_fields`（アイキャッチ・スラッグ・カテゴリー）→ 検品 → `publish_post`。関所を入れたサイトでは、`publish_post` に許可証（`aio_permit`）を添える。道具が足りない中継は、足りない操作を登録せず、その操作ができる接続を別に用意する。
+自前の中継は、道具の一覧にある操作だけを `--ops` に登録し、使う順番は中継の案内（`list_sites`）に従う。
