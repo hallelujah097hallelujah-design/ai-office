@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-17d"
+BUILD = "2026-12-19b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3013,7 +3013,7 @@ def check_draft(job, d, run_id=None):
         if isinstance(job.get("talk"), dict):
             need, have = 2 * len(talk_spots(html)), len(TALK_BLOCK.findall(html))
             if have < need:
-                errors.append(f"会話の吹き出しが、保存した本文に{have}個しかありません（{need}個のはず）。テーマのふきだしブロックのまま保存し、読者役と案内役の名前・アイコンが出ることを下書きの画面で確かめてください")
+                errors.append(f"会話の吹き出しが、保存した本文に{have}個しかありません（{need}個のはず）。テーマのふきだしブロックのまま保存してください（アイコンや名前は、サイトに登録済みのふきだしセットがあるときだけ付ける。なくてもよく、その表示の確認で止めない）")
         no_alt = [t for t in re.findall(r"<img\b[^>]*>", html, flags=re.I) if not re.search(r"\balt\s*=\s*[\"'][^\"']{5,}", t)]
         if no_alt:
             errors.append(f"alt（画像の説明）のない画像が{len(no_alt)}枚あります。images.json に書いた alt を、WordPressの画像にも設定してください")
@@ -3021,10 +3021,21 @@ def check_draft(job, d, run_id=None):
             errors.append("楽天・Amazon・Yahoo!ショッピングのレビューへのリンクが本文にあります。削除してください")
     wp = read_json(d / "wordpress.json", errors, "WordPressの保存結果")
     if wp is not None:
-        via_check(job, d, wp, "draft", "wordpress.json", errors, flags)
+        redo = bool(job.get("redo_of"))
+        if not redo:
+            via_check(job, d, wp, "draft", "wordpress.json", errors, flags)
         if not isinstance(wp.get("post_id"), int) or wp["post_id"] <= 0:
-            errors.append("wordpress.json の post_id に、保存した投稿のIDを入れてください")
-        if wp.get("status") != "draft":
+            errors.append("wordpress.json の post_id に、" + ("公開中の同じ投稿のID（前回と同じ）を入れてください" if redo else "保存した投稿のIDを入れてください"))
+        if redo:
+            files.append("live_before.html")
+            if wp.get("status") != "publish":
+                errors.append("作り直しは、公開したまま進めます。投稿を下書きに戻しません。wordpress.json の status には、いまの状態（publish）を書いてください")
+            before = d / "live_before.html"
+            if not before.is_file() or before.stat().st_size < 200:
+                errors.append("公開中の同じ投稿から、いまの本文を読み出して live_before.html に保存してください。表示が崩れたときに、すぐ戻すための控えです（この工程では、公開中の本文をまだ書き換えません）")
+            if not text_of((wp.get("read_back") if isinstance(wp.get("read_back"), dict) else {}).get("at")):
+                errors.append("read_back の at に、公開中の本文を読み出した日時を書いてください")
+        elif wp.get("status") != "draft":
             errors.append("この工程では下書き（draft）で保存します。公開・予約は検品に合格してから行います")
         if not isinstance(wp.get("featured_media"), int) or wp["featured_media"] <= 0:
             errors.append("wordpress.json の featured_media に、アイキャッチのメディアIDを入れてください")
@@ -3064,7 +3075,7 @@ def check_draft(job, d, run_id=None):
             else:
                 errors.append(f"同じサイトの関連記事への内部リンクが{len(inner)}本です。関係する記事を2本以上、本文の流れに合う場所へリンクしてください。関係する記事がまだないときは、internal_links_shortfall に理由を書き、internal_links_checked に、確かめた同じサイトのページ（カテゴリーの一覧、サイト内検索の結果など）のURLを3つ以上書けば進めます")
         back = wp.get("read_back") if isinstance(wp.get("read_back"), dict) else {}
-        if not text_of(back.get("at")) or back.get("h2") != len(h2_list(html)):
+        if not redo and (not text_of(back.get("at")) or back.get("h2") != len(h2_list(html))):
             errors.append("保存した下書きを読み直し、read_back に日時（at）とH2の数（h2）を記録してください。H2の数が手元の本文と違う場合は保存内容を確かめます")
     return errors, flags, {"post_id": (wp or {}).get("post_id")}, files
 
@@ -3126,7 +3137,10 @@ def check_publish(job, d, run_id=None):
     draft = next((p for p in reversed(job["passes"]) if p["stage"] == "draft" and not p.get("superseded")), {})
     if pub.get("post_id") != draft.get("summary", {}).get("post_id"):
         errors.append("publish.json の post_id が、下書き保存した投稿と違います。新しく投稿し直さず、同じ投稿を公開してください")
-    if pub.get("status") not in ("publish", "future"):
+    redo = bool(job.get("redo_of"))
+    if redo and pub.get("status") != "publish":
+        errors.append("作り直しは、公開中の同じ投稿の本文を上書きします。status は publish（公開のまま）にしてください。下書きや予約に変えません")
+    elif pub.get("status") not in ("publish", "future"):
         errors.append("status は publish（公開）か future（予約）にしてください")
     if pub.get("status") == "future":
         try:
@@ -3142,8 +3156,8 @@ def check_publish(job, d, run_id=None):
         errors.append(f"url（{host_of(pub['url'])}）が、作業票のサイト（{host_of(site)}）と違います")
     if not text_of(pub.get("verified_at")) or pub.get("verified") is not True:
         errors.append("公開（予約）後に投稿の状態・本文・画像を読み直し、verified を true、verified_at に日時を書いてください")
-    conn = via_check(job, d, pub, "publish", "publish.json", errors, flags)
-    if conn is not None and not text_of(conn.get("gate_checked_at")):
+    conn = via_check(job, d, pub, "update" if redo else "publish", "publish.json", errors, flags)
+    if conn is not None and not redo and not text_of(conn.get("gate_checked_at")):
         flags.append("この接続で関所の拒否テストをした記録がない（関所を入れたサイトでは rules/publish-gate.md の手順で確かめ、connect --gate-blocked で残す）")
     summary = {"status": pub.get("status"), "url": pub.get("url")}
     if not errors and pub["status"] == "publish":
@@ -3543,7 +3557,9 @@ def seed(job, d, stage):
                                      "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く"}})
         carry_shots(d)
     elif stage == "draft":
-        put("wordpress.json", {"is_template": True, "site": job.get("site_url") or "", "post_id": None, "status": "draft",
+        was = json_file(Path(job["redo_of"]) / "wordpress.json", {}) if job.get("redo_of") else {}
+        put("wordpress.json", {"is_template": True, "site": job.get("site_url") or "", "post_id": was.get("post_id") if isinstance(was.get("post_id"), int) else None,
+                               "status": "publish" if job.get("redo_of") else "draft",
                                "featured_media": None, "edit_url": "", "categories": [], "slug": "", "internal_links_shortfall": "", "internal_links_checked": [], "verified_on": "", "change_note": "",
                                "read_back": {"at": "", "h2": None}})
     elif stage == "inspect":
@@ -3770,10 +3786,33 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 保存するもの（{d}/）
   publish.json  投稿ID、状態（publish／future）、予約日時、URL、読み直した日時、使った接続の名前（via）"""}[stage]
+    if job.get("redo_of") and stage == "draft":
+        body = f"""作り直しの記事：公開したまま進める。投稿を下書きに戻さない・新しい投稿を作らない。この工程では、公開中の本文をまだ書き換えない。
+  1. 公開中の同じ投稿（前回の作業票 {job['redo_of']}/wordpress.json の post_id）を読み出し、いまの本文を live_before.html に保存する（表示が崩れたときに、すぐ戻すための控え）。
+  2. 新しく作った画像・差し替える画像だけを、アップロードする。前回のまま使う画像は、公開中の本文にあるURLをそのまま使う（アップロードし直さない）。
+  3. 公開記事に上書きする最終の本文を、article_final.html に作る。画像依頼の目印、仮の広告リンク（AFF_LINK）、作業メモを残さない。
+  検品は、WordPressに書く前に、この article_final.html と画像で行う。合格したあとの公開の工程で、公開中の本文を一度で上書きする。
+
+保存するもの（{d}/）
+  live_before.html    更新する前の、公開中の本文
+  article_final.html  公開記事に上書きする最終の本文
+  wordpress.json      投稿ID（前回と同じ）、状態（publish。公開のまま）、アイキャッチのメディアID、読み出した日時（read_back の at）、変えた点（change_note）"""
+    elif job.get("redo_of") and stage == "publish":
+        body = f"""作り直しの記事：公開中の同じ投稿の本文を、検品に合格した article_final.html で上書きする。状態は公開のまま。下書きに戻さない・新しい投稿を作らない。
+  本文だけを書き換えられる接続でよい。アイキャッチやタイトルを変えたときだけ、それも更新する。URL（スラッグ）と公開日は変えない。
+  公開済みの記事の更新なので、関所（公開ゲート）の許可証は要らない。
+  更新したら、ログインしていない状態で公開URLを開き、見出し・画像・吹き出し・装飾の表示を確かめる。崩れていたら、live_before.html の本文へすぐ戻してから、原因を直す。
+公開できたかは、作業票が公開URLを自分で開き、検品した本文（全部のH2と、本文の抜き取り）と照らし合わせて確かめる。
+作業票が公開URLを開けない実行環境では、submit がそう表示する。そのときは、ログインしていない状態で公開URLを開き、ページのHTMLをそのまま published.html に保存してから、もう一度 submit する。
+
+保存するもの（{d}/）
+  publish.json  投稿ID（前回と同じ）、状態（publish）、URL、読み直した日時、使った接続の名前（via。公開済みの更新に使う接続）"""
+    elif job.get("redo_of") and stage == "inspect":
+        body += "\n\n作り直しの記事：WordPressの下書きはない。公開記事に上書きする前の article_final.html と画像を開いて確かめる（公開中の記事は、まだ前のまま）。"
     if stage in ("draft", "publish"):
         body = ("操作の前に作業票の担当を再確認し、投稿ID・スラッグで公開・予約・下書きとメディアを照合する。"
                 "再開後に保存済みと判明したら同じものを読み直す。結果不明のまま作成・更新・公開を再送しない。"
-                "作り直しでは公開中の投稿を下書きに戻さず、公開を維持できないときは手元に保存して保留する。\n" + body)
+                "作り直しでは公開中の投稿を下書きに戻さず、公開したまま同じ投稿の本文を更新する。\n" + body)
     if stage == "draft" and not job.get("redo_of") and URL.match(text_of(job.get("site_url"))) and job_slug(d):
         ok, post = published_with_slug(job["site_url"], job_slug(d))
         if post:
@@ -3781,7 +3820,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
                      f"\n  作業票の保存先が古い状態へ戻った疑いがあります。{me} reconcile --jobs-dir {d.parent} で突き合わせ、公開済みなら {me} adopt --job {d} --url <公開URL> で記録します。")
     if stage in ("draft", "publish"):
         conns = load_connections(d.parent).get(job["floor_id"], [])
-        op = "draft" if stage == "draft" else "publish"
+        op = ("media" if stage == "draft" else "update") if job.get("redo_of") else ("draft" if stage == "draft" else "publish")
         able = [c for c in conns if op in c.get("operations", [])]
         body += "\n\n使う接続\n" + (connection_lines(able) + f"\n  {OPS[op]}は、この一覧の接続で行い、その名前を via に書く。ほかの接続で行わない。" if able
                                     else f"  このサイトの{OPS[op]}に使う接続が、まだ登録されていません。{me} connect --jobs-dir {d.parent} で一覧を見て、使う接続を登録する（rules/access-keys.md の6節）。")
@@ -4098,7 +4137,8 @@ def cmd_start(a):
         was = json_file(Path(redo_of) / "job.json", {}).get("recovered")
         if isinstance(was, dict) and text_of(was.get("url")):
             print(f"前回の記事は、公開だけを確かめて記録したものです（{was['url']}）。前回の調査や投稿IDの記録はないので、投稿IDは、この公開URLの投稿を接続先で探して確かめます。")
-        print(f"作り直し：前回の作業票は {redo_of}。" + ("" if job["stage"] == "write" else "リサーチからやり直し、") + "下書き保存では前回と同じ投稿（wordpress.json の post_id）を照合します。公開中・予約中を下書きに戻しません。別の投稿を作らず、公開状態を維持できない場合は手元に保存して保留します。")
+        print(f"作り直し：前回の作業票は {redo_of}。" + ("" if job["stage"] == "write" else "リサーチからやり直し、") + "公開したまま進めます。投稿を下書きに戻しません・新しい投稿を作りません・URL（スラッグ）を変えません。"
+              "検品は、WordPressに書く前に、手元の最終の本文（article_final.html）で行い、合格したあとの公開の工程で、公開中の本文を一度で上書きします。")
     print(brief(job, d))
     print("\n" + write_board(base, a.board_dir))
     return 0
@@ -4993,9 +5033,17 @@ def cmd_today(a):
     if unchecked:
         print(f"\n注意：導入チェックがまだです（{'、'.join(unchecked[:12])}{' ほか' if len(unchecked) > 12 else ''}）。サイトごとに {me} doctor --jobs-dir {base} --floor \"<サイト名>\" で、始める前提がそろっているかを確かめます。")
     conns = load_connections(base)
+    nomedia = []
     for c in planned:
-        if not conns.get(c["floor"]):
+        mine = conns.get(c["floor"]) or []
+        if not mine:
             print(f"\n注意：{c['floor']} は接続の一覧が未登録です。どの接続で下書き保存・画像・公開をするかを、connect で登録します（rules/access-keys.md の6節）。")
+        elif not any("media" in x.get("operations", []) for x in mine):
+            nomedia.append(c["floor"])
+    if nomedia:
+        print(f"\n止まる原因：{'、'.join(nomedia)} には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）。記事を作っても入稿で止まるので、新しい記事を始めません。"
+              "\n  以前に画像つきで入稿できた方法があるなら、その接続を connect で登録して使う。ないなら、本人に「画像をアップロードできる接続（アイキャッチ・カテゴリー・公開もできるもの）」を頼む。"
+              "1日のまとめの先頭に、この1行を書く。作り直し（公開済みの本文の更新）は、いまの接続で進める。")
     slots, assigned = limit, 0
     if active:
         print(f"\n1. 途中の作業票を先に進める（{len(active)}件。サイトを一巡しながら、各サイトで差し戻し・確認・終わりに近い工程を優先）"
@@ -5009,7 +5057,7 @@ def cmd_today(a):
         cap = wip_limit(plan["sites"][floor])
         used = c["open"] + sum(j["floor_id"] == floor for j, _ in review)
         c["room"] = min(c["room"], max(0, cap - used))
-        if floor in suspect or floor in nocat or "research" in blocks.get(floor, {}) or c["daily"] <= 0:
+        if floor in suspect or floor in nocat or floor in nomedia or "research" in blocks.get(floor, {}) or c["daily"] <= 0:
             c["room"] = 0
         if used >= cap:
             blocked_new.append(f"{floor} {used}/{cap}")

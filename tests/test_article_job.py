@@ -800,7 +800,8 @@ class ArticleJobTests(unittest.TestCase):
         j.through(None)
         code, out = run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--supervise", "off"])
         self.assertIn("作り直し：前回の作業票は", out)
-        self.assertIn("同じ投稿（wordpress.json の post_id）を照合します。公開中・予約中を下書きに戻しません", out)
+        self.assertIn("公開したまま進めます。投稿を下書きに戻しません・新しい投稿を作りません・URL（スラッグ）を変えません", out)
+        self.assertIn("合格したあとの公開の工程で、公開中の本文を一度で上書きします", out)
         dirs = [p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file()]
         self.assertEqual(len(dirs), 2)
         new = next(json.loads((p / "job.json").read_text(encoding="utf-8")) for p in dirs if p != j.dir)
@@ -914,10 +915,38 @@ class ArticleJobTests(unittest.TestCase):
         r.tmp, r.sup = j.tmp, False
         r.dir = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and p != j.dir and (p / "job.json").is_file())
         r.through("draft")
-        r.do_draft()
+        brief = run(["next", "--job", str(r.dir)])[1]
+        for word in ("作り直しの記事：公開したまま進める。投稿を下書きに戻さない・新しい投稿を作らない。この工程では、公開中の本文をまだ書き換えない", "live_before.html",
+                     "検品は、WordPressに書く前に、この article_final.html と画像で行う"):
+            self.assertIn(word, brief)
+        seeded = json.loads((r.dir / "wordpress.json").read_text(encoding="utf-8"))
+        self.assertEqual((seeded["post_id"], seeded["status"]), (123, "publish"))   # 前回と同じ投稿。公開のまま
+        r.do_draft()                                                                  # 新しい記事と同じ記録（下書きに戻した形）は、通さない
+        out = r.submit()[1]
+        self.assertIn("作り直しは、公開したまま進めます。投稿を下書きに戻しません", out)
+        self.assertIn("いまの本文を読み出して live_before.html に保存してください", out)
+        self.assertIn("内容のどこを変えたかを wordpress.json の change_note に", out)
+        live = dict(WP, status="publish", read_back={"at": "2026-12-19T10:00:00+09:00"})
+        r.put("live_before.html", "<p>" + "更新する前の、公開中の本文。" * 30 + "</p>")
+        r.put("wordpress.json", live)
         self.assertIn("内容のどこを変えたかを wordpress.json の change_note に", r.submit()[1])
-        r.put("wordpress.json", dict(WP, change_note="導入文に答えを入れ、手順のスクリーンショットを足した"))
-        self.assertEqual(r.submit()[0], 0)
+        r.put("wordpress.json", dict(live, change_note="すべてのH2に商標ワードを入れ、吹き出しの中の名前を消した"))
+        code, out = r.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("作り直しの記事：WordPressの下書きはない。公開記事に上書きする前の article_final.html と画像を開いて確かめる", out)
+        r.do_inspect()
+        code, out = r.submit("checker-1")
+        self.assertEqual(code, 0, out)
+        for word in ("公開中の同じ投稿の本文を、検品に合格した article_final.html で上書きする。状態は公開のまま", "本文だけを書き換えられる接続でよい",
+                     "公開済みの記事の更新なので、関所（公開ゲート）の許可証は要らない", "live_before.html の本文へすぐ戻してから"):
+            self.assertIn(word, out)
+        self.assertNotIn("permit --job", out)
+        r.put("publish.json", {"is_template": False, "post_id": 123, "status": "future", "scheduled_for": "2026-12-20T07:00:00+09:00", "url": "https://example.com/kenon-kuchikomi/", "verified": True, "verified_at": "2026-12-19T11:00:00+09:00"})
+        self.assertIn("status は publish（公開のまま）にしてください。下書きや予約に変えません", r.submit()[1])
+        r.do_publish()
+        code, out = r.submit()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(r.job["stage"], "done")
 
     def test_supervised_and_published_job_shows_done_on_the_board(self):
         j = Job(self, supervise="on")
@@ -2388,7 +2417,7 @@ class RecoverWithoutFolderTests(unittest.TestCase):
         self.assertIn("前回のリサーチは今の基準を満たしていないため、引き継げません", out)   # 調査の記録は戻っていない
         self.assertIn(f"前回の記事は、公開だけを確かめて記録したものです（{self.link}）", out)
         self.assertIn("投稿IDは、この公開URLの投稿を接続先で探して確かめます", out)
-        self.assertIn("リサーチからやり直し、下書き保存では前回と同じ投稿", out)
+        self.assertIn("リサーチからやり直し、公開したまま進めます", out)
         redo = [j for j, _ in aj.all_jobs(Path(self.base)) if j.get("redo_of")]
         self.assertEqual([(j["stage"], j["assets"]) for j in redo], [("research", "official_ok")])
 
@@ -3558,4 +3587,60 @@ class OwnerFeedbackTests(unittest.TestCase):
         self.assertIn("検索結果を10件記録しているのに、本文まで読んだ競合記事が0本です", out)
         j.do_research()
         self.assertEqual(j.submit()[0], 0)
+
+
+class ConnectionLimitTests(unittest.TestCase):
+    """本文の保存・書き換えしかできない接続（画像をアップロードできない中継）しかないサイトの扱い。"""
+
+    def test_a_site_whose_connection_cannot_upload_pictures_gets_no_new_articles_and_the_cause_is_shown(self):
+        j = Job(self)
+        base = j.tmp.name
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--daily", "2", "--add", "ケノン 口コミ", "--add", "K2"])
+        run(["plan", "--jobs-dir", base, "--floor", "B", "--site", "https://b.example.com", "--daily", "1", "--add", "B1"])
+        j.through(None)
+        run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "中継（本文だけ）", "--kind", "relay", "--ops", "draft,update"])
+        run(["connect", "--jobs-dir", base, "--floor", "B", "--name", "WordPress.com連携", "--kind", "wpcom", "--ops", "draft,media,update,publish"])
+        out = run(["today", "--jobs-dir", base])[1]
+        self.assertIn("止まる原因：floor-1 には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）", out)
+        self.assertIn("記事を作っても入稿で止まるので、新しい記事を始めません", out)
+        self.assertIn("本人に「画像をアップロードできる接続（アイキャッチ・カテゴリー・公開もできるもの）」を頼む", out)
+        self.assertIn("作り直し（公開済みの本文の更新）は、いまの接続で進める", out)
+        starts = [line.split("：")[0].strip() for line in out.splitlines() if " start --jobs-dir " in line]
+        self.assertEqual(starts, ["B"])
+
+    def test_a_redo_is_published_through_a_connection_that_can_update_live_posts(self):
+        j = Job(self)
+        base = j.tmp.name
+        j.through(None)
+        run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "中継（本文だけ）", "--kind", "relay", "--ops", "draft,update"])
+        run(["start", "--jobs-dir", base, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo", "--supervise", "off"])
+        r = object.__new__(Job)
+        r.tmp, r.sup = j.tmp, False
+        r.dir = next(p for p in Path(base).iterdir() if p.is_dir() and p != j.dir and (p / "job.json").is_file())
+        r.through("draft")
+        r.put("article_final.html", FINAL)
+        r.put("live_before.html", "<p>" + "更新する前の、公開中の本文。" * 30 + "</p>")
+        r.put("wordpress.json", dict(WP, status="publish", read_back={"at": "2026-12-19T10:00:00+09:00"}, change_note="すべてのH2に商標ワードを入れた"))
+        code, out = r.submit()
+        self.assertEqual(code, 0, out)     # 作り直しの準備では、下書き保存の接続を求めない
+        r.do_inspect()
+        code, out = r.submit("checker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("中継（本文だけ）", out)   # 公開済みの更新に使える接続として表示される
+        r.do_publish()
+        self.assertIn("publish.json の via に、公開済みの更新に使った接続の名前を書いてください", r.submit()[1])
+        r.put("publish.json", {"is_template": False, "post_id": 123, "status": "publish", "url": "https://example.com/kenon-kuchikomi/", "verified": True,
+                               "verified_at": "2026-12-19T11:00:00+09:00", "via": "中継（本文だけ）"})
+        code, out = r.submit()
+        self.assertEqual(code, 0, out)
+
+    def test_balloon_icons_and_names_are_optional(self):
+        j = TalkJob(self)
+        job = j.job
+        job["stage"] = "draft"
+        (j.dir / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        j.put("article_final.html", FINAL)
+        j.put("wordpress.json", WP)
+        out = j.submit()[1]
+        self.assertIn("アイコンや名前は、サイトに登録済みのふきだしセットがあるときだけ付ける。なくてもよく、その表示の確認で止めない", out)
 
