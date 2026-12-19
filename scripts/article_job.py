@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20b"
+BUILD = "2026-12-20c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -1836,6 +1836,11 @@ def cmd_connect(a):
                 if "publish" not in cur.get("operations", []):
                     sys.exit("関所の拒否テストは、公開に使う接続で行います。この接続の使い道に publish がありません")
                 cur["gate_checked_at"] = now()
+                cur.pop("no_gate_at", None)
+            if a.no_gate:
+                if "publish" not in cur.get("operations", []):
+                    sys.exit("--no-gate は、公開に使う接続に付けます。この接続の使い道に publish がありません")
+                cur["no_gate_at"] = now()
             floors[a.floor] = conns
             # 同じ使い道を2つの接続に持たせると、どちらで行ったかが分からなくなる
             for op in cur.get("operations", []):
@@ -2038,12 +2043,20 @@ def rollback_signs(base, floor, jobs, deep=False):
             elif ok and not post and job["stage"] == "done" and job.get("state") == "done" and not job.get("recovered"):
                 signs.append(f"「{job['keyword']}」は、作業票では公開済みですが、サイトにそのスラッグ（{slug}）の公開記事が見つかりません（予約投稿・スラッグの変更・非公開のどれかを確かめる）")
     if gate and not signs:
-        memo[floor] = {"gate_passed": int(gate["passed"]), "local": len(local), "checked_at": now()}
+        memo[floor] = {"gate_passed": int(gate["passed"]), "local": len(local), "checked_at": now(), "reach": True, "gate": True}
         write_json(memo_path, memo)
     else:
         memo[floor] = dict(seen, checked_at=now(), signs=len(signs), reach=bool(reach))   # 届かなかったときも控えて、20分は開き直さない
+        if reach:
+            memo[floor]["gate"] = bool(gate)    # サイトに届いたときだけ、関所の有無を控える（届かないときは、前に確かめた結果のまま）
         write_json(memo_path, memo)
     return reach, signs, gate
+
+
+def gate_absent(base, floor):
+    """このサイトに公開の関所が入っていないことを、サイトを開いて確かめた記録があるか（today が20分おきに確かめ直す）。"""
+    seen = json_file(Path(base) / "reconcile.json", {}).get(floor)
+    return isinstance(seen, dict) and seen.get("reach") is True and seen.get("gate") is False
 
 
 def cmd_reconcile(a):
@@ -2415,7 +2428,7 @@ def doctor_checks(base, floor):
         _, gate = gate_status(site)
         pub = next((c for c in conns if "publish" in c.get("operations", [])), None)
         if gate is None:
-            add("note", "公開の関所", "入っていない。作業票を通さない公開を止めたいサイトには入れる（rules/publish-gate.md）")
+            add("note", "公開の関所", "入っていない。このサイトでは、検品に合格した記事を、許可証なしでそのまま公開する（公開は止めない）。作業票を通さない公開を止めたいサイトには入れる（rules/publish-gate.md）")
         elif not gate.get("enabled", True):
             add("ng", "公開の関所", "入っているが、止まっている。本人が管理画面の「ツール → AIオフィスの関所」で動かす")
         elif pub is not None and not text_of(pub.get("gate_checked_at")):
@@ -4192,7 +4205,7 @@ def cmd_next(a):
             if job["stage"] == "publish" and job.get("publish_mode") == "draft_only":
                 sys.exit("下書き限定の作業票です。公開しません")
             if not job.get("pending_publish") and not redo:
-                why = route_problem(job, routes, job["stage"])
+                why = route_problem(job, routes, job["stage"], d.parent)
                 if why:
                     sys.exit(why)
             if job.get("pending_publish"):
@@ -5000,7 +5013,7 @@ def waits_outside(job, d, blocked, routes):
         return bool(reason)
     if job.get("redo_of"):
         return bool(redo_wait(job, d, kind, reason, routes))
-    return bool(reason or route_problem(job, routes, kind))
+    return bool(reason or route_problem(job, routes, kind, d.parent))
 
 
 def stalled_take(job, d, kind, take):
@@ -5017,11 +5030,20 @@ def stalled_take(job, d, kind, take):
     return time.time() - newest > QUIET_MINUTES * 60
 
 
-def route_problem(job, routes, kind):
+def route_problem(job, routes, kind, base=None):
     if kind == "draft" and any(not any(op in c.get("operations", []) and c.get("verified_at") for c in routes) for op in ("draft", "media")):
         return "下書きと画像を保存できる接続を確認。本文だけの入稿はしない"
-    if kind == "publish" and (job.get("publish_mode") != "auto" or not any("publish" in c.get("operations", []) and c.get("gate_checked_at") and c.get("verified_at") for c in routes)):
-        return "公開の委任・接続・関所の拒否テストを確認"
+    if kind == "publish":
+        able = [c for c in routes if "publish" in c.get("operations", []) and c.get("verified_at")]
+        if job.get("publish_mode") != "auto" or not able:
+            return "公開の委任・接続・関所の拒否テストを確認"
+        # 関所は、入れたいサイトにだけ入れるもの（rules/publish-gate.md）。入っていないサイトでは、検品に合格した記事を、標準委任の範囲でそのまま公開する。
+        # 入っているサイト・有無を確かめられないサイトでは、公開に使う接続で拒否テストを済ませてから公開する。
+        no_gate = base is not None and gate_absent(base, job.get("floor_id"))
+        if not any(c.get("gate_checked_at") or c.get("no_gate_at") or no_gate for c in able):
+            return ("公開の委任・接続・関所の拒否テストを確認（関所を入れたサイトは、公開に使う接続で拒否テストをして connect --gate-blocked。"
+                    "関所を入れていないサイトは、today がサイトを開いて確かめれば進む。作業票からサイトを開けない環境では、"
+                    "<サイト>/wp-json/aio-gate/v1/status が見つからないことをWeb取得で確かめて connect --no-gate）")
     return None
 
 
@@ -5063,7 +5085,7 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             elif j.get("redo_of"):
                 reason = redo_wait(j, d, kind, reason, routes)
             else:
-                reason = reason or route_problem(j, routes, kind)
+                reason = reason or route_problem(j, routes, kind, d.parent)
         print("  " + status_line(j, d))
         if busy and not stale:
             print(f"    ［受取済］再配布しない。前担当 {busy.get('run_id')}。" + clock_note(j, kind))
@@ -5169,7 +5191,7 @@ def cmd_today(a):
     for c in planned:
         seen = memo.get(c["floor"]) if isinstance(memo.get(c["floor"]), dict) else {}
         try:
-            fresh = not seen.get("signs") and datetime.now(timezone.utc) - datetime.fromisoformat(seen["checked_at"]) < timedelta(minutes=20)
+            fresh = ("gate" in seen or seen.get("reach") is False) and not seen.get("signs") and datetime.now(timezone.utc) - datetime.fromisoformat(seen["checked_at"]) < timedelta(minutes=20)
         except (KeyError, TypeError, ValueError):
             fresh = False
         if c["site"] and not fresh:
@@ -5443,6 +5465,7 @@ def main(argv=None):
     s.add_argument("--note", default="")
     s.add_argument("--verified", action="store_true", help="この接続で、実際に読み取りか小さな操作を1回行って確かめた")
     s.add_argument("--gate-blocked", action="store_true", help="この接続で関所の拒否テストを行い、許可証なしの公開が止まることを確かめた")
+    s.add_argument("--no-gate", action="store_true", help="このサイトに公開の関所が入っていないことを、<サイト>/wp-json/aio-gate/v1/status を開いて確かめた（作業票からサイトを開けない環境で使う）")
     s.add_argument("--remove", action="store_true")
     s.set_defaults(fn=cmd_connect)
     s = sub.add_parser("trouble")

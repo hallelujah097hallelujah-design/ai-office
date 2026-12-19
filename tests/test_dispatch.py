@@ -237,6 +237,51 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("本文だけの入稿はしない", out)
         self.assertIn("関所の拒否テストを確認", out)
 
+    def seen(self, floor, **facts):
+        memo = aj.json_file(self.root / "reconcile.json", {})
+        memo[floor] = dict(checked_at=aj.now(), signs=0, **facts)
+        aj.write_json(self.root / "reconcile.json", memo)
+
+    def test_a_site_without_the_gate_publishes_inspected_articles_without_a_refusal_test(self):
+        self.site("A")
+        self.routes["A"][0].pop("gate_checked_at")
+        folder = self.job("A", "p", "publish")
+        self.seen("A", reach=True, gate=False)          # サイトを開いて、関所が入っていないことを確かめた
+        out = self.invoke("today")
+        self.assertIn(" next --job ", out)
+        self.assertNotIn("関所の拒否テストを確認", out)
+        self.assertIsNone(aj.route_problem(aj.json_file(folder / "job.json", {}), self.routes["A"], "publish", self.root))
+        self.routes["A"][0].pop("verified_at")          # 使って確かめていない接続では、関所がなくても公開しない
+        self.assertIn("関所の拒否テストを確認", self.invoke("today"))
+
+    def test_a_site_with_the_gate_or_an_unknown_site_still_needs_the_refusal_test(self):
+        self.site("A")
+        self.site("B")
+        for floor in ("A", "B"):
+            self.routes[floor][0].pop("gate_checked_at")
+            self.job(floor, "p" + floor, "publish")
+        self.seen("A", reach=True, gate=True, gate_passed=0, local=0)   # 関所が動いているサイト
+        self.seen("B", reach=False)                                      # 作業票からサイトを開けなかった
+        out = self.invoke("today")
+        self.assertNotIn(" next --job ", out)
+        self.assertEqual(out.count("関所の拒否テストを確認"), 2)
+        self.assertIn("connect --no-gate", out)
+        self.routes["B"][0]["no_gate_at"] = aj.now()    # 開けない環境では、Web取得で確かめて記録する
+        out = self.invoke("today")
+        self.assertEqual(out.count(" next --job "), 1)
+        self.assertIn("pB", [line for line in out.splitlines() if " next --job " in line][0])
+
+    def test_connect_records_that_a_site_has_no_gate_only_on_the_publish_route(self):
+        self.site("A")
+        self.routes["A"] = [dict(name="中継", operations=["publish", "draft"], verified_at=aj.now()), dict(name="画像", operations=["media"], verified_at=aj.now())]
+        self.invoke("today")
+        self.invoke("connect", "--floor", "A", "--name", "中継", "--no-gate")
+        saved = aj.json_file(self.root / "connections.json", {})["floors"]["A"]
+        self.assertTrue(saved[0]["no_gate_at"])
+        with self.assertRaises(SystemExit) as stop:
+            aj.main(["connect", "--jobs-dir", str(self.root), "--floor", "A", "--name", "画像", "--no-gate"])
+        self.assertIn("公開に使う接続", str(stop.exception))
+
     def test_future_is_not_republished_and_does_not_block_unrelated_work(self):
         self.site("A")
         later = datetime.now(timezone.utc) + timedelta(days=1)
