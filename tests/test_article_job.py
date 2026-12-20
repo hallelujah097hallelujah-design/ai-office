@@ -22,6 +22,9 @@ import article_job as aj
 
 # テストでは外のサイトへつながない。公開の確認は、保存した公開ページ（published.html）との照合で行う。
 aj.fetch_public = lambda url: (None, "テストでは外へつなぎません")
+# 記事の厚み（字数・H3・本編の分量）は、DepthTests で、実際の基準に戻して確かめる。ほかのテストの小さな見本記事には求めない。
+REAL_DEPTH = (aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE)
+aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE = (0, 0), 0, 0
 
 ARTICLE = """<!-- wp:paragraph -->
 <p>ケノンは公式ショップで買うのが一番お得です。</p>
@@ -130,8 +133,10 @@ WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "stat
       "internal_links_shortfall": "関連する記事がまだないサイト",
       "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 3}}
 SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ",
-          "show": "as_is", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円", "css_width": 390}]   # 1枚は、本文にもそのまま載せる
-AI_MADE = {"made": "ai_one_shot", "inputs": [], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 素材を渡して、AIに1枚まるごと作らせた画像の記録
+          "show": "as_is", "kind": "screen", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円", "css_width": 390}]   # 1枚は、本文にもそのまま載せる
+AI_MADE = {"made": "ai_one_shot", "inputs": ["images/shot-01.png"], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 公式の素材を渡して、AIに1枚まるごと作らせた画像の記録
+NO_MATERIAL = {"reason": "公式ページが画像の保存を拒否し、公式の素材が1つも取れなかった", "tried": ["Dotのブラウザーで撮影", "プレスリリースを検索", "公式アプリのストアページを確認"]}
+ONE_SHOWN = {"reason": "見せる意味のある公式の絵は、商品ページの1枚だけだった", "tried": ["公式サイトの商品ページ", "プレスリリース", "公式アプリのストアページ"]}   # そのまま載せる公式の絵が2枚に届かないときの記録
 
 
 def SEARCHES(n):
@@ -203,7 +208,7 @@ class Job:
     def do_write(self):
         self.put("article.html", DRAFT)
         self.put("meta.json", META)
-        self.put("facts_check.json", {"is_template": False, "rows": [{"claim": f"記述{i}", "fact_id": f"F{i}", "match": True} for i in range(1, 6)]})
+        self.put("facts_check.json", {"is_template": False, "rows": [{"claim": f"記述{i}", "fact_id": f"F{i}", "match": True} for i in range(1, 7)]})   # F6 は実体験の事実
 
     def do_finish(self):
         self.put("article_finished.html", FINISHED)
@@ -214,7 +219,7 @@ class Job:
         self.put("images/h2-01.png", png(1200, 630, 2))
         self.put("images/h2-02.png", png(1200, 630, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
-        self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
+        self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "as_is_skip": ONE_SHOWN, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
                                  "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="ケノンの価格まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
 
     def do_draft(self):
@@ -772,10 +777,16 @@ class ArticleJobTests(unittest.TestCase):
         self.assertIn("見本1.png", brief)
         j.put("images.json", data)
         self.assertIn("見本を参照画像として渡して同じテイストで作り、style_refs に", j.submit()[1])
-        j.put("images.json", dict(data, style_refs=["見本1.png"], screenshots=[], screenshot_shortfall={"reason": "公式ページが画像の保存を拒否した", "tried": ["Dotのブラウザーで撮影", "別のページで撮影"]}))
+        none = dict(data, style_refs=["見本1.png"], screenshots=[], screenshot_shortfall={"reason": "公式ページが画像の保存を拒否した", "tried": ["Dotのブラウザーで撮影", "別のページで撮影"]})
+        j.put("images.json", none)
+        code, out = j.submit()
+        self.assertEqual(code, 1, out)   # 公式の素材なしで作った画像は、試した方法を3つ以上書くまで通らない（文字とアイコンだけの画像に逃げない）
+        self.assertIn("公式の素材（screenshots か materials に書いたファイル）を inputs に入れていない画像が3枚あります（アイキャッチ、本文の画像1、本文の画像2）", out)
+        j.put("images.json", dict(none, material_shortfall=NO_MATERIAL))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("公式ページのスクリーンショットなし", out)
+        self.assertIn("公式の素材を渡していない画像が3枚（理由：公式ページが画像の保存を拒否し", out)
 
     def test_draft_needs_alt_category_planned_slug_and_internal_links(self):
         j = Job(self)
@@ -874,15 +885,15 @@ class ArticleJobTests(unittest.TestCase):
         j.put("images.json", data)
         self.assertIn("手順を説明する見出しに、公式の画面のスクリーンショットがありません", j.submit()[1])
         used_inside = {k: v for k, v in SHOTS[0].items() if k not in ("show", "alt")}     # 本文にはそのまま載せず、見出しの画像の中で見せる
-        skip = "公式ページに、本文でそのまま見せる意味のある画面がないため"
-        j.put("images.json", dict(data, screenshots=[dict(used_inside, h2="ケノンを買う手順")], as_is_skip=skip))
+        not_given = [dict(data["body"][0], inputs=[])] + data["body"][1:]
+        j.put("images.json", dict(data, body=not_given, screenshots=[dict(used_inside, h2="ケノンを買う手順")]))
         # その見出しの画像は、スクリーンショットを素材に渡して作る（あとから貼り重ねない）
         self.assertIn("スクリーンショット images/shot-01.png を置く見出し「ケノンを買う手順」の画像の inputs に、このファイルがありません", j.submit()[1])
         # 本文にそのまま載せる（show が as_is）なら、その見出しで本物の画面を見せているので、素材に渡していなくても通る
         j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="ケノンを買う手順")]))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
-        self.assertIn("公式スクリーンショット1枚を、本文にそのまま掲載", out)
+        self.assertIn("本文にそのまま載せる公式の絵が1枚（理由：見せる意味のある公式の絵は、商品ページの1枚だけ", out)
 
     def test_a_screenshot_shown_as_it_is_must_be_readable_on_a_phone(self):
         """PCの幅で撮った横長の画面は、スマホで半分以下に縮んで読めない。スマホの幅・2倍で撮らせる（本人：小さいと高齢の人には見えない）。"""
@@ -927,30 +938,41 @@ class ArticleJobTests(unittest.TestCase):
         j = Job(self)
         j.through("images")
         brief = run(["next", "--job", str(j.dir)])[1]
-        self.assertIn("撮った公式ページのスクリーンショットは、1枚以上を本文にもそのまま載せる", brief)
+        self.assertIn("本文にそのまま載せる公式の絵は、記事全体で2枚以上", brief)
+        self.assertIn("文章の切り抜き（kind が text）は1枚までで、枚数に数えない", brief)
         self.assertIn('"show": "as_is"', brief)
         seeded = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
         self.assertEqual(seeded["screenshots"][0]["show"], "as_is")
         j.do_images()
         data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        data.pop("as_is_skip")
         inside_only = [{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]
         j.put("images.json", dict(data, screenshots=inside_only))
         code, out = j.submit()
         self.assertEqual(code, 1)
-        self.assertIn("公式ページのスクリーンショットを、本文にそのまま載せる指定がありません", out)
-        self.assertIn('"show": "as_is"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）', out)
+        self.assertIn("本文にそのまま載せる公式の絵が0枚です。2枚以上にしてください", out)
+        self.assertIn("screenshots の画像に show を as_is・kind・h2・alt を書きます", out)
+        # 1枚では足りない。何の絵かを書く。文章の切り抜きは数えない
+        j.put("images.json", dict(data))
+        self.assertIn("本文にそのまま載せる公式の絵が1枚です", j.submit()[1])
+        j.put("images.json", dict(data, screenshots=[{k: v for k, v in SHOTS[0].items() if k != "kind"}]))
+        self.assertIn("kind に、何の絵かを書いてください", j.submit()[1])
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], kind="text")]))
+        self.assertIn("本文にそのまま載せる公式の絵が0枚です", j.submit()[1])
         # 載せる見出しと、何の画面かの説明が要る
         j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="本文にない見出し")]))
         self.assertIn("h2 に、載せる見出し（H2）の文をそのまま書いてください", j.submit()[1])
         j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], alt="画面")]))
         self.assertIn("alt に「どの公式ページの、何の画面か」を書いてください", j.submit()[1])
         # 見せる意味のある画面が公式にないときだけ、理由を書いて進める
-        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip="短い"))
-        self.assertEqual(j.submit()[0], 1)
-        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip="公式ページは文章だけで、本文で見せる意味のある画面や表がないため"))
+        why = "公式ページは文章だけで、本文で見せる意味のある画面や表がないため"
+        for skip in ("短い", why, {"reason": why, "tried": ["公式サイト", "プレスリリース"]}):   # 理由だけ・試した方法が2つでは進めない
+            j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=skip))
+            self.assertEqual(j.submit()[0], 1, skip)
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip={"reason": why, "tried": ["公式サイト", "プレスリリース", "公式アプリのストアページ"]}))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
-        self.assertIn("公式スクリーンショットの本文掲載なし（理由：公式ページは文章だけで", out)
+        self.assertIn("本文にそのまま載せる公式の絵が0枚（理由：公式ページは文章だけで", out)
 
     def test_the_draft_must_contain_the_screenshots_that_are_shown_as_they_are(self):
         j = Job(self)
@@ -971,8 +993,9 @@ class ArticleJobTests(unittest.TestCase):
         j.through("images")
         j.do_images()
         data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        data.pop("as_is_skip")
         j.put("images.json", dict(data, screenshots=[{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]))
-        asked = "本文にそのまま載せる指定がありません"
+        asked = "本文にそのまま載せる公式の絵が0枚です"
         self.assertTrue(any(asked in e for e in aj.check_images(j.job, j.dir)[0]))              # これから合格する記事には求める
         passed = dict(j.job, passes=j.job["passes"] + [{"stage": "images", "at": "2026-12-20T10:00:00+00:00", "files": {}, "flags": [], "summary": {}}])
         self.assertFalse(any(asked in e for e in aj.check_images(passed, j.dir)[0]))            # 合格済みの記事には求めない
@@ -1456,7 +1479,7 @@ class ArticleJobTests(unittest.TestCase):
         self.assertIn("logo", [q["id"] for q in rev["questions"]])
         self.assertIn("同じサイトの記事の画像を開いて見比べ", next(q["q"] for q in rev["questions"] if q["id"] == "taste"))
         # スクリーンショットなしで出すと、上司が公式ページを自分で撮れるか試す
-        j.put("images.json", dict(data, screenshots=[], screenshot_shortfall={"reason": "公式ページが画像の保存を拒否した", "tried": ["Dotのブラウザーで撮影", "別のページで撮影"]}))
+        j.put("images.json", dict(data, screenshots=[], material_shortfall=NO_MATERIAL, screenshot_shortfall={"reason": "公式ページが画像の保存を拒否した", "tried": ["Dotのブラウザーで撮影", "別のページで撮影"]}))
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 2, out)
         rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
@@ -1893,10 +1916,6 @@ class PublishGateTests(unittest.TestCase):
         self.assertEqual(got[3], {"token": "", "stripped": body})
         self.assertEqual(got[4]["token"], "")
         self.assertTrue(got[5]["ok"], got[5])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ConnectionTests(unittest.TestCase):
@@ -2584,7 +2603,7 @@ class HoldAndDropTests(unittest.TestCase):
 
     def test_image_review_does_not_ask_for_logos_on_a_floor_that_does_not_use_official_assets(self):
         for assets, wanted, unwanted in (("no_official", "写真・ロゴがないことは差し戻しの理由にしない", "商品の写真かロゴが入っているか"),
-                                         ("official_ok", "商品の写真かロゴと正式名称が入っているか", "差し戻しの理由にしない")):
+                                         ("official_ok", "文字とアイコン（記号のイラスト）だけの画像が1枚でもあれば差し戻す（理由が書いてあっても通さない）", "差し戻しの理由にしない")):
             j = Job(self, supervise="on")
             job = j.job
             job["assets"] = assets
@@ -3364,18 +3383,18 @@ class ImageMethodTests(unittest.TestCase):
         data = self.images(j)
         brief = run(["next", "--job", str(j.dir)])[1]
         self.assertIn("画像生成AIに1回の指示で、1枚まるごと作らせる", brief)
-        self.assertIn("あとから重ねない（SVG・HTML・画像編集での合成をしない）", brief)
+        self.assertIn("貼り付けは、生成で崩れたときだけの例外。最初から貼り合わせで作らない", brief)
         composed = dict(data, body=[dict(data["body"][0], made="composite")] + data["body"][1:])
         j.put("images.json", composed)
         code, out = j.submit()
         self.assertEqual(code, 1)
-        self.assertIn("画像は、画像生成AIに1回の指示で、1枚まるごと作らせてください（作ったら made に ai_one_shot と書く）", out)
-        self.assertIn("あとから重ねる作り方（SVG・HTML・画像編集での合成）は使いません", out)
+        self.assertIn("made に、作り方を書いてください。ai_one_shot＝素材を渡して、画像生成AIに1回の指示で1枚まるごと作らせた", out)
+        self.assertIn("pasted＝生成でロゴ・画面が崩れたので、本物を貼り付けた（例外）", out)
         j.put("images.json", dict(data, body=[{k: v for k, v in data["body"][0].items() if k != "prompt"}] + data["body"][1:]))
         self.assertIn("prompt に、画像生成に渡した指示を書いてください", j.submit()[1])
         # アイキャッチは、公式の画面を素材に渡して作る
         j.put("images.json", dict(data, hero=dict(data["hero"], inputs=[])))
-        self.assertIn("アイキャッチの inputs に、公式ページのスクリーンショットがありません", j.submit()[1])
+        self.assertIn("公式の素材（screenshots か materials に書いたファイル）を inputs に入れていない画像が1枚あります（アイキャッチ）", j.submit()[1])
         j.put("images.json", dict(data, body=[dict(data["body"][0], prompt="ケノンの価格を大きく。" * 60)] + data["body"][1:]))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
@@ -3389,7 +3408,8 @@ class ImageMethodTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
         ask = next(q["q"] for q in rev["questions"] if q["id"] == "one_shot")
-        self.assertIn("あとから貼り重ねた画像", ask)
+        self.assertIn("文字の箱や素材を四角く切り貼りした画像は差し戻す", ask)
+        self.assertIn("made が pasted の画像は、paste_reason のとおり、生成でロゴ・画面が崩れたための例外か", ask)
         self.assertIn("元の画面と違う内容に変わっていないか", ask)
         self.assertIn("形や文字が崩れたロゴ", next(q["q"] for q in rev["questions"] if q["id"] == "logo"))
         k = Job(self)
@@ -3948,7 +3968,7 @@ class OwnerFeedbackTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as stop:
                 run(["hold", "--job", str(j.dir), "--kind", "owner", "--reason", reason])
             self.assertIn("この理由では、本人待ちにできません（決まりで答えが出ています）", str(stop.exception))
-            self.assertIn("正式名称を文字で入れたオリジナルの画像（図解・写真）で進めます", str(stop.exception))
+            self.assertIn("公式の画像をそのまま載せるか、本物のロゴを貼り付けて進めます", str(stop.exception))
         self.assertNotEqual(j.job["state"], "held")
         # 本人にしかできないことは、これまでどおり本人待ちにできる
         self.assertEqual(run(["hold", "--job", str(j.dir), "--kind", "owner", "--reason", "WordPressの接続が切れていて、本人の再ログインが必要"])[0], 0)
@@ -3965,36 +3985,48 @@ class OwnerFeedbackTests(unittest.TestCase):
         self.assertNotIn(f"resume --job {j.dir}", out)
         self.assertIn("本人待ちの保留：1件", out)
 
-    def test_pictures_that_cannot_match_the_official_material_switch_to_a_plain_form_and_go_on(self):
+    def test_pictures_that_cannot_match_the_official_material_never_fall_back_to_text_only(self):
+        """ロゴ・画面が生成で崩れても、文字とアイコンだけの画像には逃げない。公式の画像をそのまま載せるか、本物を貼り付けて進む（本人の指示）。"""
         j = Job(self, supervise="on")
         j.through("images")
         brief = run(["next", "--job", str(j.dir)])[1]
-        for word in ("その画像の作り直しは1回まで。2回目も違えば、その画像だけ、公式の写真・ロゴ・画面を入れない形", '"plain": "<切り替えた理由>"', "素材が合わないことを理由に、画像の工程を保留にしない",
-                     "アニメ・ゲームのキャラクターや実在の人物は、AIに描かせない", "公式ページのスクリーンショットを本文にそのまま載せ"):
+        for word in ("【オーナー最優先ルール】", "文字とアイコンだけの画像は作らない", "作り直しは1回まで。2回目も違えば、文字だけの画像にせず、次の順で切り替える（保留にしない）",
+                     "made を pasted、paste_reason に崩れた内容", "plain（公式の素材を外した形）は使えない",
+                     "キャラクター・実在の人物が写った公式の画像も、加工せず、そのまま載せてよい", "people を true と書き、画像生成の素材には渡さない",
+                     "プレスリリース（PR TIMESなど）／公式アプリのストアページ"):
             self.assertIn(word, brief)
         # 素材が合わないことを理由にした保留は、種類を問わず受け付けない。道具が使えないときは保留にできる
         for reason in ("公式素材を実参照した6点で各2回生成したが、独自の表示が公式と一致しない", "新規チャットで見本2点・元フルショットを添付し各2回、計10候補。公式のロゴが再現できない"):
             with self.assertRaises(SystemExit) as stop:
                 run(["hold", "--job", str(j.dir), "--reason", reason])
             self.assertIn("この理由では、保留にできません。画像の工程は、素材が合わないことを理由に保留にしません", str(stop.exception))
-        # アイキャッチにスクリーンショットを渡さない形は、理由（plain）があれば通る
         j.do_images()
         data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        # 公式の素材を外した形（plain）は、理由があっても通らない
         data["hero"]["inputs"] = []
+        data["hero"]["plain"] = "2回生成しても、公式の画面の文字が別の内容に変わったため"
         j.put("images.json", data)
         code, out = j.submit("maker-1")
         self.assertEqual(code, 1)
-        self.assertIn("アイキャッチの inputs に、公式ページのスクリーンショットがありません", out)
-        data["hero"]["plain"] = "2回生成しても、公式の画面の文字が別の内容に変わったため"
-        data["body"][0]["plain"] = "2回生成しても、公式のロゴが崩れたため"
+        self.assertIn("アイキャッチ：plain（公式の写真・ロゴ・画面を外した形）は、使えなくなりました", out)
+        self.assertIn("公式の素材（screenshots か materials に書いたファイル）を inputs に入れていない画像が1枚あります（アイキャッチ）", out)
+        # 崩れたときは、本物を貼り付ける（理由つきの例外）か、その見出しを公式の画像そのままにする
+        del data["hero"]["plain"]
+        data["hero"].update(made="pasted", inputs=["images/shot-01.png"])
+        j.put("images.json", data)
+        self.assertIn("paste_reason に、生成で何がどう崩れたかを15字以上で書いてください", j.submit("maker-1")[1])
+        data["hero"]["paste_reason"] = "2回生成しても、公式の画面の料金の数字が別の数字に変わったため"
+        j.put("images/official-kv.png", noisy_png(700, 400))
+        data["body"][0] = {"h2": data["body"][0]["h2"], "file": "images/official-kv.png", "made": "official", "source_url": "https://prtimes.jp/main/html/rd/p/000000001.000012345.html",
+                           "kind": "visual", "people": True, "alt": "ケノン公式のプレスリリースのキービジュアル。価格は69,800円"}
         j.put("images.json", data)
         code, out = j.submit("maker-1")
         self.assertEqual(code, 2, out)
+        self.assertIn("公式の絵2枚を、本文にそのまま掲載", " ".join(aj.check_images(j.job, j.dir)[1]))
         rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
         logo = next(q["q"] for q in rev["questions"] if q["id"] == "logo")
-        self.assertIn("作り直しは1枚につき1回まで。2回目も公式と同じに出なければ、その画像は写真・ロゴを外した形に切り替えさせる", logo)
-        self.assertIn("plain が書いてある画像は、写真・ロゴがないことを差し戻しの理由にせず", logo)
-        self.assertIn("キャラクターや実在の人物を、AIが描いた画像は差し戻す", next(q["q"] for q in rev["questions"] if q["id"] == "one_shot"))
+        self.assertIn("作り直しは1枚につき1回まで。2回目も崩れるなら、その見出しを公式の画像そのまま（made を official）にするか、本物のロゴを貼り付けさせる", logo)
+        self.assertIn("キャラクターや実在の人物を、AIが描いた画像は差し戻す（公式の画像を、そのまま載せるのはよい）", next(q["q"] for q in rev["questions"] if q["id"] == "one_shot"))
         self.assertEqual(run(["hold", "--job", str(j.dir), "--reason", "画像生成の道具がエラーで、ファイルを保存できない。別の方法も試した"])[0], 0)
         # 3.6.0までに画像の工程で保留にしてあった分は、today が「いま再開する」と出す
         job = j.job
@@ -4003,8 +4035,43 @@ class OwnerFeedbackTests(unittest.TestCase):
         run(["plan", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--daily", "1", "--add", "K2"])
         out = run(["today", "--jobs-dir", j.tmp.name])[1]
         self.assertIn("保留のうち1件は、決まりで答えが出ています", out)
-        self.assertIn("その画像だけ公式の写真・ロゴを入れない形", out)
+        self.assertIn("その見出しを公式の画像そのまま（made を official）にするか", out)
         self.assertIn(f"resume --job {j.dir}", out)
+
+    def test_official_pictures_with_characters_are_shown_as_they_are_and_never_redrawn(self):
+        """キャラクター・人物が写った公式の画像は、そのまま載せる。画像生成に渡すと描き直されるので、渡した画像は通さない。"""
+        j = Job(self)
+        j.through("images")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], people=True)]))
+        out = j.submit()[1]
+        self.assertIn("キャラクター・実在の人物が写った素材（people が true）を、画像生成に渡した画像が3枚あります", out)
+        self.assertIn("AIに描き直させず、その公式の画像を、そのまま載せてください", out)
+        # 写真・キービジュアルは、スマホ幅の撮り方（css_width）を求めない。中継が公式のURLから直接取り込んだ画像は、ファイルがなくてよい
+        j.put("images/kv.png", noisy_png(1000, 560))
+        j.put("images/logo.png", noisy_png(300, 90))
+        made = dict(AI_MADE, inputs=["images/logo.png"])
+        shots = [{"file": "images/kv.png", "source_url": "https://kenon.example.org/news/", "show": "as_is", "kind": "visual", "people": True, "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式のキャンペーンのキービジュアル"},
+                 {"file": "", "relay": {"media_id": 812, "width": 1280, "height": 720}, "source_url": "https://prtimes.jp/i/12345/1/resize/d12345-1-abc.jpg", "show": "as_is", "kind": "photo",
+                  "h2": "ケノンの価格まとめ", "alt": "ケノン公式のプレスリリースの商品写真"}]
+        ok = dict(data, screenshots=shots, materials=[{"file": "images/logo.png", "kind": "logo", "source_url": "https://kenon.example.org/", "via": "screenshot"}],
+                  hero=dict(made, file="images/hero.png", alt="ケノンの口コミ"), body=[dict(b, inputs=["images/logo.png"]) for b in data["body"]])
+        ok.pop("as_is_skip")
+        j.put("images.json", ok)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("公式の絵2枚を、本文にそのまま掲載", out)
+        # 文章の切り抜きは1枚まで。通販サイトの画像は、そのまま載せる画像にも使えない
+        k = Job(self)
+        k.through("images")
+        k.do_images()
+        k.put("images/shot-02.png", noisy_png(780, 520))
+        crops = [dict(SHOTS[0], kind="text"), dict(SHOTS[0], file="images/shot-02.png", kind="text", h2="ケノンの価格まとめ")]
+        k.put("images.json", dict(data, screenshots=crops))
+        self.assertIn("文章を切り抜いたスクリーンショット（kind が text）を、本文に2枚載せる指定になっています", k.submit()[1])
+        k.put("images.json", dict(data, body=[dict(h2=data["body"][0]["h2"], file="images/shot-02.png", made="official", source_url="https://www.amazon.co.jp/dp/B000000000", kind="photo", alt="ケノンの商品写真。価格は69,800円")] + data["body"][1:]))
+        self.assertIn("Amazonのページから取った画像は使えません", k.submit()[1])
 
     def test_the_draft_is_saved_by_whoever_can_carry_the_pictures_without_waiting(self):
         j = Job(self, supervise="on")
@@ -4193,6 +4260,9 @@ class MaterialTests(unittest.TestCase):
     def test_official_product_pictures_are_enough_when_no_page_could_be_captured(self):
         j = self.images(screenshots=[], materials=[{"file": "images/mat-01.png", "kind": "product", "source_url": "https://example.com/official/kenon", "via": "screenshot"}])
         j.put("images/mat-01.png", noisy_png(300, 300))
+        self.assertIn("公式の素材（screenshots か materials に書いたファイル）を inputs に入れていない画像が3枚あります", j.submit()[1])
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))   # 取得した商品写真を、素材として渡して作る
+        j.put("images.json", dict(data, hero=dict(data["hero"], inputs=["images/mat-01.png"]), body=[dict(b, inputs=["images/mat-01.png"]) for b in data["body"]]))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("公式サイトから取得した商品写真・ロゴで作成", out)
@@ -4222,3 +4292,140 @@ class MaterialTests(unittest.TestCase):
         j.submit("boss-1", "maker-1")
         asked = " ".join(q["q"] for q in json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))["questions"])
         self.assertIn("本文や表にそのまま載せた画像は、合成として扱わない", asked)
+
+
+class DepthTests(unittest.TestCase):
+    """記事の厚み（本人の指示）：5,000〜8,000字が標準、H2とH3の両方、本編のH2は300字以上、手順は番号つきリスト、実体験の事実を使う。"""
+
+    def setUp(self):
+        relaxed = (aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE)
+        aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE = REAL_DEPTH
+        self.addCleanup(lambda: [setattr(aj, k, v) for k, v in zip(("LENGTH", "SECTION_MIN", "H3_SHARE"), relaxed)])
+
+    @staticmethod
+    def article(sections, tail=True):
+        """sections：(H2の文, [H3の文...], 1段落の字数, 段落の数, 追加のHTML)。"""
+        html = "<p>ケノンは公式ショップで買うのが一番お得です。</p>"
+        for h2, h3s, size, count, extra in sections:
+            para = "<p>" + ("あ" * (size - 1)) + "。</p>"
+            html += f"<h2>{h2}</h2>" + para * count + extra + "".join(f"<h3>{h}</h3>" + para for h in h3s)
+        return html + ("<h2>ケノンのよくある質問</h2><p>短い答え。</p><h2>ケノンのまとめ</h2><p>短いまとめ。</p>" if tail else "")
+
+    def test_the_standard_is_five_to_eight_thousand_characters(self):
+        self.assertEqual(aj.LENGTH, (3000, 5000))
+        split = [("ケノンの価格は69,800円", ["公式", "モール"], 400, 1, ""), ("ケノンの保証は3年", ["登録", "修理"], 400, 1, "")]
+        short = self.article(split)                                                    # 2,400字ほど
+        self.assertIn("3000字に届かない記事は通りません", aj.depth_check(short)[0][0])
+        self.assertIn("同じ内容の言い換えや一般論では増やしません", aj.depth_check(short)[0][0])
+        middle = self.article([(h, s, 650, n, e) for h, s, _, n, e in split])          # 3,900字ほど
+        errors, flags = aj.depth_check(middle)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("標準は5,000〜8,000字です", errors[0])
+        self.assertIn("length_reason に、答えた疑問と、足す話題がない根拠を30字以上で書けば進めます", errors[0])
+        self.assertEqual(aj.depth_check(middle, {"length_reason": "短い理由"})[0], errors)
+        errors, flags = aj.depth_check(middle, {"length_reason": "検索する人の疑問は券の見分け方の1点で、関連する疑問もすべて答えたため"})
+        self.assertEqual(errors, [])
+        self.assertIn("標準の5,000字未満。理由：検索する人の疑問は券の見分け方の1点", flags[0])
+        full = self.article([(h, s, 900, n, e) for h, s, _, n, e in split])            # 5,400字ほど
+        self.assertEqual(aj.depth_check(full), ([], []))
+
+    def test_h2_and_h3_are_both_used_and_the_main_sections_are_not_thin(self):
+        flat = self.article([("ケノンの価格は69,800円", [], 900, 3, ""), ("ケノンの保証は3年", [], 900, 3, "")])
+        self.assertIn("H3で分けたH2が1つもありません。H2とH3の両方を使ってください", " ".join(aj.depth_check(flat)[0]))
+        four = [("ケノンの価格は69,800円", ["公式", "モール"], 500, 1, ""), ("ケノンの保証は3年", [], 700, 2, ""), ("ケノンの届く日は3日", [], 700, 2, ""), ("ケノンの返品は8日以内", [], 700, 2, "")]
+        self.assertIn("H3で分けたH2が、本編4個のうち1個です。半分以上のH2を", " ".join(aj.depth_check(self.article(four))[0]))
+        four[1] = ("ケノンの保証は3年", ["登録", "修理"], 500, 1, "")
+        self.assertEqual(aj.depth_check(self.article(four))[0], [])
+        # まとめ・よくある質問は、本編に数えない。本編のH2が薄い記事は通さない
+        thin = self.article(four[:2] + [("ケノンの届く日は3日", [], 100, 2, ""), ("ケノンの返品は8日以内", ["条件", "送料"], 900, 1, "")])
+        errors = aj.depth_check(thin)[0]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("本文が300字に届かない本編のH2が1個あります（ケノンの届く日は3日：200字）", errors[0])
+        self.assertIn("よくある質問より、本編を厚くします", errors[0])
+
+    def test_steps_are_written_as_a_numbered_list(self):
+        base = [("ケノンの価格は69,800円", ["公式", "モール"], 900, 1, ""), ("ケノンを買う手順は3つ", ["支払い", "届いたあと"], 900, 1, "")]
+        errors = aj.depth_check(self.article(base))[0]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("手順の見出しに、番号つきリストがありません（ケノンを買う手順は3つ）", errors[0])
+        base[1] = ("ケノンを買う手順は3つ", ["支払い", "届いたあと"], 900, 1, "<ol><li>公式ショップを開く</li><li>注文する</li></ol>")
+        self.assertEqual(aj.depth_check(self.article(base))[0], [])
+        # H3は、次の見出しまでを見る。まとめの見出しは対象にしない
+        h3 = [("ケノンの価格は69,800円", ["申し込みの流れ", "モール"], 900, 1, "")] + base[1:]
+        self.assertIn("申し込みの流れ", " ".join(aj.depth_check(self.article(h3))[0]))
+        self.assertEqual(aj.depth_check(self.article(base, tail=False) + "<h2>ケノンの手順まとめ</h2><p>" + "あ" * 400 + "</p>")[0], [])
+
+    def test_the_writing_stage_applies_it_only_to_jobs_that_have_not_passed_writing(self):
+        j = Job(self)
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for words in ("【オーナー最優先ルール】ほかの決まり・原本・前に承認された計画と食い違ったら、この欄が勝つ", "記事は5,000〜8,000字が標準。H2とH3の両方を使う",
+                      "本文は5,000〜8,000字を標準にする", "本編のH2は、1つ300字以上", "番号つきリスト（ol）で1つずつ書く", "事実表の実体験（class が experience、信頼度A）を、本編で2件以上使い"):
+            self.assertIn(words, brief)
+        self.assertIn("length_reason", (j.dir / "meta.json").read_text(encoding="utf-8"))
+        j.do_write()
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        for words in ("3000字に届かない記事は通りません", "H3で分けたH2が1つもありません", "本文が300字に届かない本編のH2が1個あります"):
+            self.assertIn(words, out)
+        # すでに執筆に合格している作業票（差し戻しで戻っていないもの）には、さかのぼって求めない
+        passed = dict(j.job, passes=j.job["passes"] + [{"stage": "write", "at": "2026-12-20T10:00:00+00:00", "files": {}, "flags": [], "summary": {}}])
+        self.assertFalse([e for e in aj.check_write(passed, j.dir)[0] if "字に届かない" in e or "H3で分けた" in e])
+        self.assertTrue([e for e in aj.check_write(dict(passed, passes=[dict(p, superseded=True) for p in passed["passes"]]), j.dir)[0] if "3000字に届かない" in e])
+
+    def test_experience_facts_are_used_in_the_article(self):
+        aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE = (0, 0), 0, 0   # ここでは、実体験の事実だけを見る
+        j = Job(self)
+        j.through("write")
+        j.do_write()
+        j.put("facts_check.json", {"is_template": False, "rows": [{"claim": f"記述{i}", "fact_id": f"F{i}", "match": True} for i in range(1, 6)]})
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("実体験の事実（事実表の class が experience、信頼度A）を、本文で0件しか使っていません", out)
+        self.assertIn("出どころ（動画のコメント、質問サイト等）は書かず、調べて分かった事実として書きます", out)
+        j.do_write()
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("実体験の事実が1件（リサーチで見つかった数）", (j.dir / "job.json").read_text(encoding="utf-8"))
+
+    def test_every_production_brief_starts_with_the_owner_rules(self):
+        aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE = (0, 0), 0, 0   # 小さな見本記事で、各工程の指示だけを見る
+        for stage in aj.PRODUCTION + ["inspect", "publish"]:
+            j = Job(self)
+            j.through(stage)
+            brief = run(["next", "--job", str(j.dir)])[1]
+            self.assertEqual("【オーナー最優先ルール】" in brief, stage != "publish", stage)
+
+
+class AuditTests(unittest.TestCase):
+    """公開後の点検：公開済みの記事を、いまの基準で数え直し、届かない記事と、作り直しのコマンドを出す。"""
+
+    def test_published_articles_below_the_standard_are_listed_with_the_redo_command(self):
+        j = Job(self)
+        j.through("done")
+        self.assertEqual(j.job["stage"], "done")
+        relaxed = (aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE)
+        aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE = REAL_DEPTH
+        self.addCleanup(lambda: [setattr(aj, k, v) for k, v in zip(("LENGTH", "SECTION_MIN", "H3_SHARE"), relaxed)])
+        code, out = run(["audit", "--jobs-dir", j.tmp.name])
+        self.assertEqual(code, 0)
+        for words in ("いまの基準に届かない公開済みの記事：1本（完了した作業票 1本を確かめた）", "floor-1｜ケノン 口コミ", "・本文が", "・H3で分けたH2が1つもありません",
+                      "・本文にそのまま載せた公式の絵が1枚", "・関連記事への内部リンクが0本", "--floor floor-1 --keyword 'ケノン 口コミ' --site https://example.com --redo"):
+            self.assertIn(words, out)
+        self.assertTrue(out.rstrip().endswith("--site https://example.com --redo"), out[-200:])   # 字数が大きく足りない記事は、リサーチからやり直す（--reuse-research を付けない）
+        data = json.loads(run(["audit", "--jobs-dir", j.tmp.name, "--json"])[1])
+        self.assertEqual((data["checked"], len(data["behind"]), data["behind"][0]["research_again"]), (1, 1, True))
+        self.assertIn("手直し：公開済みで、いまの基準（字数・H3・公式の絵）に届かない記事が1本あります", run(["today", "--jobs-dir", j.tmp.name])[1])
+        # 文字とアイコンだけで作った画像（公式の素材を渡していない画像）も数える
+        images = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(images, hero=dict(images["hero"], inputs=[]), body=[dict(b, inputs=[], plain="ロゴが崩れたため") for b in images["body"]]))
+        self.assertIn("・公式の素材を渡さずに作った画像が3枚（3枚のうち）", run(["audit", "--jobs-dir", j.tmp.name])[1])
+        self.assertEqual(run(["audit", "--jobs-dir", j.tmp.name, "--floor", "ほかのサイト"])[1].strip(), "いまの基準に届かない公開済みの記事は、ありません（完了した作業票 0本を確かめた）。")
+        # 作り直しを始めた記事は、一覧から外れる
+        self.assertEqual(run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo"])[0], 0)
+        self.assertIn("ありません", run(["audit", "--jobs-dir", j.tmp.name])[1])
+        self.assertNotIn("手直し：", run(["today", "--jobs-dir", j.tmp.name])[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

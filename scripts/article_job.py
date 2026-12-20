@@ -21,6 +21,7 @@
   connect  サイトごとの接続の一覧（どの接続で下書き・画像・公開をするか）を登録・表示する
   trouble  作業票の外で起きた詰まり（接続がない、決まりが矛盾している等）を記録する・解決済みにする
   upkeep   保守（抜き取り再確認・検索語チェック・鮮度の棚卸しなど）を行った記録を残す
+  audit    公開済みの記事を、いまの基準（字数・H3・公式の絵・番号リスト）で数え直し、届かない記事と、作り直しのコマンドを出す
   retro    振り返り。不合格・差し戻し・保留を集計し、つまずきの多い順に出す
   doctor   導入チェック。保存先・ノルマ表・接続・サイトの応答・関所を作業票が確かめ、記事を始められるかを出す
   reconcile 作業票とサイトを突き合わせる。保存先が古い状態へ戻っていないか、公開済みなのに途中の作業票がないかを調べる
@@ -67,7 +68,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20k"
+BUILD = "2026-12-21a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -94,6 +95,23 @@ CARRY_HOW = {"write": "根拠を確かめ直すか、その根拠を本文に使
 INPUTS = {"finish": ("article.html", "article_finished.html"), "draft": ("article_finished.html", "article_final.html")}
 MIN = {"serp": 8, "competitors": {"pinpoint": 5, "roundup": 8}, "official": 1, "listed": 40, "deep": 5, "facts": 5}
 HERO_SIZE, BODY_SIZE = (1200, 630), (1200, 630)   # 本文の画像も、アイキャッチと同じ寸法・比率（本人の指示）
+LENGTH = (3000, 5000)    # 本文の字数。1つ目に届かなければ不合格。2つ目に届かないときは、その字数で検索意図を満たせる理由が要る（標準は5,000〜8,000字。本人の指示）
+SECTION_MIN = 300        # 本編のH2（まとめ・よくある質問を除く）1つの本文の、最小の字数
+H3_SHARE = 0.5           # 本編のH2のうち、H3（1つのH2に2つ以上）で分けるものの割合。標準の字数に届く記事に求める
+OFFICIAL_SHOWN = 2       # 本文にそのまま載せる公式の絵（写真・キービジュアル・商品写真・画面・表）の最小の枚数。文章の切り抜きは数えない
+OFFICIAL_MIN_W = 600     # そのまま載せる公式の写真・キービジュアルの、最小の横幅（px）
+SHOW_KINDS = {"photo": "写真", "visual": "キービジュアル・バナー", "screen": "アプリや手続きの画面", "table": "料金表・日程表", "text": "文章の切り抜き"}
+ORDERED = re.compile(r"手順|やり方|流れ|ステップ")   # 見出しにこの語があれば、番号つきリストで書く
+# 本人が、ほかの決まりより先に守らせたいこと。どの工程の指示にも、いちばん上に出す。数えられるものは、下の検査で数える
+OWNER_FIRST = """【オーナー最優先ルール】ほかの決まり・原本・前に承認された計画と食い違ったら、この欄が勝つ（本人の指示）
+  1. 画像は、公式の絵が主役。文字とアイコンだけの画像を作らない・通さない。型は3つ：①公式の画像をそのまま載せる（公式サイト・プレスリリース・公式アプリのストアページの、
+     写真・キービジュアル・商品写真・アプリ画面）②本物のロゴ・画面・商品写真を素材に渡して作る図解 ③写真風の場面＋大きな見出し（アイキャッチ向け。年月は入れない）
+  2. キャラクター・実在の人物が写った公式の画像は、加工せず、そのまま載せてよい（AIに描かせない・画像生成の素材に渡さない）。
+  3. ロゴ・画面が生成で崩れたら、文字だけの画像に逃げない。①に回すか、本物のロゴ・画面を貼り付ける（貼り付けは、崩れたときだけの例外）。
+  4. 本文にそのまま載せる公式の絵は2枚以上。文章の切り抜きは数えない（文章で伝わる内容は、本文に書く）。
+  5. 記事は5,000〜8,000字が標準。H2とH3の両方を使う。本編のH2は、結論→理由→具体例→結論の順で、1つ300字以上。
+     足すのは、同じ人が次に調べる疑問・状況別の答え・具体例。言い換えや一般論で水増ししない。
+  6. 手順は番号つきリストと画面、比較は表。実際につまずく点・失敗例を2つ以上、本編に入れる。"""
 AS_IS_CSS = (280, 560)   # 本文にそのまま載せるスクリーンショット：切り出した範囲の、撮ったときの画面上の横幅（px）。これより広いと、スマホで文字が読めない
 AS_IS_MIN_W = 640        # 同じく、画像そのものの横幅の下限（2倍で撮って、にじませない）
 AS_IS_SIZE = ("スクリーンショット {rel}：本文にそのまま載せる画像は、スマホで文字が読める形で撮ってください。公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮るのが基本です"
@@ -319,6 +337,51 @@ def structure_check(html, meta=None):
     if long:
         errors.append(f"本文が800字を超えるのにH3で区切っていないH2が{len(long)}個あります（{'、'.join(f'{t[:16]}：{c}字' for t, c in long[:3])}）。話題の切れ目でH3を2つ以上入れてください")
     return errors, flags, {"h2": len(h2s), "h3": sum(h3 for _, h3, _ in sections)}
+
+
+def depth_check(html, meta=None):
+    """記事の厚み。字数、H3、本編のH2の分量、手順の番号つきリスト。数えられるものだけを見る（本人の指示：5,000〜8,000字、H2とH3の両方、本編を厚く）。"""
+    meta = meta if isinstance(meta, dict) else {}
+    errors, flags = [], []
+    low, standard = LENGTH
+    chars = len(strip_tags(html))
+    if chars < low:
+        errors.append(f"本文が{chars}字です。{low}字に届かない記事は通りません（標準は{standard:,}〜8,000字）。同じ人が次に調べる疑問（LSI・PAA）、状況別の答え（このパターンならこう）、"
+                      "具体例、期間や金額の一覧を足してください。同じ内容の言い換えや一般論では増やしません")
+    elif chars < standard:
+        if len(text_of(meta.get("length_reason"))) >= 30:
+            flags.append(f"本文{chars}字（標準の{standard:,}字未満。理由：{text_of(meta['length_reason'])[:50]}）")
+        else:
+            errors.append(f"本文が{chars}字です。標準は{standard:,}〜8,000字です。同じ人が次に調べる疑問（LSI・PAA）、状況別の答え、具体例、期間や金額の一覧を足してください（言い換えや一般論で増やさない）。"
+                          "この字数で検索意図を満たせるときだけ、meta.json の length_reason に、答えた疑問と、足す話題がない根拠を30字以上で書けば進めます")
+    body = TALK_BLOCK.sub("", html)
+    heads = [(int(m.group(1)), strip_tags(m.group(2)), m.start(), m.end()) for m in re.finditer(r"<h([23])\b[^>]*>(.*?)</h\1>", body, flags=re.S | re.I)]
+    h2s = [h for h in heads if h[0] == 2]
+    main = []   # (H2の文, その下のH3の数, その下の本文の字数)。まとめ・よくある質問は数えない
+    for i, (_, text, _, end) in enumerate(h2s):
+        inner = body[end:h2s[i + 1][2] if i + 1 < len(h2s) else len(body)]
+        if not NOT_MAIN.search(text):
+            main.append((text, len(re.findall(r"<h3\b", inner, flags=re.I)), len(strip_tags(inner))))
+    split = [m for m in main if m[1] >= 2]
+    if H3_SHARE and main and not split:
+        errors.append("H3で分けたH2が1つもありません。H2とH3の両方を使ってください。H2の答えを、場合分け（購入先・支払い方法・状況ごと）、手順のまとまり、関連する小さな疑問に分け、"
+                      "その下のH3（1つのH2に2つ以上）にします")
+    elif chars >= standard and len(split) < len(main) * H3_SHARE:
+        errors.append(f"H3で分けたH2が、本編{len(main)}個のうち{len(split)}個です。半分以上のH2を、H3（1つのH2に2つ以上）で分けてください。H3にするのは、場合分け・手順のまとまり・関連する小さな疑問です")
+    thin = [(text, n) for text, _, n in main if n < SECTION_MIN]
+    if thin:
+        errors.append(f"本文が{SECTION_MIN}字に届かない本編のH2が{len(thin)}個あります（{'、'.join(f'{t[:16]}：{n}字' for t, n in thin[:3])}）。結論→理由→具体例や条件→結論・次の行動の順で、"
+                      "読んだ人が納得できる分量にしてください。よくある質問より、本編を厚くします。書くことがない見出しは、関係するH2のH3にまとめます")
+    unordered = []
+    for i, (level, text, _, end) in enumerate(heads):
+        if not ORDERED.search(text) or NOT_MAIN.search(text):
+            continue
+        stop = next((h[2] for h in heads[i + 1:] if h[0] <= level), len(body))   # H2は次のH2まで、H3は次の見出しまで
+        if not re.search(r"<ol\b", body[end:stop], flags=re.I):
+            unordered.append(text)
+    if unordered:
+        errors.append(f"手順の見出しに、番号つきリストがありません（{'、'.join(t[:18] for t in unordered[:3])}）。手順は、文章で続けず、番号つきリスト（ol）で1つずつ書いてください")
+    return errors, flags
 
 
 CREDIT_LEAD = re.compile(r"(アイキャッチ|出典|画像の出典|写真の出典|図解の根拠|編集図解)")
@@ -729,7 +792,7 @@ SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{8,18}[a-z0-9]$")
 DATE_IN_SLUG = re.compile(r"(19|20)\d{2}")
 INSPECTION_CHECKS = {"facts": "価格・期限・条件・固有名詞・リンクを、事実表と公式ページで照合した",
                      "duplicate": "同じ検索意図の公開・下書き・予約・制作中の記事がない",
-                     "images": "アイキャッチと全H2の画像を実際に開き、本文との一致・寸法・設置を確認した",
+                     "images": "アイキャッチと全H2の画像を実際に開き、本文との一致・寸法・設置を確認した。文字とアイコンだけの画像がなく、公式の絵（写真・ロゴ・画面）が本文に載っている",
                      "display": "下書きのスマホ表示とPC表示（表・ボタン・画像）が崩れていない",
                      "links": "リンク切れ・仮リンク・作業メモ・画像依頼の目印が残っていない",
                      "category": "カテゴリーが記事の主題に合っている（合わないカテゴリーに入っていたら、合うものへ直した。サイトになければ足した）",
@@ -1009,10 +1072,10 @@ HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
 # 決まりで答えが出ていること。本人に聞かずに進める
 SETTLED = re.compile(r"公式素材|素材の(?:指定|許可|判断|可否)|(?:図解|イラスト).{0,10}(?:許可|判断|可否|指定)|オリジナル(?:の)?図解|ロゴ.{0,10}(?:許可|指定|判断)|(?:縦|横)(?:長|画像).{0,14}(?:作り直|判断|許可)")
 SETTLED_IMAGE = re.compile(r"公式素材|公式(?:の)?(?:画像|撮影|写真)|真正素材|素材|ロゴ|パッケージ|商品写真|見本|候補|再生成|各\s*\d+\s*回|一致")
-IMAGE_NOTE = ("画像の工程は、素材が合わないことを理由に保留にしません。ロゴ・商品・画面の文字が公式と違う画像は、作り直しを1回までにし、それでも違えば、その画像だけ"
-              "公式の写真・ロゴを入れない形（正式名称を大きな文字で入れた、写真背景か図解）に切り替えて、images.json のその画像に plain と理由を書いて進めます。")
-SETTLED_NOTE = ("公式素材の使用は、本人が許可済みです。手に入らない素材や、公式と同じに出せないロゴは、本人に聞かずに、正式名称を文字で入れたオリジナルの画像（図解・写真）で進めます。"
-                "画像の寸法は、フロアの設定（標準はアイキャッチも本文も1200×630）どおりに作り直します。")
+IMAGE_NOTE = ("画像の工程は、素材が合わないことを理由に保留にしません。ロゴ・画面が公式と違う画像は、作り直しを1回までにし、それでも違えば、文字だけの画像にはせず、"
+              "その見出しを公式の画像そのまま（made を official）にするか、本物のロゴ・画面を貼り付けて（made を pasted と paste_reason）進めます。")
+SETTLED_NOTE = ("公式素材の使用は、本人が許可済みです（キャラクター・人物が写った公式の画像を、そのまま載せることも含む）。公式と同じに出せないロゴは、本人に聞かずに、"
+                "公式の画像をそのまま載せるか、本物のロゴを貼り付けて進めます。画像の寸法は、フロアの設定（標準はアイキャッチも本文も1200×630）どおりに作り直します。")
 DROP_KINDS = {"duplicate": "同じ検索意図の記事がある", "evidence": "根拠が足りない", "other": "そのほか"}
 
 
@@ -1619,7 +1682,7 @@ REVIEW_POINTS = {"lead": "導入文で結論が目に入る", "concrete": "金�
                  "conditions": "条件・例外・対象外が分かる", "next_search": "読後に別の検索が要らない", "title": "タイトルに答えの手がかり", "structure": "H2とH3の組み立て",
                  "toc": "目次だけで答えが分かる", "headings": "H2に商標ワードと結論", "dead_end": "「公式で確認」で終わらない", "intent": "検索意図に答えている", "talk": "会話の人格・口調",
                  "unchanged": "結論・数値・CTAを変えていない", "decoration": "装飾の決まり", "taste": "画像のテイスト", "message": "画像で伝えたいことが大きい",
-                 "one_shot": "1枚まるごとの生成（貼り合わせでない）", "big": "一番知りたい情報が大きい", "shots": "スクリーンショットの見やすさ", "logo": "商品の写真・ロゴと正式名称", "carried": "引き継いだ指摘が直っている", "mistake": "ほかに見つけた間違い"}
+                 "one_shot": "画像の作り方（生成・公式そのまま・貼り付けの例外）", "big": "一番知りたい情報が大きい", "shots": "スクリーンショットの見やすさ", "logo": "公式の絵と正式名称（文字とアイコンだけにしない）", "carried": "引き継いだ指摘が直っている", "mistake": "ほかに見つけた間違い"}
 
 
 def review_misses(rev):
@@ -2853,6 +2916,8 @@ def reader_questions(d):
 
 def check_write(job, d, run_id=None):
     errors, flags, files = [], [], ["article.html", "meta.json", "facts_check.json"]
+    # すでに執筆の工程に合格している作業票には、あとから足した基準（記事の厚み）を、さかのぼって求めない
+    fresh = not any(p.get("stage") == "write" and not p.get("superseded") for p in job.get("passes", []))
     facts, names = load_facts(d)
     meta = read_json(d / "meta.json", errors, "タイトルとスラッグ")
     if meta is not None:
@@ -2917,6 +2982,10 @@ def check_write(job, d, run_id=None):
             official_urls = {text_of(o.get("url")).split("#")[0].rstrip("/") for o in research_rows(d, "official") if is_url(o.get("url"))}
             errors += name_and_official_check(html, names, job["keyword"], meta, official_urls)
             flags += noted
+            if fresh:
+                deep, noted = depth_check(html, meta)
+                errors += deep
+                flags += noted
             starts = [m.start() for m in re.finditer(r"<h2\b", html, flags=re.I)]
             if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b|<ul\b|<ol\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
                 errors.append("状況別の早見がありません。導入文か最初のH2の中に、読者の状況ごとに「やること・期限・費用」がひと目で分かる箇条書きか表を置いてください"
@@ -2968,6 +3037,14 @@ def check_write(job, d, run_id=None):
         need = min(MIN["facts"], len(facts)) or 1
         if used < need:
             errors.append(f"facts_check.json の照合が{used}件です。本文の数字・条件・固有名詞・URLを、事実表と{need}件以上照合してください")
+        # 実際につまずく点・失敗例（実体験の事実）を、本文で使う。公式情報の整理だけの記事にしない
+        lived = {fid for fid, f in facts.items() if text_of(f.get("class")) == "experience" and text_of(f.get("grade")).upper().startswith("A")}
+        told = {text_of(r.get("fact_id")) for r in rows(fc.get("rows")) if r.get("match") is True} & lived
+        if fresh and len(told) < min(2, len(lived)):
+            errors.append(f"実体験の事実（事実表の class が experience、信頼度A）を、本文で{len(told)}件しか使っていません。実際につまずく点・失敗例・かかった時間などを、本編（まとめ・よくある質問より前）で2件以上使い、"
+                          "facts_check.json に照合を書いてください。出どころ（動画のコメント、質問サイト等）は書かず、調べて分かった事実として書きます")
+        elif fresh and len(lived) < 2:
+            flags.append(f"実体験の事実が{len(lived)}件（リサーチで見つかった数）")
     summary = {"chars": len(strip_tags(html)), "h2": len(h2_list(html)), "facts_checked": used}
     prose = prose_check(html, names + job["keyword"].split()[:1])[1]
     if prose:
@@ -3000,6 +3077,35 @@ def check_finish(job, d, run_id=None):
     return errors, flags, {"h2": len(h2_list(html))}, files
 
 
+def official_file(d, row, files):
+    """公式の画像の実物。作業票のフォルダにあるファイルか、サイトの接続（中継）が公式のURLから直接取り込んだメディア（relay）。
+
+    (横, 縦, 呼び名, フォルダにあるか) を返す。なければ None。
+    """
+    rel = text_of(row.get("file"))
+    if rel:
+        target = (d / rel).resolve()
+        if d.resolve() in target.parents and target.is_file() and image_size(target):
+            if rel not in files:
+                files.append(rel)
+            w, h = image_size(target)
+            return w, h, rel, True
+        return None
+    relay = row.get("relay") if isinstance(row.get("relay"), dict) else {}
+    w, h = relay.get("width"), relay.get("height")
+    whole = lambda x: isinstance(x, int) and not isinstance(x, bool) and x > 0
+    if whole(relay.get("media_id")) and whole(w) and whole(h):
+        return w, h, f"メディアID {relay['media_id']}", False
+    return None
+
+
+def tried_enough(s, reason=15, tried=3):
+    """文字とアイコンだけの画像に逃げないための記録。理由と、試した方法が3つ以上あれば進める。"""
+    if not isinstance(s, dict) or len(text_of(s.get("reason"))) < reason:
+        return False
+    return len([t for t in s.get("tried", []) if text_of(t)] if isinstance(s.get("tried"), list) else []) >= tried
+
+
 def check_images(job, d, run_id=None):
     errors, flags, files = [], [], ["images.json"]
     data = read_json(d / "images.json", errors, "画像の一覧")
@@ -3008,11 +3114,40 @@ def check_images(job, d, run_id=None):
     if data is None:
         return errors, flags, {}, files
     exception = len(text_of(data.get("size_exception"))) >= 10
-    seen, long_prompts = {}, []
+    no_official = job.get("assets") == "no_official"   # 本人が「公式素材を使わない」と指示したサイト。公式の絵を求める検査はしない
+    # すでに画像の工程に合格している作業票には、あとから足した基準を、さかのぼって求めない
+    passed_before = any(p.get("stage") == "images" and not p.get("superseded") for p in job.get("passes", []))
+    seen, long_prompts, shown, crops = {}, [], [], []   # shown：本文にそのまま載せる公式の絵。crops：文章の切り抜き
 
-    def one(item, label, expected):
+    def official_one(item, label):
+        """公式の画像を、そのまま見出しの画像にする（写真・キービジュアル・商品写真・画面）。寸法はそろえない。"""
+        got = official_file(d, item, files)
+        kind = text_of(item.get("kind"))
+        if not is_url(item.get("source_url")):
+            errors.append(f"{label}：公式の画像をそのまま載せるときは、source_url に、取得元のページか画像のURL（公式サイト・プレスリリース・公式アプリのストアページ）を書いてください")
+        elif shop_site(job, item.get("source_url")):
+            errors.append(f"{label}：" + shop_error(job, text_of(item.get("file")) or "この画像", item.get("source_url")))
+        elif got is None:
+            errors.append(f"{label}：画像がありません。作業票のフォルダに保存して file に書くか、サイトの接続（中継）に公式のURLから直接取り込ませて、file を空にし、relay に media_id・width・height を書いてください")
+        elif kind not in SHOW_KINDS or kind == "text":
+            errors.append(f"{label}：kind に、何の絵かを書いてください（photo＝写真／visual＝キービジュアル・バナー／screen＝アプリや手続きの画面／table＝料金表・日程表）。"
+                          "文章の切り抜きは、見出しの画像にしません（文章は本文に書く）")
+        elif got[0] < OFFICIAL_MIN_W or got[0] * got[1] < SHOT_AREA:
+            errors.append(f"{label}：画像が小さすぎます（{got[0]}×{got[1]}）。横{OFFICIAL_MIN_W}px以上の、絵がはっきり見える大きさで取得してください")
+        elif len(text_of(item.get("alt"))) < 10:
+            errors.append(f"{label}：alt に「どの公式の、何の画像か」と、その見出しの答えを書いてください")
+        elif got[3] and (d / got[2]).stat().st_size > IMAGE_MAX_BYTES:
+            errors.append(f"{label}：ファイルが{(d / got[2]).stat().st_size // 1024}KBあります。記事に置く画像は1枚{IMAGE_MAX_BYTES // 1024}KBまでにします。寸法はそのままで、WebPかJPEGで保存し直してください")
+        else:
+            shown.append(got[2])
+
+    def one(item, label, expected, hero=False):
         if not isinstance(item, dict):
             errors.append(f"{label}の記録がありません")
+            return
+        made = text_of(item.get("made"))
+        if made == "official" and not hero:
+            official_one(item, label)
             return
         rel = text_of(item.get("file"))
         path = (d / rel).resolve()
@@ -3031,10 +3166,16 @@ def check_images(job, d, run_id=None):
             errors.append(f"{label}：寸法が{size[0]}×{size[1]}です。{expected[0]}×{expected[1]}で作ってください（本人が別の寸法を指定している場合は size_exception に出典を書く）")
         if len(text_of(item.get("alt"))) < 5:
             errors.append(f"{label}：alt（画像の説明）を書いてください")
-        if text_of(item.get("made")) != "ai_one_shot":
-            errors.append(f"{label}：画像は、画像生成AIに1回の指示で、1枚まるごと作らせてください（作ったら made に ai_one_shot と書く）。"
-                          "背景だけをAIで作り、文字・スクリーンショット・ロゴ・図をあとから重ねる作り方（SVG・HTML・画像編集での合成）は使いません。"
-                          "スクリーンショット・商品写真・ロゴ・デザイン見本は、素材として画像生成に渡し、渡したファイルを inputs に書きます")
+        if text_of(item.get("plain")) and not no_official and not passed_before:
+            errors.append(f"{label}：plain（公式の写真・ロゴ・画面を外した形）は、使えなくなりました。文字とアイコンだけの画像にせず、公式の画像をそのまま載せる（made を official）か、"
+                          "公式の素材を inputs に入れて作り直してください。ロゴ・画面が生成で崩れるときだけ、本物を貼り付けてよい（made を pasted と paste_reason）。plain の行は消します")
+        if made == "pasted":
+            if len(text_of(item.get("paste_reason"))) < 15:
+                errors.append(f"{label}：本物のロゴ・画面を貼り付けた画像（made が pasted）は、paste_reason に、生成で何がどう崩れたかを15字以上で書いてください。"
+                              "貼り付けは、生成でロゴ・画面が崩れたときだけの例外です（最初から貼り合わせで作らない）")
+        elif made != "ai_one_shot":
+            errors.append(f"{label}：made に、作り方を書いてください。ai_one_shot＝素材を渡して、画像生成AIに1回の指示で1枚まるごと作らせた／official＝公式の画像をそのまま載せる（見出しの画像だけ）／"
+                          "pasted＝生成でロゴ・画面が崩れたので、本物を貼り付けた（例外）。スクリーンショット・商品写真・ロゴ・デザイン見本は、素材として画像生成に渡し、渡したファイルを inputs に書きます")
         elif len(text_of(item.get("prompt")).strip()) < 10:
             errors.append(f"{label}：prompt に、画像生成に渡した指示を書いてください（短い指示のほうが、きれいに出ます）")
         elif len(text_of(item.get("prompt"))) > 400:
@@ -3043,66 +3184,92 @@ def check_images(job, d, run_id=None):
             errors.append(f"{label}：ファイルが{path.stat().st_size // 1024}KBあります。記事に置く画像は1枚{IMAGE_MAX_BYTES // 1024}KBまでにします（スマホで読み込みが遅くなるため）。"
                           "寸法はそのままで、WebPかJPEGで保存し直してください")
 
-    one(data.get("hero"), "アイキャッチ", HERO_SIZE)
+    hero = data.get("hero") if isinstance(data.get("hero"), dict) else {}
+    one(data.get("hero"), "アイキャッチ", HERO_SIZE, hero=True)
     body = rows(data.get("body"))
     covered = [strip_tags(text_of(b.get("h2"))) for b in body]
     for i, b in enumerate(body, 1):
         one(b, f"本文の画像{i}（{text_of(b.get('h2'))[:20]}）", body_size(job))
-    if not text_of(data.get("engine")):
+    generated = [(label, item) for label, item in [("アイキャッチ", hero)] + [(f"本文の画像{i}", b) for i, b in enumerate(body, 1)]
+                 if text_of(item.get("made")) in ("ai_one_shot", "pasted")]
+    if generated and not text_of(data.get("engine")):
         errors.append("images.json の engine に、画像を作った道具の名前を書いてください")
     if long_prompts:
         flags.append(f"画像生成の指示が400字を超える画像が{len(long_prompts)}枚（指示は短いほうが、きれいに出る）")
     passed_in = lambda item: [text_of(x) for x in item.get("inputs", [])] if isinstance(item, dict) and isinstance(item.get("inputs"), list) else []
-    plain = lambda item: isinstance(item, dict) and len(text_of(item.get("plain"))) >= 10   # 公式の写真・ロゴ・画面を外した形に切り替えた画像（理由つき）
-    switched = [f"本文の画像{i}" for i, b in enumerate(body, 1) if plain(b)] + (["アイキャッチ"] if plain(data.get("hero")) else [])
-    if switched:
-        flags.append(f"公式の写真・ロゴを外した形に切り替えた画像が{len(switched)}枚（{'、'.join(switched[:4])}）")
     shots = in_body = 0
-    shot_files, as_is = [], []
+    shot_files, as_is, people = [], [], set()
     for shot in rows(data.get("screenshots")):
-        rel = text_of(shot.get("file"))
-        target = (d / rel).resolve()
-        if rel and d.resolve() in target.parents and target.is_file() and image_size(target) and is_url(shot.get("source_url")):
-            if shop_site(job, shot.get("source_url")):
-                errors.append("スクリーンショット " + shop_error(job, rel, shot.get("source_url")))
-                continue
-            w, h = image_size(target)
-            if w * h < SHOT_AREA:
-                errors.append(f"スクリーンショット {rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮ってください")
-                continue
-            if target.stat().st_size < w * h * 0.035:
-                errors.append(f"スクリーンショット {rel} は、ほとんどが余白です。白い台紙に小さく貼らず、見せたい所が大きく写るように切り出してください（見てほしい所は、画像生成の指示で赤枠にしてもらいます）")
-                continue
-            shots += 1
-            in_body += strip_tags(text_of(shot.get("h2"))) in heads
-            files.append(rel)
+        got = official_file(d, shot, files) if is_url(shot.get("source_url")) else None
+        if got is None:
+            continue
+        w, h, rel, local = got
+        if shop_site(job, shot.get("source_url")):
+            errors.append("スクリーンショット " + shop_error(job, rel, shot.get("source_url")))
+            continue
+        if w * h < SHOT_AREA:
+            errors.append(f"スクリーンショット {rel} は小さすぎます（{w}×{h}）。ボタンや1行だけを切り抜かず、どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮ってください")
+            continue
+        if local and (d / rel).stat().st_size < w * h * 0.035:
+            errors.append(f"スクリーンショット {rel} は、ほとんどが余白です。白い台紙に小さく貼らず、見せたい所が大きく写るように切り出してください（見てほしい所は、画像生成の指示で赤枠にしてもらいます）")
+            continue
+        shots += 1
+        in_body += strip_tags(text_of(shot.get("h2"))) in heads
+        if local:
             shot_files.append(rel)
-            if text_of(shot.get("show")) == "as_is":
-                # 本文に、そのまま載せるスクリーンショット（画像生成の素材に渡すのとは別）
-                if strip_tags(text_of(shot.get("h2"))) not in heads:
-                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せる（show が as_is）ときは、h2 に、載せる見出し（H2）の文をそのまま書いてください")
-                elif len(text_of(shot.get("alt"))) < 10:
-                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せるときは、alt に「どの公式ページの、何の画面か」を書いてください（例：〇〇公式サイトの料金表。月額は3,278円）")
+            if shot.get("people") is True:
+                people.add(rel)
+        kind = text_of(shot.get("kind"))
+        if text_of(shot.get("show")) == "as_is":
+            # 本文に、そのまま載せる公式の絵（画像生成の素材に渡すのとは別）
+            if strip_tags(text_of(shot.get("h2"))) not in heads:
+                errors.append(f"スクリーンショット {rel}：本文にそのまま載せる（show が as_is）ときは、h2 に、載せる見出し（H2）の文をそのまま書いてください")
+            elif len(text_of(shot.get("alt"))) < 10:
+                errors.append(f"スクリーンショット {rel}：本文にそのまま載せるときは、alt に「どの公式ページの、何の画面か」を書いてください（例：〇〇公式サイトの料金表。月額は3,278円）")
+            elif passed_before:
+                as_is.append(rel)
+            elif kind not in SHOW_KINDS:
+                errors.append(f"スクリーンショット {rel}：本文にそのまま載せる画像は、kind に、何の絵かを書いてください（photo＝写真／visual＝キービジュアル・バナー／screen＝アプリや手続きの画面／"
+                              "table＝料金表・日程表／text＝文章の切り抜き）。文章の切り抜きは、公式の絵の枚数に数えません")
+            elif kind in ("photo", "visual"):
+                if w < OFFICIAL_MIN_W:
+                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せる写真・キービジュアルは、横{OFFICIAL_MIN_W}px以上で取得してください（いま{w}×{h}）")
                 else:
-                    css = shot.get("css_width")
-                    sized = isinstance(css, (int, float)) and not isinstance(css, bool) and AS_IS_CSS[0] <= css <= AS_IS_CSS[1] and AS_IS_MIN_W <= w <= css * 3.2 + 1
-                    if sized or any(p.get("stage") == "images" and not p.get("superseded") for p in job.get("passes", [])):
-                        as_is.append(rel)
-                    else:
-                        errors.append(AS_IS_SIZE.format(rel=rel, w=w, h=h, css=css if css not in (None, "") else "未記入"))
-            owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
-            # 本文にそのまま載せる画像（show が as_is）は、その見出しで本物の画面を見せているので、見出しの画像の素材に渡していなくてよい
-            if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and not plain(owner) and text_of(shot.get("show")) != "as_is":
-                errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
-                              "スクリーンショットは、あとから貼り重ねず、素材として画像生成に渡して、1枚の画像の中に作らせてください")
+                    as_is.append(rel)
+                    shown.append(rel)
+            else:
+                css = shot.get("css_width")
+                if isinstance(css, (int, float)) and not isinstance(css, bool) and AS_IS_CSS[0] <= css <= AS_IS_CSS[1] and AS_IS_MIN_W <= w <= css * 3.2 + 1:
+                    as_is.append(rel)
+                    (crops if kind == "text" else shown).append(rel)
+                else:
+                    errors.append(AS_IS_SIZE.format(rel=rel, w=w, h=h, css=css if css not in (None, "") else "未記入"))
+        owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
+        # 本文にそのまま載せる画像（show が as_is）は、その見出しで本物の画面を見せているので、見出しの画像の素材に渡していなくてよい
+        if local and owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and text_of(shot.get("show")) != "as_is":
+            errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
+                          "スクリーンショットは、素材として画像生成に渡して、1枚の画像の中に作らせてください（本文にそのまま載せるなら、show を as_is にします）")
     mat_errors, mat_files = check_materials(job, d, data)
     errors += mat_errors
     files += [x for x in mat_files if x not in files]
+    people |= {text_of(m.get("file")) for m in rows(data.get("materials")) if m.get("people") is True and text_of(m.get("file"))}
     if mat_files or any(text_of(m.get("via")) == "api" for m in rows(data.get("materials"))):
         flags.append(f"商品写真・ロゴの素材{len([m for m in rows(data.get('materials')) if is_url(m.get('source_url'))])}点（公式サイトのスクリーンショット／APIの画像）")
-    hero = data.get("hero") if isinstance(data.get("hero"), dict) else {}
-    if shot_files and text_of(hero.get("made")) == "ai_one_shot" and not any(x in shot_files + mat_files for x in passed_in(hero)) and not plain(hero):
-        errors.append("アイキャッチの inputs に、公式ページのスクリーンショットがありません。アイキャッチは、写真の背景に公式の画面を大きく見せる型を、スクリーンショットを素材に渡して、AIに1枚で作らせてください")
+    if not no_official and not passed_before:
+        # 文字とアイコンだけの画像を通さない：生成した画像は、どれも、公式の素材を渡して作る
+        given = set(shot_files) | set(mat_files)
+        bare = [label for label, item in generated if not given.intersection(passed_in(item))]
+        if bare and tried_enough(data.get("material_shortfall")):
+            flags.append(f"公式の素材を渡していない画像が{len(bare)}枚（理由：{text_of(data['material_shortfall'].get('reason'))[:40]}）。写真風の場面で作る")
+        elif bare:
+            errors.append(f"公式の素材（screenshots か materials に書いたファイル）を inputs に入れていない画像が{len(bare)}枚あります（{'、'.join(bare[:5])}）。"
+                          "文字とアイコンだけの画像は作りません。公式のロゴ・商品写真・画面を素材に渡して作り直すか、その見出しを、公式の画像そのまま（made を official）にしてください。"
+                          "公式のページを開けないときは、プレスリリース（PR TIMESなど）、公式アプリのストアページ、サイトの接続（中継）での直接の取り込みを試します。"
+                          "それでも公式の素材が1つも手に入らないときだけ、material_shortfall に理由（reason。15字以上）と試した方法（tried。3つ以上）を書けば進めます（その記事の画像は、写真風の場面で作る）")
+        drawn = [label for label, item in generated if text_of(item.get("made")) == "ai_one_shot" and people.intersection(passed_in(item))]
+        if drawn:
+            errors.append(f"キャラクター・実在の人物が写った素材（people が true）を、画像生成に渡した画像が{len(drawn)}枚あります（{'、'.join(drawn[:5])}）。"
+                          "AIに描き直させず、その公式の画像を、そのまま載せてください（見出しの画像なら made を official、本文なら screenshots の show を as_is）")
     short = data.get("screenshot_shortfall")
     fin_html = fin.read_text(encoding="utf-8", errors="replace") if fin.is_file() else ""
     if shots and not in_body and (re.search(r"<ol\b", fin_html, flags=re.I) or any(STEPS.search(h) for h in heads)):
@@ -3111,29 +3278,35 @@ def check_images(job, d, run_id=None):
         else:
             errors.append("手順を説明する見出しに、公式の画面のスクリーンショットがありません。文章だけで案内せず、実際の画面を撮って、その見出しに置いてください。"
                           "screenshots の h2 に、置いた見出しの文をそのまま書きます。撮れない場合は、screenshot_shortfall に理由と試した方法を2つ以上書けば進めます")
-    if not shots:
+    if not shots and not shown:
         if shortfall_ok(short, True):
             flags.append(f"公式ページのスクリーンショットなし（理由：{text_of(short.get('reason'))[:40]}）")
         elif mat_files and not mat_errors:
             flags.append("公式ページのスクリーンショットなし（公式サイトから取得した商品写真・ロゴで作成）")
         else:
             errors.append("公式ページのスクリーンショットがありません。公式の画面（商品ページ、手続きの画面、料金表など）を自分で撮って保存し、screenshots に file と source_url（撮ったページ）を書いてください。"
-                          "アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型を使います。撮れない場合は、screenshot_shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます")
-    # 公式の画面は、AIが描き直した絵の中だけでなく、本物を本文でも見せる。すでに画像の工程に合格している作業票には、さかのぼって求めない
-    if shots and not as_is and not any(p.get("stage") == "images" and not p.get("superseded") for p in job.get("passes", [])):
-        if len(text_of(data.get("as_is_skip"))) >= 15:
-            flags.append(f"公式スクリーンショットの本文掲載なし（理由：{text_of(data['as_is_skip'])[:40]}）")
+                          "撮れない場合は、screenshot_shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます")
+    # 公式の絵は、AIが描き直した画像の中だけでなく、本物を本文でも見せる。文章の切り抜きは、絵の枚数に数えない
+    if not no_official and not passed_before:
+        if len(crops) > 1:
+            errors.append(f"文章を切り抜いたスクリーンショット（kind が text）を、本文に{len(crops)}枚載せる指定になっています。文章の切り抜きは1枚までにし、文章で伝わる内容は本文に書いてください。"
+                          "本文に載せるのは、写真・キービジュアル・商品写真・アプリや手続きの画面・表です")
+        if len(shown) >= OFFICIAL_SHOWN:
+            flags.append(f"公式の絵{len(shown)}枚を、本文にそのまま掲載")
+        elif tried_enough(data.get("as_is_skip")):
+            flags.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚（理由：{text_of(data['as_is_skip'].get('reason'))[:40]}）")
         else:
-            errors.append("公式ページのスクリーンショットを、本文にそのまま載せる指定がありません。撮ったスクリーンショットのうち1枚以上を、その話をしている見出しの本文に、そのまま載せます"
-                          "（画像生成の素材に渡すのとは別。読者に、本物の公式の画面を見せる）。screenshots のその画像に \"show\": \"as_is\"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）を書いてください。"
-                          "手順の記事は、操作する画面をそのまま載せます。本文で見せる意味のある画面が公式にないときだけ、as_is_skip に理由を書けば進めます")
-    elif as_is:
-        flags.append(f"公式スクリーンショット{len(as_is)}枚を、本文にそのまま掲載")
+            errors.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚です。{OFFICIAL_SHOWN}枚以上にしてください（写真・キービジュアル・商品写真・アプリや手続きの画面・表。文章の切り抜きは数えません）。"
+                          "見出しの画像を公式の画像そのまま（made を official）にするか、screenshots の画像に show を as_is・kind・h2・alt を書きます。"
+                          "取得元は、公式サイト・プレスリリース（PR TIMESなど）・公式アプリのストアページ。キャラクター・人物が写った公式の画像も、そのまま載せてよい（people を true）。"
+                          "見せる意味のある絵が公式にないときだけ、as_is_skip に理由（reason。15字以上）と試した方法（tried。3つ以上）を書けば進めます")
+    elif as_is or shown:
+        flags.append(f"公式の絵・スクリーンショット{len(set(as_is) | set(shown))}枚を、本文にそのまま掲載")
     samples = style_samples(d.parent, job["floor_id"])
     refs = [text_of(x) for x in data.get("style_refs", []) if text_of(x) in samples] if isinstance(data.get("style_refs"), list) else []
-    if samples and not refs:
+    if samples and not refs and generated:
         errors.append(f"このサイトにはデザイン見本があります（{style_folder(d.parent, job['floor_id'])}）。見本を参照画像として渡して同じテイストで作り、style_refs に使った見本のファイル名を書いてください")
-    elif not samples:
+    elif not samples and generated:
         flags.append("デザイン見本が未登録（本人が見本を登録すると、以後は見本のテイストで作ります）")
         host = host_of(job.get("site_url"))
         same = [x for x in data.get("style_refs", []) if is_url(x) and host_of(x) == host] if isinstance(data.get("style_refs"), list) else []
@@ -3151,7 +3324,8 @@ def check_images(job, d, run_id=None):
         errors.append(f"画像のないH2が{len(missing)}個あります：" + "、".join(m[:20] for m in missing[:5]) + "。h2 には見出しの文をそのまま書いてください")
     if data.get("viewed") is not True:
         errors.append("画像を実際に開いて、文字の崩れ・正式名称・本文との一致を確かめてから viewed を true にしてください")
-    return errors, flags, {"hero": 1 if isinstance(data.get("hero"), dict) else 0, "body": len(body), "h2": len(heads), "screenshots": shots, "engine": text_of(data.get("engine"))}, files
+    return errors, flags, {"hero": 1 if isinstance(data.get("hero"), dict) else 0, "body": len(body), "h2": len(heads), "screenshots": shots, "official_shown": len(shown),
+                           "engine": text_of(data.get("engine"))}, files
 
 
 def check_draft(job, d, run_id=None):
@@ -3406,8 +3580,8 @@ WORKER_HINTS = {
     "不足の確認（YouTube）": "YouTubeの件数が届かないと書く前に、正式名称だけ・正式名称＋口コミ・評判など広い語で検索し、関係のある結果をすべて一覧に入れる",
     "不足の確認（Yahoo!知恵袋）": "知恵袋の件数が届かないと書く前に、正式名称だけ・正式名称＋口コミ・評判など広い語で検索し、関係のある結果をすべて一覧に入れる",
     "不足の確認（ほかの場所の声）": "ほかの場所の声が足りないと書く前に、X・個人ブログ・口コミサイトを、書いた検索語で実際に検索し、見えた件数を書く",
-    "one_shot": "アイキャッチと見出しの画像は、1枚まるごと生成する（背景の上に、文字の箱・スクリーンショット・ロゴを貼り重ねない）",
-    "logo": "すべての画像に、商品の写真かロゴと正式名称を入れる。ロゴが崩れていないかを、公式のロゴと見比べる",
+    "one_shot": "生成する画像は、公式の素材を渡して1枚まるごと作る。キャラクター・人物はAIに描かせず、公式の画像をそのまま載せる。貼り付け（pasted）は、生成でロゴ・画面が崩れたときだけ",
+    "logo": "すべての画像に、公式の絵（商品の写真・ロゴ・画面）と正式名称を入れる。文字とアイコンだけの画像にしない。ロゴが崩れたら、公式の画像そのままにするか、本物を貼り付ける",
     "big": "読者が一番知りたい情報（答え・押す場所）を、スマホでも読める大きさで一番大きく入れる。スクリーンショットは画像の半分以上の大きさで見せる",
     "taste": "デザイン見本・同じサイトの記事の画像と見比べ、色づかい・人物・余白・文字の量をそろえる",
     "message": "商品名だけを大きくせず、その見出しで伝えたいことを大きくする",
@@ -3584,17 +3758,21 @@ def review_plan(job, d, stage, basis):
         questions = [{"id": "taste", "q": ("デザイン見本（" + "、".join(samples[:3]) + "）と同じテイストか（色づかい・人物・余白・文字の量）" if samples else
                                            "style_refs に書かれた同じサイトの記事の画像を開いて見比べ、テイストと人物がそろっているか。文字ばかりの図になっておらず、人物・商品・アイコンで、ひと目で内容が伝わるか") + "。安っぽく見える画像は差し戻す", "answer": None, "note": ""},
                      {"id": "message", "q": "商品名だけが大きく、その見出しで伝えたいことが小さい画像になっていないか。" + ("正式名称が入り、何の商品の話かがひと目で分かるか" if no_official else "商品の写真かロゴが入っているか"), "answer": None, "note": ""},
-                     {"id": "one_shot", "q": "画像を開いて確かめる。アイキャッチと見出しの画像は、AIが1枚まるごと生成した画像か。背景の絵の上に、文字の箱・スクリーンショット・ロゴをあとから貼り重ねた画像（文字や素材だけが四角く切り貼りされ、背景の絵が箱で隠れている）は差し戻す。"
-                                             "公式サイトから取得した商品写真・ロゴ（materials）を、本文や表にそのまま載せた画像は、合成として扱わない（そのまま通す）。materials の取得元が、通販サイト・比較サイトのページでないことを確かめる。"
-                                             "スクリーンショットを素材に渡した画像では、画面の中の文字・数字・条件が、元の画面と違う内容に変わっていないかを見比べる（変わっていたら作り直す）。"
-                                             "アニメ・ゲームのキャラクターや実在の人物を、AIが描いた画像は差し戻す（キャラクターは、公式ページのスクリーンショットをそのまま本文に載せて見せる）", "answer": None, "note": ""},
+                     {"id": "one_shot", "q": "画像を開いて確かめる。made が ai_one_shot の画像は、AIが1枚まるごと生成した画像か（背景の絵の上に、文字の箱や素材を四角く切り貼りした画像は差し戻す）。"
+                                             "made が pasted の画像は、paste_reason のとおり、生成でロゴ・画面が崩れたための例外か。貼ったロゴ・画面が、変形・色変えされていないか。"
+                                             "made が official の画像と、本文にそのまま載せる画像は、取得元が公式（公式サイト・プレスリリース・公式アプリのストアページ）で、通販サイト・比較サイトでないか。文字や図を重ねていないか。"
+                                             "公式サイトから取得した商品写真・ロゴ（materials）を、本文や表にそのまま載せた画像は、合成として扱わない（そのまま通す）。"
+                                             "素材に渡した画面の文字・数字・条件が、元の画面と違う内容に変わっていないかを見比べる（変わっていたら作り直す）。"
+                                             "アニメ・ゲームのキャラクターや実在の人物を、AIが描いた画像は差し戻す（公式の画像を、そのまま載せるのはよい）", "answer": None, "note": ""},
                      {"id": "big", "q": "アイキャッチと本文の画像で、読者が一番知りたい情報（答え・押す場所）が、スマホの画面で、目が悪い人でも読める大きさで一番大きく入っているか。公式画面のスクリーンショットを小さく貼っていないか（画像の半分以上の大きさで見せる）", "answer": None, "note": ""},
-                     {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか", "answer": None, "note": ""},
+                     {"id": "shots", "q": "スクリーンショットは、文字が読める大きさで、余白だらけになっていないか。見てほしい所が赤枠などで分かり、手順では実際に操作する画面が写っているか。"
+                                          "本文にそのまま載せる画像を開く。kind に photo・visual・screen・table と書いてあるのに、文章を切り抜いただけの画像は差し戻す（文章で伝わる内容は、本文に書く）", "answer": None, "note": ""},
                      {"id": "logo", "q": ("アイキャッチと本文のすべての画像に、正式名称が入っているか。このサイトは公式の商品写真・ロゴを使わない設定なので、写真・ロゴがないことは差し戻しの理由にしない。文字だけで、何の商品か分からない画像が1枚でもあれば差し戻す"
-                                          if no_official else "アイキャッチと本文のすべての画像に、商品の写真かロゴと正式名称が入っているか。文字とアイコンだけの画像が1枚でもあれば差し戻す。"
-                                          "ロゴは、素材として渡した公式のロゴと見比べる。形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば、作り直す。"
-                                          "作り直しは1枚につき1回まで。2回目も公式と同じに出なければ、その画像は写真・ロゴを外した形に切り替えさせる（images.json のその画像に plain と理由。保留にしない）。"
-                                          "plain が書いてある画像は、写真・ロゴがないことを差し戻しの理由にせず、正式名称が大きな文字で入り、崩れたロゴや別物の商品が描かれていないことを確かめる"), "answer": None, "note": ""}]
+                                          if no_official else "アイキャッチと本文のすべての画像を開く。公式の絵（商品の写真・ロゴ・公式の画面・キービジュアル）と正式名称が入っているか。"
+                                          "文字とアイコン（記号のイラスト）だけの画像が1枚でもあれば差し戻す（理由が書いてあっても通さない）。"
+                                          "ロゴは、素材として渡した公式のロゴと見比べる。形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば差し戻す。"
+                                          "作り直しは1枚につき1回まで。2回目も崩れるなら、その見出しを公式の画像そのまま（made を official）にするか、本物のロゴを貼り付けさせる（made を pasted。保留にしない）。"
+                                          "material_shortfall で公式の素材なしの記事は、写真風の場面になっているか（図解とアイコンだけなら差し戻す）"), "answer": None, "note": ""}]
     # 選ばれた対象のほかに、上司が間違いを見つけたときの出口。これがないと、見つけた間違いを差し戻せない
     questions.append({"id": "mistake", "q": "上の確認のほかに、公開すると読者が困る間違い（事実・金額・期限・リンク先の誤り、公式との食い違い）を見つけていないか。"
                                             "見つけていなければ true。見つけたら false にして差し戻す（文章の好みや仕上がりの指摘は、ここに入れない）", "answer": None, "note": ""})
@@ -3843,7 +4021,7 @@ def seed(job, d, stage):
                 "voice_policy.decision": "required／optional／none"}})
     elif stage == "write":
         put("meta.json", {"is_template": True, "title": "", "title_candidates": ["", "", ""], "title_reason": "", "slug": "", "category": "", "category_fit": "", "category_new": False,
-                          "lead_answers": ["", ""], "description": "", "lsi_skip": {}, "originals_used": [{"text": "", "quote": ""}],
+                          "lead_answers": ["", ""], "description": "", "length_reason": "", "lsi_skip": {}, "originals_used": [{"text": "", "quote": ""}],
                           "strong_claims": [{"phrase": "", "fact_id": "", "reason": ""}], "spinoffs": [], "not_in_official": [{"quote": "", "checked": []}],
                           "coverage": [{"q": q, "heading": "", "quote": "", "skip_reason": ""} for q in coverage_asks(job, d)],
                           "_書き方": {"category_fit": "そのカテゴリーにした理由（記事の主題との関係）。合う既存のカテゴリーがなければ、新しい名前を category に書いて category_new を true",
@@ -3851,22 +4029,31 @@ def seed(job, d, stage):
                                      "coverage": "読者の疑問・PAAの質問・【必須】の話題・【条件】ごとに、答えている見出しの文（H2かH3をそのまま）と、答えになっている本文の一文（quote）。扱わないものは skip_reason に理由",
                                      "lsi_skip": "本文で触れないLSIの語と、その理由", "originals_used": "上位記事にない情報と、それを書いた本文の一文",
                                      "description": "検索結果に出る説明文。60〜130字",
+                                     "length_reason": "本文が5,000字に届かないときだけ。その字数で検索意図を満たせる理由（答えた疑問と、足す話題がない根拠）を30字以上。5,000字以上なら空のまま",
                                      "strong_claims": "本文で使った強い言い方（絶対・必ず・最安値など）ごとに、根拠になる事実のIDか、断定ではない理由",
                                      "not_in_official": "本文に「公式に書かれていません」「案内されていません」と書いた文ごとに、その文（quote）と、開いて確かめた公式ページのURL（checked。2つ以上）。上司が同じページを開いて確かめる",
                                      "spinoffs": "この記事では扱いきれず、別の記事にしたほうがよい疑問のキーワード。ノルマ表に自動で足される"}})
         put("facts_check.json", {"is_template": True, "rows": [{"claim": "本文に書いた数字・条件・固有名詞・URL", "fact_id": "F1", "match": False}]})
     elif stage == "images":
         put("images.json", {"is_template": True, "viewed": False, "size_exception": "", "engine": "", "style_refs": [],
-                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し", "show": "as_is", "h2": "本文にそのまま載せる見出しの文", "alt": "", "css_width": 390}],
-                            "as_is_skip": "",
-                            "materials": [{"file": "", "kind": "product／logo", "source_url": "", "via": "screenshot／api", "api": "", "used_in": "アイキャッチ／表／本文"}],
+                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し", "show": "as_is", "kind": "", "people": False,
+                                             "h2": "本文にそのまま載せる見出しの文", "alt": "", "css_width": 390}],
+                            "as_is_skip": {"reason": "", "tried": []},
+                            "materials": [{"file": "", "kind": "product／logo", "source_url": "", "via": "screenshot／api", "api": "", "used_in": "アイキャッチ／表／本文", "people": False}],
+                            "material_shortfall": {"reason": "", "tried": []},
                             "screenshot_shortfall": {"reason": "", "tried": []}, "style_shortfall": {"reason": "", "tried": []},
                             "hero": {"file": "images/hero.png", "alt": "", "made": "", "inputs": ["images/shot-01.png"], "prompt": ""},
                             "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": "", "made": "", "inputs": [], "prompt": ""}],
-                            "_書き方": {"made": "画像生成AIに1回の指示で1枚まるごと作ったら ai_one_shot。背景だけ作って、文字や素材をあとから重ねた画像は使わない",
-                                     "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く",
-                                     "show": "撮った公式スクリーンショットのうち、本文にそのまま載せるものに as_is（1枚以上）。h2 に載せる見出しの文、alt にどの公式ページの何の画面かを書く。素材に渡すだけの画像には書かない",
-                                     "css_width": "本文にそのまま載せる画像だけ。切り出した範囲の、撮ったときの画面上の横幅（px）。スマホの幅で撮ったなら390。280〜560"}})
+                            "_書き方": {"made": "ai_one_shot＝公式の素材を渡して、画像生成AIに1回の指示で1枚まるごと作った／official＝公式の画像をそのまま載せる（見出しの画像だけ。source_url と kind を書く。prompt は要らない）／"
+                                             "pasted＝生成でロゴ・画面が崩れたので、本物を貼り付けた（例外。paste_reason に崩れた内容）",
+                                     "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）。公式の素材を1つ以上入れる", "prompt": "画像生成に渡した指示。短く",
+                                     "show": "本文にそのまま載せる公式の絵に as_is。kind・h2（載せる見出しの文）・alt（どの公式の、何の絵か）を書く。素材に渡すだけの画像には書かない",
+                                     "kind": "そのまま載せる画像が何の絵か。photo＝写真／visual＝キービジュアル・バナー／screen＝アプリや手続きの画面／table＝料金表・日程表／text＝文章の切り抜き（1枚まで。枚数に数えない）",
+                                     "people": "キャラクター・実在の人物が写っている公式の画像は true。そのまま載せてよいが、画像生成の素材（inputs）には渡さない",
+                                     "relay": "公式のページを開けず、サイトの接続（中継）に画像のURLから直接取り込ませたとき。file を空にし、relay に {media_id, width, height} を書く",
+                                     "css_width": "アプリや手続きの画面・表・文章（kind が screen／table／text）をそのまま載せるときだけ。切り出した範囲の、撮ったときの画面上の横幅（px）。スマホの幅で撮ったなら390。280〜560",
+                                     "as_is_skip": "本文にそのまま載せる公式の絵が2枚に届かないときだけ。理由（15字以上）と、試した方法（3つ以上）",
+                                     "material_shortfall": "公式の素材が1つも手に入らないときだけ。理由（15字以上）と、試した方法（3つ以上：公式サイト／プレスリリース／公式アプリのストアページ／中継での取り込み、など）"}})
         carry_shots(d)
     elif stage == "draft":
         was = json_file(Path(job["redo_of"]) / "wordpress.json", {}) if job.get("redo_of") else {}
@@ -3913,8 +4100,9 @@ def talk_line(job):
 def asset_line(job):
     if job.get("assets") == "no_official":
         return "公式素材：このサイトでは使わない設定。正式名称を入れた図解・写真で作る。"
-    return ("公式素材：本人が使用を許可済み。公式の商品名・商品写真・パッケージ・ロゴ・公式ページのスクリーンショットを、改変せずそのまま使う。\n"
-            "  使ってよいかの確認を理由に、止めない・保留にしない・本人に質問しない。取得したURLを記録する。手に入らない素材だけ、正式名称を入れた図解にして理由を書く。")
+    return ("公式素材：本人が使用を許可済み。公式の商品名・商品写真・パッケージ・ロゴ・公式ページのスクリーンショット・プレスリリースの画像を、改変せずそのまま使う"
+            "（キャラクター・実在の人物が写った公式の画像も、そのまま載せてよい。AIには描かせない）。\n"
+            "  使ってよいかの確認を理由に、止めない・保留にしない・本人に質問しない。取得したURLを記録する。文字とアイコンだけの画像にはしない。")
 
 
 def brief(job, d):
@@ -3982,6 +4170,7 @@ def brief(job, d):
 サブエージェントの枠が空いているときだけ、サブエージェントに分けて並列で進めてよい（枠は、ほかの記事の仕事が先に使う）。
 調べたものは、読んだそばから research.json に書き足す（最後にまとめて書かない）。途中で実行が止まっても、次の担当が続きから進められる。
 公式ページのうち、読者に画面を見せたいもの（手続きの画面、料金表、条件の表）は、official に必ず入れる。撮る係が、その一覧からスクリーンショットを撮る。
+その会社のプレスリリース（PR TIMESなど）や、公式アプリのストアページがあれば、開いて確かめ、official に入れる（記事にそのまま載せる写真・キービジュアル・アプリ画面の取得元になる）。
 分けたときも、1つにまとめて保存し submit するのは、この工程を受け取った担当1人が行う。
 
 読むもの（この3つ）
@@ -4057,7 +4246,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 
 作るもの
   アイキャッチ1枚（{HERO_SIZE[0]}×{HERO_SIZE[1]}）と、すべてのH2に1枚ずつ（{BODY_SIZE[0]}×{BODY_SIZE[1]}）。見出しごとに別の画像にする。H2「よくある質問」には画像を作らない。
-  画像には正式名称を入れ、文字で埋めない。作った画像は実際に開いて、文字の崩れと本文との一致を確かめる。
+  画像には正式名称と、公式の絵（写真・ロゴ・画面）を入れ、文字とアイコンだけで埋めない。公式の画像をそのまま載せる見出しは、寸法をそろえなくてよい。作った画像は実際に開いて、文字の崩れと本文との一致を確かめる。
 
 保存するもの（{d}/）
   images/      画像ファイル（PNG・JPEG・WebP）
@@ -4208,7 +4397,12 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     検索エンジンが重く見るのは、タイトル・導入文・見出し・見出しの直下・画像。ここに結論がない記事は、本文の奥に答えがあっても伝わらない。
   ・見出しの階層：H2は、検索した人の大きな質問だけにする（解約の記事なら、解約の方法／解約前に確認すること／注意点／解約できないとき、など）。
     H2の答えが、場合分け（購入先・支払い方法・状況ごと）、手順のまとまり、関連する小さな疑問に分かれるときは、その下のH3にする。条件の違いや小さな疑問を、H2で横に並べない。
-    H3は2つ以上に分けるときだけ使う（1つなら本文に書く）。答えが1つで短いH2には、H3を作らない。H4以降は作らない（細かい区切りは太字・番号リスト・表）。見出しの数は決めない。
+    H3は2つ以上に分けて使う（1つなら本文に書く）。本編のH2（まとめ・よくある質問を除く）の半分以上を、H3で分ける。H4以降は作らない（細かい区切りは太字・番号リスト・表）。
+  ・記事の厚み：本文は5,000〜8,000字を標準にする（タグを除いた字数）。足すのは、同じ人が次に調べる疑問（LSI・PAA）、状況別の答え（このパターンならこう）、具体例、期間や金額の一覧。
+    同じ内容の言い換えや一般論では増やさない。5,000字に届かないときは、meta.json の length_reason に、その字数で検索意図を満たせる理由を30字以上で書く（3,000字未満は通らない）。
+  ・本編のH2は、1つ300字以上。結論→理由→具体例や条件→結論・次の行動の順で、読んだ人が納得できるまで書く。よくある質問より、本編を厚くする。
+  ・見出しに「手順」「やり方」「流れ」「ステップ」と書いた所は、番号つきリスト（ol）で1つずつ書く。
+  ・実際につまずく点・失敗例：事実表の実体験（class が experience、信頼度A）を、本編で2件以上使い、facts_check.json に照合を書く。出どころは書かず、調べて分かった事実として書く。
   ・見出しは、リサーチの reader_questions（読者の疑問）から作る。大きな疑問はH2、その中の小さな疑問はH3にする。疑問ごとに、答えている見出しを meta.json の coverage に書く。
     最悪のケース（期限を過ぎた、連絡がつかない、引き止められた等）と、その解決策を必ず入れる。
   ・H3は検索する人の言葉で書く。商標名を無理に付けない（商標名は、H3の直下の文で使う）。H2は上のとおり、メインの商標ワードを入れる。
@@ -4249,40 +4443,42 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body = body.replace(f"{BODY_SIZE[0]}×{BODY_SIZE[1]}", f"{w}×{h}")
         body += f"""
 
-画像の作り方
-  ・できた画像で、ロゴ・商品・画面の文字が公式と違っていたら、その画像の作り直しは1回まで。2回目も違えば、その画像だけ、公式の写真・ロゴ・画面を入れない形
-    （正式名称を大きな文字で入れた、写真背景か図解）に切り替え、images.json のその画像に "plain": "<切り替えた理由>" を書いて進む。素材が合わないことを理由に、画像の工程を保留にしない。
-  ・アニメ・ゲームのキャラクターや実在の人物は、AIに描かせない（素材に渡しても、別の絵に変わるため）。キャラクターが関わる記事は、公式ページのスクリーンショットを本文にそのまま載せ、
-    生成する画像にはキャラクターを入れない（正式名称の文字と、場所・商品・手順の図で伝える。その画像にも plain と理由を書く）。
-  ・撮る係が撮ったスクリーンショット（shots.json と images/shot-*.png）があれば、それを使う。足りない画面だけ、追加で撮る。
-  ・なければ、公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
-    撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
-  ・撮った公式ページのスクリーンショットは、1枚以上を本文にもそのまま載せる（画像生成の素材に渡すのとは別。読者に、本物の公式の画面を見せる）。
-    料金表・条件の表・手続きの画面・キャンペーンの案内など、その見出しの答えが写っている画面を選ぶ。手順の記事は、操作する画面を載せる。
-    screenshots のその画像に "show": "as_is"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）を書く。下書きの担当が、その見出しの本文に置く。
-    そのまま載せる画像には、撮ったあとで文字・図・別の画像を重ねない。見せたい所が大きく写る範囲で切り出す（赤枠が要るなら、撮る前にページの上で付ける）。
-    そのまま載せる画像は、スマホで文字が読める形で撮る：公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮る（PCの幅で撮った横長の画面は、スマホで半分以下に縮んで読めない）。
+画像の作り方（型は3つ。見出しごとに、内容がいちばん伝わる型を選ぶ）
+  ・型1 公式の画像をそのまま載せる（made を official）：公式サイト・プレスリリース（PR TIMESなど、その会社が出した発表）・公式アプリのストアページ（App Store・Google Play）にある、
+    写真・キービジュアル・商品写真・アプリや手続きの画面を、記事の内容に合わせて選ぶ。寸法はそろえない（横{OFFICIAL_MIN_W}px以上）。file・source_url・kind（photo／visual／screen／table）・alt を書く。
+    キャラクター・実在の人物が写った公式の画像も、加工せず、そのまま載せてよい（本人が許可済み）。その画像には people を true と書き、画像生成の素材には渡さない（AIが別の絵に描き直すため）。
+  ・型2 本物のロゴ・画面・商品写真を素材に渡して作る図解（made を ai_one_shot）：素材を画像生成に渡し、短い文字とアイコンを足して、1回の指示で1枚まるごと作らせる。
+  ・型3 写真風の場面＋大きな見出し（made を ai_one_shot。アイキャッチ向け）：商品や、使っている場面を写真のように見せ、見出しを大きく入れる。公式の商品写真・ロゴを素材に渡す。年月は入れない。
+    アイキャッチは、型3か、公式の画面を大きく見せる型2にする。
+  ・文字とアイコンだけの画像は作らない。アイキャッチと見出しの画像は、どれも、公式の素材（screenshots か materials に書いたファイル）を inputs に入れて作る。plain（公式の素材を外した形）は使えない。
+  ・ロゴ・商品・画面の文字が、できた画像で公式と違っていたら、作り直しは1回まで。2回目も違えば、文字だけの画像にせず、次の順で切り替える（保留にしない）：
+    ①その見出しを型1（公式の画像そのまま）にする ②本物のロゴ・画面を、作った画像に貼り付ける（made を pasted、paste_reason に崩れた内容、inputs に貼ったファイル。貼る素材は変形・色変えしない）。
+    貼り付けは、生成で崩れたときだけの例外。最初から貼り合わせで作らない。
+  ・公式のページを開けない・保存できないときは、あきらめる前に次を試す：プレスリリース（PR TIMESなど）／公式アプリのストアページ／会社が公式のSNSに載せた画像／
+    サイトの接続（中継）に、画像のURLから直接取り込ませる（取り込んだ画像は file を空にし、relay に media_id・width・height を書く）。
+    それでも公式の素材が1つも手に入らないときだけ、material_shortfall に理由と、試した方法を3つ以上書けば進める（その記事の画像は、型3の写真風で作る。図解とアイコンだけにしない）。
+  ・本文にそのまま載せる公式の絵は、記事全体で{OFFICIAL_SHOWN}枚以上（型1の見出しの画像と、screenshots で show が as_is の画像の合計）。その見出しの答えが写っている絵を選ぶ。
+    screenshots のその画像に "show": "as_is"、kind（photo／visual／screen／table／text）、h2（載せる見出しの文）、alt（どの公式の、何の絵か）を書く。下書きの担当が、その見出しの本文に置く。
+    文章の切り抜き（kind が text）は1枚までで、枚数に数えない。文章で伝わる内容は、切り抜かずに本文に書く。届かないときは、as_is_skip に理由と、試した方法を3つ以上書けば進める。
+    そのまま載せる画像には、取得したあとで文字・図・別の画像を重ねない。見せたい所が大きく写る範囲で切り出す（赤枠が要るなら、撮る前にページの上で付ける）。
+  ・アプリや手続きの画面・表・文章（kind が screen／table／text）をそのまま載せるときは、スマホで文字が読める形で撮る：公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮る。
     スマホ表示のないページは、切り出す範囲の横幅を、画面上で560px以内にする。css_width に、切り出した範囲の画面上の横幅（px）を書く。画像の横幅は640px以上。
-  ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
-  ・商品写真・パッケージ・ロゴも、公式サイト（メーカー・ブランド・提供元）のページからスクリーンショットで取得して使う。images.json の materials に、
-    file・kind（product／logo）・source_url（撮ったページ）・via（screenshot）を書く。使い道は2つ：素材として画像生成に渡す（アイキャッチ・見出しの画像に入れる）か、
-    取得した画像をそのまま本文や表（比較表のセルなど）に載せる。表に商品写真やロゴを並べてよい。
+  ・撮る係が撮ったスクリーンショット（shots.json と images/shot-*.png）があれば、それを使う。足りない絵だけ、追加で取る。撮れないときは screenshot_shortfall に理由と試した方法を書く。
+  ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。"}
+  ・商品写真・パッケージ・ロゴも、公式サイト（メーカー・ブランド・提供元）のページから取得して使う。images.json の materials に、
+    file・kind（product／logo）・source_url（取得したページ）・via（screenshot）を書く。使い道は2つ：素材として画像生成に渡すか、取得した画像をそのまま本文や表（比較表のセルなど）に載せる。表に商品写真やロゴを並べてよい。
     楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページからは、撮らない・保存しない（そのサイト自体がテーマの記事は別）。
     APIが返した画像（楽天のAPIなど）は使ってよい：via を api、api にAPIの名前を書く。保存や加工の可否は、そのAPIの決まりに従う（URLのまま載せるなら file は空）。
-  ・画像は1枚ごとに、画像生成AIに1回の指示で、1枚まるごと作らせる。スクリーンショット・商品写真・ロゴ・デザイン見本は、素材（参照画像）として画像生成に渡し、画像の中に作らせる。
-    背景だけをAIで作って、文字・スクリーンショット・ロゴ・図をあとから重ねない（SVG・HTML・画像編集での合成をしない）。あとで行ってよいのは、寸法の調整と形式の変換だけ。
-    文字や画面が崩れたら、合成で直さず、指示を短くするか、素材を見やすく切り出して、生成し直す。それでも崩れる文字は、画像に入れる文字を減らす。
-    ロゴも素材として渡し、できた画像のロゴを公式のロゴと見比べる。形や文字が崩れていたら、生成し直す。
-    images.json の hero と body の各行に、made（ai_one_shot）、inputs（渡した素材のファイル）、prompt（渡した指示）を書く。
+  ・生成する画像は1枚ごとに、画像生成AIに1回の指示で、1枚まるごと作らせる。スクリーンショット・商品写真・ロゴ・デザイン見本は、素材（参照画像）として渡し、画像の中に作らせる。
+    ロゴも素材として渡し、できた画像のロゴを公式のロゴと見比べる。
+    images.json の hero と body の各行に、made、inputs（渡した素材のファイル）、prompt（渡した指示）を書く。
   ・画像を作る指示は短くする（見出しの内容、正式名称、「見本と同じテイストで」程度）。細かく指定しすぎない。
-  ・読者が一番知りたい情報（答え・押す場所）を、画像の中で一番大きくする。公式画面のスクリーンショットは小さく貼らず、画像の半分以上の大きさで見せる。スマホで、目が悪い人でも読める文字の大きさにする。
-  ・画像の中では、その見出しで伝えたいことを一番大きくし、商品名は小さめにする。商品の写真かロゴを入れる。
+  ・読者が一番知りたい情報（答え・押す場所）を、画像の中で一番大きくする。公式画面のスクリーンショットは小さく入れず、画像の半分以上の大きさで見せる。スマホで、目が悪い人でも読める文字の大きさにする。
   ・alt（画像の説明）には、その画像で伝える結論を文で書く（「〇〇の解約は次回お届け予定日の10日前まで」など）。見出しの語を並べただけにしない。
-  ・スクリーンショットは、見せたい所が大きく写るように切り出してから、素材として画像生成に渡す。見てほしい所は、指示で「ここを赤枠で囲む」と伝える。
-    手順の説明には、実際に操作する画面（ボタンや入力欄が写っている画面）を撮る。説明文だけを切り取った画像にしない。
-    ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲（目安：横600×縦340以上）で撮る。
+  ・手順の説明には、実際に操作する画面（ボタンや入力欄が写っている画面）を撮る。ボタンや1行だけを切り抜かない（目安：横600×縦340以上）。
   ・images.json の engine に、画像を作った道具の名前を書く。""" + (f"""
-  ・作り直しの記事：前回の画像（{job["redo_of"]}/images/）は、見出しと伝えたい内容が変わっておらず、今の基準を満たすものに限り、コピーして使ってよい（作り直さない）。""" if job.get("redo_of") else "")
+  ・作り直しの記事：前回の画像（{job["redo_of"]}/images/）は、見出しと伝えたい内容が変わっておらず、今の基準（公式の素材を渡して作った画像・公式の画像そのまま）を満たすものに限り、コピーして使ってよい。
+    文字とアイコンだけの画像は、使い回さずに作り直す。""" if job.get("redo_of") else "")
     if stage == "draft":
         body += """
 
@@ -4302,7 +4498,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     hints = return_hints(d.parent, stage) if supervised(job) and stage in SUPERVISED else []
     if hints:
         body += "\n\n提出の前に、自分で確かめること（このオフィスで、上司の差し戻しが多かった順。直近14日の記録から）\n" + "\n".join(hints)
-    return f"{head}\n{body}\n{done}"
+    first = OWNER_FIRST + "\n\n" if stage in PRODUCTION + ["inspect"] else ""
+    return f"{head}\n{first}{body}\n{done}"
 
 
 # ---------- コマンド ----------
@@ -5030,13 +5227,15 @@ def cmd_shots(a):
 
 撮るもの
   公式ページの画面のうち、読者に見せると一目で分かるもの（答えの根拠になる画面、手続きの各画面、料金表・条件の表）。
+  写真・キービジュアル・商品写真・アプリの画面を優先する。文章だけの画面は撮らない（文章で伝わる内容は、本文に書く）。
+  公式サイトのほか、その会社のプレスリリース（PR TIMESなど）と、公式アプリのストアページ（App Store・Google Play）も探す。
   リサーチで開いた公式ページ（{d}/research.json の official と facts）から選ぶ：
 """ + "\n".join("    " + u for u in urls[:10]) + ("" if urls else "    （記録に公式ページのURLがありません。research.json の answer と facts の出典から探す）") + f"""
 
 守ること
   ・ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲で撮る（目安：横600×縦340以上）。余白だらけにしない。
   ・アイキャッチに使う1枚（答えが一番よく分かる画面）を、必ず入れる。手順の記事は、手順の順に撮る。
-  ・撮ったうち1枚以上は、本文にもそのまま載せる（読者に、本物の公式の画面を見せる）。その見出しの答えが写っている画面（料金表・条件の表・手続きの画面・キャンペーンの案内）を、
+  ・撮ったうち2枚以上は、本文にもそのまま載せる（読者に、本物の公式の絵を見せる。文章の切り抜きは数えない）。キャラクター・実在の人物が写った公式の画像も、撮ってよい（そのまま載せる）。その見出しの答えが写っている画面（料金表・条件の表・手続きの画面・キャンペーンの案内）を、
     本文にそのまま載せる分は、公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮る（PCの幅で撮った横長の画面は、スマホで半分以下に縮んで、文字が読めない）。
     スマホ表示のないページは、切り出す範囲の横幅を画面上で560px以内にする。画像の横幅は640px以上。撮ったあとの画像に、文字・図・別の画像を重ねない（赤枠が要るなら、撮る前にページの上で付ける）。
   ・商品写真・パッケージ・ロゴも撮る：公式サイト（メーカー・ブランド・提供元）のページで、商品やロゴが大きく写る範囲を撮る（画像の工程で、アイキャッチや表に使う）。
@@ -5707,11 +5906,82 @@ def cmd_today(a):
     else:
         print(agent_note(plan, limit))
         print("\n表示された作業が終わったら、すぐにもう一度 today を実行します。昼夜を問わず、「着手予定の記事は、すべて終わりました」と表示されるまで繰り返します。合格を報告しただけで止まりません。次の定期実行を待ちません。同じ作業の連続配布は禁止。新しい成果物も状態変化もなければ、理由を残し次の起動まで待ちます。")
+    behind = audit_rows(base, jobs)
+    if behind:
+        print(f"\n手直し：公開済みで、いまの基準（字数・H3・公式の絵）に届かない記事が{len(behind)}本あります。新しい記事の合間に、枠が空いたら上から順に作り直します（公開したまま、同じ投稿を更新。同時に進める作り直しは3本まで）。"
+              f"\n  一覧とコマンド：{me} audit --jobs-dir {shlex.quote(str(base))}")
     return 0
 
 
 def cmd_board(a):
     print(write_board(Path(a.jobs_dir).expanduser().resolve(), a.out_dir))
+    return 0
+
+
+def audit_job(job, d):
+    """公開済みの記事1本を、いまの基準で数え直す。届かない点（短い文の一覧）と、リサーチからやり直すほうがよいかを返す。"""
+    final = next((d / n for n in ("article_final.html", "article_finished.html", "article.html") if (d / n).is_file()), None)
+    if final is None:
+        return [], False   # 本文が残っていない作業票は、数え直せない（公開ページを見て判断する）
+    html = final.read_text(encoding="utf-8", errors="replace")
+    chars = len(strip_tags(html))
+    lacks = [e.split("。")[0][:70] for e in depth_check(html)[0]]
+    data = json_file(d / "images.json", {})
+    if job.get("assets") != "no_official" and isinstance(data, dict):
+        given = {text_of(x.get("file")) for x in rows(data.get("screenshots")) + rows(data.get("materials")) if text_of(x.get("file"))}
+        pictures = [x for x in [data.get("hero")] + rows(data.get("body")) if isinstance(x, dict)]
+        bare = [x for x in pictures if text_of(x.get("made")) != "official"
+                and not given.intersection(text_of(i) for i in (x.get("inputs") if isinstance(x.get("inputs"), list) else []))]
+        if pictures and bare:
+            lacks.append(f"公式の素材を渡さずに作った画像が{len(bare)}枚（{len(pictures)}枚のうち）")
+        as_is = [x for x in rows(data.get("screenshots")) if text_of(x.get("show")) == "as_is"]
+        shown = [x for x in pictures if text_of(x.get("made")) == "official"] + [x for x in as_is if text_of(x.get("kind")) in SHOW_KINDS and text_of(x.get("kind")) != "text"]
+        unknown = [x for x in as_is if text_of(x.get("kind")) not in SHOW_KINDS]
+        if pictures and len(shown) < OFFICIAL_SHOWN:
+            lacks.append(f"本文にそのまま載せた公式の絵が{len(shown)}枚" + (f"（何の絵か記録のない画像が{len(unknown)}枚。文章の切り抜きなら数えない）" if unknown else ""))
+    host = host_of(job.get("site_url"))
+    inner = {u.split("#")[0].rstrip("/") for u in re.findall(r"<a\b[^>]*href=[\"'](https?://[^\"']+)", html, flags=re.I) if host and host_of(u) == host} - {text_of(job.get("site_url")).rstrip("/")}
+    if host and len(inner) < 2:
+        lacks.append(f"関連記事への内部リンクが{len(inner)}本")
+    lived = [f for f in load_facts(d)[0].values() if text_of(f.get("class")) == "experience" and text_of(f.get("grade")).upper().startswith("A")]
+    return lacks, chars < LENGTH[0] + 500 or len(lived) < 2
+
+
+def audit_rows(base, jobs, floor="", since=""):
+    """公開済みで、いまの基準に届かない記事の一覧。作り直しが始まっている記事は入れない。届かない点が多い順。"""
+    me = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
+    replaced = {Path(text_of(j.get("redo_of"))).name for j, _ in jobs if j.get("redo_of")}
+    out = []
+    for job, d in jobs:
+        if job.get("stage") != "done" or d.name in replaced or (floor and job.get("floor_id") != floor) or (since and text_of(job.get("updated_at"))[:10] < since):
+            continue
+        lacks, again = audit_job(job, d)
+        if lacks:
+            out.append({"floor": text_of(job.get("floor_id")), "keyword": job["keyword"], "job": str(d), "lacks": lacks, "research_again": again, "updated_at": text_of(job.get("updated_at")),
+                        "command": f"{me} start --jobs-dir {shlex.quote(str(base))} --floor {shlex.quote(text_of(job.get('floor_id')))} --keyword {shlex.quote(job['keyword'])}"
+                                   + (f" --site {shlex.quote(job['site_url'])}" if job.get("site_url") else "") + " --redo" + ("" if again else " --reuse-research")})
+    out.sort(key=lambda r: (-len(r["lacks"]), r["updated_at"]))
+    return out
+
+
+def cmd_audit(a):
+    base = Path(a.jobs_dir).expanduser().resolve()
+    jobs = all_jobs(base)
+    found = audit_rows(base, jobs, a.floor, a.since)
+    done = sum(1 for j, _ in jobs if j.get("stage") == "done" and (not a.floor or j.get("floor_id") == a.floor))
+    if a.json:
+        print(json.dumps({"checked": done, "behind": found}, ensure_ascii=False, indent=2))
+        return 0
+    if not found:
+        print(f"いまの基準に届かない公開済みの記事は、ありません（完了した作業票 {done}本を確かめた）。")
+        return 0
+    print(f"いまの基準に届かない公開済みの記事：{len(found)}本（完了した作業票 {done}本を確かめた）。\n"
+          "作り直しは、公開したまま、同じ投稿を更新します（投稿を増やさない・下書きに戻さない）。新しい記事の合間に、上から順に進めます（同時に進める作り直しは3本まで）。\n"
+          "「--reuse-research」が付いた記事は、前回のリサーチを引き継いで執筆からやり直します。付いていない記事は、字数か実体験の事実が足りないので、リサーチからやり直します。")
+    for i, r in enumerate(found[:max(1, a.limit)], 1):
+        print(f"\n{i}. {r['floor']}｜{r['keyword']}\n   " + "\n   ".join("・" + x for x in r["lacks"]) + f"\n   {r['command']}")
+    if len(found) > a.limit:
+        print(f"\nほか{len(found) - a.limit}本（--limit で増やせます）")
     return 0
 
 
@@ -5884,10 +6154,18 @@ def main(argv=None):
     s.add_argument("--share", action="store_true", help="講師へ渡す用。キーワード・URL・サイト名・自由記述の理由を載せない")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_retro)
+
+    s = sub.add_parser("audit")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--floor", default="")
+    s.add_argument("--since", default="", help="YYYY-MM-DD 以降に動いた作業票だけ")
+    s.add_argument("--limit", type=int, default=20, help="表示する本数")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_audit)
     a = p.parse_args(argv)
     if a.cmd == "status" and not (a.job or a.jobs_dir):
         p.error("status には --job か --jobs-dir が必要です")
-    if a.cmd in ("gate-zip", "status", "retro"):
+    if a.cmd in ("gate-zip", "status", "retro", "audit"):
         return a.fn(a)
     job = getattr(a, "job", None)
     base = Path(job).expanduser().resolve().parent if job else getattr(a, "jobs_dir", None)
