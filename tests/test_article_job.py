@@ -130,7 +130,7 @@ WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "stat
       "internal_links_shortfall": "関連する記事がまだないサイト",
       "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 3}}
 SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ",
-          "show": "as_is", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円"}]   # 1枚は、本文にもそのまま載せる
+          "show": "as_is", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円", "css_width": 390}]   # 1枚は、本文にもそのまま載せる
 AI_MADE = {"made": "ai_one_shot", "inputs": [], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 素材を渡して、AIに1枚まるごと作らせた画像の記録
 
 
@@ -883,6 +883,44 @@ class ArticleJobTests(unittest.TestCase):
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("公式スクリーンショット1枚を、本文にそのまま掲載", out)
+
+    def test_a_screenshot_shown_as_it_is_must_be_readable_on_a_phone(self):
+        """PCの幅で撮った横長の画面は、スマホで半分以下に縮んで読めない。スマホの幅・2倍で撮らせる（本人：小さいと高齢の人には見えない）。"""
+        j = Job(self)
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for words in ("スマホの幅（横390px前後）・表示倍率2倍で開いて撮る", "css_width に、切り出した範囲の画面上の横幅（px）を書く"):
+            self.assertIn(words, brief)
+        self.assertEqual(json.loads((j.dir / "images.json").read_text(encoding="utf-8"))["screenshots"][0]["css_width"], 390)
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        for css, size, shown in ((None, (640, 360), "css_width：未記入"), (1010, (1010, 364), "css_width：1010"), (True, (640, 360), "css_width：True"),
+                                 (390, (500, 420), "いまの画像：500×420"), (300, (1200, 400), "いまの画像：1200×400")):
+            j.put("images/shot-01.png", noisy_png(*size))
+            shot = {k: v for k, v in SHOTS[0].items() if k != "css_width"}
+            j.put("images.json", dict(data, screenshots=[dict(shot, **({} if css is None else {"css_width": css}))]))
+            code, out = j.submit()
+            self.assertEqual(code, 1, (css, size))
+            self.assertIn("本文にそのまま載せる画像は、スマホで文字が読める形で撮ってください", out)
+            self.assertIn(shown, out)
+        for css, size in ((390, (780, 520)), (560, (1120, 400)), (430, (1290, 600))):
+            j.put("images/shot-01.png", noisy_png(*size))
+            j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], css_width=css)]))
+            code, out = j.submit()
+            self.assertEqual(code, 0, (css, size, out))
+            if (css, size) != (430, (1290, 600)):
+                j2 = None
+                # 次の組を試すために、画像の工程へ戻す
+                self.assertEqual(run(["back", "--job", str(j.dir), "--to", "images", "--reason", "スクリーンショットの大きさの確認をやり直すため", "--run-id", "maker-1"])[0], 0)
+
+    def test_screenshot_size_is_not_asked_of_jobs_that_already_passed_images(self):
+        j = Job(self)
+        j.through("draft")
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(data, screenshots=[{k: v for k, v in SHOTS[0].items() if k != "css_width"}]))
+        job = json.loads((j.dir / "job.json").read_text(encoding="utf-8"))
+        errors = aj.check_images(job, j.dir)[0]
+        self.assertFalse([e for e in errors if "スマホで文字が読める形" in e], errors)
 
     def test_an_official_screenshot_is_shown_as_it_is_in_the_body_by_default(self):
         # 公式の画面は、AIが描き直した絵の中だけでなく、本物を本文でも見せる（本人の指示）

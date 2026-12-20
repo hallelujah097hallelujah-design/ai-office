@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20j"
+BUILD = "2026-12-20k"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -94,6 +94,11 @@ CARRY_HOW = {"write": "根拠を確かめ直すか、その根拠を本文に使
 INPUTS = {"finish": ("article.html", "article_finished.html"), "draft": ("article_finished.html", "article_final.html")}
 MIN = {"serp": 8, "competitors": {"pinpoint": 5, "roundup": 8}, "official": 1, "listed": 40, "deep": 5, "facts": 5}
 HERO_SIZE, BODY_SIZE = (1200, 630), (1200, 630)   # 本文の画像も、アイキャッチと同じ寸法・比率（本人の指示）
+AS_IS_CSS = (280, 560)   # 本文にそのまま載せるスクリーンショット：切り出した範囲の、撮ったときの画面上の横幅（px）。これより広いと、スマホで文字が読めない
+AS_IS_MIN_W = 640        # 同じく、画像そのものの横幅の下限（2倍で撮って、にじませない）
+AS_IS_SIZE = ("スクリーンショット {rel}：本文にそのまま載せる画像は、スマホで文字が読める形で撮ってください。公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮るのが基本です"
+              "（PCの幅で撮った横長の画面は、スマホでは半分以下に縮んで、文字が読めません）。スマホ表示のないページは、切り出す範囲の横幅を、撮ったときの画面上で560px以内にします。"
+              "images.json のその画像の css_width に、切り出した範囲の画面上の横幅（px。スマホ幅で撮ったなら390）を書きます（280〜560）。画像そのものの横幅は640px以上にします（いまの画像：{w}×{h}、css_width：{css}）")
 SHOT_AREA = 200_000  # スクリーンショットの最小の広さ（横×縦）。1行だけの切り抜きを通さない
 # リサーチにだけ使い、本文には引用もリンクもしないページ
 REVIEW_LINK = re.compile(r"review\.rakuten\.co\.jp|amazon\.co\.jp/[^\"'\s>]*(?:product-reviews|customer-reviews)|shopping\.yahoo\.co\.jp/[^\"'\s>]*(?:store_rating|review)"
@@ -3079,7 +3084,12 @@ def check_images(job, d, run_id=None):
                 elif len(text_of(shot.get("alt"))) < 10:
                     errors.append(f"スクリーンショット {rel}：本文にそのまま載せるときは、alt に「どの公式ページの、何の画面か」を書いてください（例：〇〇公式サイトの料金表。月額は3,278円）")
                 else:
-                    as_is.append(rel)
+                    css = shot.get("css_width")
+                    sized = isinstance(css, (int, float)) and not isinstance(css, bool) and AS_IS_CSS[0] <= css <= AS_IS_CSS[1] and AS_IS_MIN_W <= w <= css * 3.2 + 1
+                    if sized or any(p.get("stage") == "images" and not p.get("superseded") for p in job.get("passes", [])):
+                        as_is.append(rel)
+                    else:
+                        errors.append(AS_IS_SIZE.format(rel=rel, w=w, h=h, css=css if css not in (None, "") else "未記入"))
             owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
             # 本文にそのまま載せる画像（show が as_is）は、その見出しで本物の画面を見せているので、見出しの画像の素材に渡していなくてよい
             if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and not plain(owner) and text_of(shot.get("show")) != "as_is":
@@ -3847,7 +3857,7 @@ def seed(job, d, stage):
         put("facts_check.json", {"is_template": True, "rows": [{"claim": "本文に書いた数字・条件・固有名詞・URL", "fact_id": "F1", "match": False}]})
     elif stage == "images":
         put("images.json", {"is_template": True, "viewed": False, "size_exception": "", "engine": "", "style_refs": [],
-                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し", "show": "as_is", "h2": "本文にそのまま載せる見出しの文", "alt": ""}],
+                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し", "show": "as_is", "h2": "本文にそのまま載せる見出しの文", "alt": "", "css_width": 390}],
                             "as_is_skip": "",
                             "materials": [{"file": "", "kind": "product／logo", "source_url": "", "via": "screenshot／api", "api": "", "used_in": "アイキャッチ／表／本文"}],
                             "screenshot_shortfall": {"reason": "", "tried": []}, "style_shortfall": {"reason": "", "tried": []},
@@ -3855,7 +3865,8 @@ def seed(job, d, stage):
                             "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": "", "made": "", "inputs": [], "prompt": ""}],
                             "_書き方": {"made": "画像生成AIに1回の指示で1枚まるごと作ったら ai_one_shot。背景だけ作って、文字や素材をあとから重ねた画像は使わない",
                                      "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く",
-                                     "show": "撮った公式スクリーンショットのうち、本文にそのまま載せるものに as_is（1枚以上）。h2 に載せる見出しの文、alt にどの公式ページの何の画面かを書く。素材に渡すだけの画像には書かない"}})
+                                     "show": "撮った公式スクリーンショットのうち、本文にそのまま載せるものに as_is（1枚以上）。h2 に載せる見出しの文、alt にどの公式ページの何の画面かを書く。素材に渡すだけの画像には書かない",
+                                     "css_width": "本文にそのまま載せる画像だけ。切り出した範囲の、撮ったときの画面上の横幅（px）。スマホの幅で撮ったなら390。280〜560"}})
         carry_shots(d)
     elif stage == "draft":
         was = json_file(Path(job["redo_of"]) / "wordpress.json", {}) if job.get("redo_of") else {}
@@ -4250,6 +4261,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     料金表・条件の表・手続きの画面・キャンペーンの案内など、その見出しの答えが写っている画面を選ぶ。手順の記事は、操作する画面を載せる。
     screenshots のその画像に "show": "as_is"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）を書く。下書きの担当が、その見出しの本文に置く。
     そのまま載せる画像には、撮ったあとで文字・図・別の画像を重ねない。見せたい所が大きく写る範囲で切り出す（赤枠が要るなら、撮る前にページの上で付ける）。
+    そのまま載せる画像は、スマホで文字が読める形で撮る：公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮る（PCの幅で撮った横長の画面は、スマホで半分以下に縮んで読めない）。
+    スマホ表示のないページは、切り出す範囲の横幅を、画面上で560px以内にする。css_width に、切り出した範囲の画面上の横幅（px）を書く。画像の横幅は640px以上。
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
   ・商品写真・パッケージ・ロゴも、公式サイト（メーカー・ブランド・提供元）のページからスクリーンショットで取得して使う。images.json の materials に、
     file・kind（product／logo）・source_url（撮ったページ）・via（screenshot）を書く。使い道は2つ：素材として画像生成に渡す（アイキャッチ・見出しの画像に入れる）か、
@@ -5024,7 +5037,8 @@ def cmd_shots(a):
   ・ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲で撮る（目安：横600×縦340以上）。余白だらけにしない。
   ・アイキャッチに使う1枚（答えが一番よく分かる画面）を、必ず入れる。手順の記事は、手順の順に撮る。
   ・撮ったうち1枚以上は、本文にもそのまま載せる（読者に、本物の公式の画面を見せる）。その見出しの答えが写っている画面（料金表・条件の表・手続きの画面・キャンペーンの案内）を、
-    スマホでも文字が読める大きさで、見せたい所が大きく写る範囲で撮る。撮ったあとの画像に、文字・図・別の画像を重ねない（赤枠が要るなら、撮る前にページの上で付ける）。
+    本文にそのまま載せる分は、公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮る（PCの幅で撮った横長の画面は、スマホで半分以下に縮んで、文字が読めない）。
+    スマホ表示のないページは、切り出す範囲の横幅を画面上で560px以内にする。画像の横幅は640px以上。撮ったあとの画像に、文字・図・別の画像を重ねない（赤枠が要るなら、撮る前にページの上で付ける）。
   ・商品写真・パッケージ・ロゴも撮る：公式サイト（メーカー・ブランド・提供元）のページで、商品やロゴが大きく写る範囲を撮る（画像の工程で、アイキャッチや表に使う）。
   ・楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページは撮らない（そのサイト自体がテーマの記事は別）。
   ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
