@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 
 MAX_HTML, MAX_ASSET, MAX_TOTAL, MAX_ASSETS = 3 * 1024 * 1024, 8 * 1024 * 1024, 60 * 1024 * 1024, 120
-UA = "ai-office-preview-offline/1.0 (+https://github.com/hallelujah097hallelujah-design/ai-office)"   # 道具の名前を名乗る。ブラウザに見せかけない
+UA = "ai-office-preview-offline/1.0"   # 道具の名前を名乗る。ブラウザに見せかけない
 IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/svg+xml": ".svg", "image/avif": ".avif", "image/x-icon": ".ico"}
 
 
