@@ -69,7 +69,7 @@ DRAFT = ARTICLE.replace("MARK1", "<!-- 画像候補：図解｜ケノンの価�
 FINISHED = (ARTICLE.replace("MARK1", "<!-- 画像：GPT依頼 No.2｜挿絵｜ケノンの価格 -->").replace("MARK2", "<!-- 画像：GPT依頼 No.3｜挿絵｜ケノンの保証 -->")
             .replace("価格は69,800円です", "価格は<strong>69,800円</strong>です").replace("一番お得です", "<strong>一番お得</strong>です").replace("保証が3年付きます", "<strong>保証が3年</strong>付きます"))
 IMG = '<!-- wp:image -->\n<figure class="wp-block-image"><img src="https://example.com/wp-content/uploads/{0}.png" alt="ケノンの{0}"/></figure>\n<!-- /wp:image -->'
-FINAL = ARTICLE.replace("MARK1", IMG.format("価格")).replace("MARK2", IMG.format("保証"))
+FINAL = ARTICLE.replace("MARK1", IMG.format("価格") + IMG.format("公式ショップの商品ページ")).replace("MARK2", IMG.format("保証"))   # 見出しの画像2枚＋そのまま載せる公式スクリーンショット1枚
 REQUESTS = "# 画像依頼リスト：ケノン\n\n## No.1 アイキャッチ（1200×630）\n- 依頼文：ケノンのアイキャッチ\n- 素材：https://example.com/official\n\n## No.2 挿絵（1200×630）\n- 依頼文：ケノンの価格\n- 素材：https://example.com/official\n\n## No.3 挿絵（1200×630）\n- 依頼文：ケノンの保証\n- 素材：https://example.com/official\n"
 
 
@@ -129,7 +129,8 @@ META = {"is_template": False, "title": "ケノンの口コミは本当？買う�
 WP = {"is_template": False, "site": "https://example.com", "post_id": 123, "status": "draft", "featured_media": 55, "categories": ["美容家電"], "slug": "kenon-kuchikomi",
       "internal_links_shortfall": "関連する記事がまだないサイト",
       "internal_links_checked": ["https://example.com/category/beauty/", "https://example.com/?s=ケノン", "https://example.com/sitemap/"], "verified_on": "2026-12-11", "read_back": {"at": "2026-12-11T10:00:00+09:00", "h2": 3}}
-SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ"}]
+SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/official", "used_in": "アイキャッチ",
+          "show": "as_is", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円"}]   # 1枚は、本文にもそのまま載せる
 AI_MADE = {"made": "ai_one_shot", "inputs": [], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 素材を渡して、AIに1枚まるごと作らせた画像の記録
 
 
@@ -869,13 +870,74 @@ class ArticleJobTests(unittest.TestCase):
         data["body"][0]["h2"] = "ケノンを買う手順"
         j.put("images.json", data)
         self.assertIn("手順を説明する見出しに、公式の画面のスクリーンショットがありません", j.submit()[1])
-        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="ケノンを買う手順")]))
+        used_inside = {k: v for k, v in SHOTS[0].items() if k not in ("show", "alt")}     # 本文にはそのまま載せず、見出しの画像の中で見せる
+        skip = "公式ページに、本文でそのまま見せる意味のある画面がないため"
+        j.put("images.json", dict(data, screenshots=[dict(used_inside, h2="ケノンを買う手順")], as_is_skip=skip))
         # その見出しの画像は、スクリーンショットを素材に渡して作る（あとから貼り重ねない）
         self.assertIn("スクリーンショット images/shot-01.png を置く見出し「ケノンを買う手順」の画像の inputs に、このファイルがありません", j.submit()[1])
-        data["body"][0] = dict(data["body"][0], inputs=["images/shot-01.png"])
+        # 本文にそのまま載せる（show が as_is）なら、その見出しで本物の画面を見せているので、素材に渡していなくても通る
         j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="ケノンを買う手順")]))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
+        self.assertIn("公式スクリーンショット1枚を、本文にそのまま掲載", out)
+
+    def test_an_official_screenshot_is_shown_as_it_is_in_the_body_by_default(self):
+        # 公式の画面は、AIが描き直した絵の中だけでなく、本物を本文でも見せる（本人の指示）
+        j = Job(self)
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("撮った公式ページのスクリーンショットは、1枚以上を本文にもそのまま載せる", brief)
+        self.assertIn('"show": "as_is"', brief)
+        seeded = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        self.assertEqual(seeded["screenshots"][0]["show"], "as_is")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        inside_only = [{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]
+        j.put("images.json", dict(data, screenshots=inside_only))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("公式ページのスクリーンショットを、本文にそのまま載せる指定がありません", out)
+        self.assertIn('"show": "as_is"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）', out)
+        # 載せる見出しと、何の画面かの説明が要る
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], h2="本文にない見出し")]))
+        self.assertIn("h2 に、載せる見出し（H2）の文をそのまま書いてください", j.submit()[1])
+        j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], alt="画面")]))
+        self.assertIn("alt に「どの公式ページの、何の画面か」を書いてください", j.submit()[1])
+        # 見せる意味のある画面が公式にないときだけ、理由を書いて進める
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip="短い"))
+        self.assertEqual(j.submit()[0], 1)
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip="公式ページは文章だけで、本文で見せる意味のある画面や表がないため"))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("公式スクリーンショットの本文掲載なし（理由：公式ページは文章だけで", out)
+
+    def test_the_draft_must_contain_the_screenshots_that_are_shown_as_they_are(self):
+        j = Job(self)
+        j.through("draft")
+        self.assertIn("show が as_is の画像（公式ページのスクリーンショット）は、その h2 の本文の、その画面の話をしている段落の近くに、そのまま載せる", run(["next", "--job", str(j.dir)])[1])
+        j.do_draft()
+        without = FINAL.replace(IMG.format("公式ショップの商品ページ"), "")
+        j.put("article_final.html", without)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("本文の画像が2枚で、見出しの画像（2枚）と、そのまま載せる公式スクリーンショット（1枚）の合計より少ないです", out)
+        j.put("article_final.html", FINAL)
+        self.assertEqual(j.submit()[0], 0)
+
+    def test_jobs_that_already_passed_the_image_stage_are_not_asked_for_it_afterwards(self):
+        # 画像の工程に合格済みの途中の記事には、さかのぼって求めない（途中の記事を止めない）
+        j = Job(self)
+        j.through("images")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        j.put("images.json", dict(data, screenshots=[{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]))
+        asked = "本文にそのまま載せる指定がありません"
+        self.assertTrue(any(asked in e for e in aj.check_images(j.job, j.dir)[0]))              # これから合格する記事には求める
+        passed = dict(j.job, passes=j.job["passes"] + [{"stage": "images", "at": "2026-12-20T10:00:00+00:00", "files": {}, "flags": [], "summary": {}}])
+        self.assertFalse(any(asked in e for e in aj.check_images(passed, j.dir)[0]))            # 合格済みの記事には求めない
+        # 入稿の検査も、そのまま載せる指定がない記事には、画像の追加を求めない
+        j.put("article_final.html", FINAL.replace(IMG.format("公式ショップの商品ページ"), ""))
+        self.assertFalse(any("そのまま載せる公式スクリーンショット" in e for e in aj.check_draft(passed, j.dir)[0]))
 
     def test_rater_guideline_points_conditions_strong_claims_freshness_and_spinoffs(self):
         j = Job(self)

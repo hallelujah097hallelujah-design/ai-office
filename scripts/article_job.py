@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20h"
+BUILD = "2026-12-20i"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3038,7 +3038,7 @@ def check_images(job, d, run_id=None):
     if switched:
         flags.append(f"公式の写真・ロゴを外した形に切り替えた画像が{len(switched)}枚（{'、'.join(switched[:4])}）")
     shots = in_body = 0
-    shot_files = []
+    shot_files, as_is = [], []
     for shot in rows(data.get("screenshots")):
         rel = text_of(shot.get("file"))
         target = (d / rel).resolve()
@@ -3057,8 +3057,17 @@ def check_images(job, d, run_id=None):
             in_body += strip_tags(text_of(shot.get("h2"))) in heads
             files.append(rel)
             shot_files.append(rel)
+            if text_of(shot.get("show")) == "as_is":
+                # 本文に、そのまま載せるスクリーンショット（画像生成の素材に渡すのとは別）
+                if strip_tags(text_of(shot.get("h2"))) not in heads:
+                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せる（show が as_is）ときは、h2 に、載せる見出し（H2）の文をそのまま書いてください")
+                elif len(text_of(shot.get("alt"))) < 10:
+                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せるときは、alt に「どの公式ページの、何の画面か」を書いてください（例：〇〇公式サイトの料金表。月額は3,278円）")
+                else:
+                    as_is.append(rel)
             owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
-            if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and not plain(owner):
+            # 本文にそのまま載せる画像（show が as_is）は、その見出しで本物の画面を見せているので、見出しの画像の素材に渡していなくてよい
+            if owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and not plain(owner) and text_of(shot.get("show")) != "as_is":
                 errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
                               "スクリーンショットは、あとから貼り重ねず、素材として画像生成に渡して、1枚の画像の中に作らせてください")
     mat_errors, mat_files = check_materials(job, d, data)
@@ -3085,6 +3094,16 @@ def check_images(job, d, run_id=None):
         else:
             errors.append("公式ページのスクリーンショットがありません。公式の画面（商品ページ、手続きの画面、料金表など）を自分で撮って保存し、screenshots に file と source_url（撮ったページ）を書いてください。"
                           "アイキャッチは、写真の背景に公式ページのスクリーンショットを載せる型を使います。撮れない場合は、screenshot_shortfall に理由（reason）と試した方法を2つ以上（tried）書けば進めます")
+    # 公式の画面は、AIが描き直した絵の中だけでなく、本物を本文でも見せる。すでに画像の工程に合格している作業票には、さかのぼって求めない
+    if shots and not as_is and not any(p.get("stage") == "images" and not p.get("superseded") for p in job.get("passes", [])):
+        if len(text_of(data.get("as_is_skip"))) >= 15:
+            flags.append(f"公式スクリーンショットの本文掲載なし（理由：{text_of(data['as_is_skip'])[:40]}）")
+        else:
+            errors.append("公式ページのスクリーンショットを、本文にそのまま載せる指定がありません。撮ったスクリーンショットのうち1枚以上を、その話をしている見出しの本文に、そのまま載せます"
+                          "（画像生成の素材に渡すのとは別。読者に、本物の公式の画面を見せる）。screenshots のその画像に \"show\": \"as_is\"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）を書いてください。"
+                          "手順の記事は、操作する画面をそのまま載せます。本文で見せる意味のある画面が公式にないときだけ、as_is_skip に理由を書けば進めます")
+    elif as_is:
+        flags.append(f"公式スクリーンショット{len(as_is)}枚を、本文にそのまま掲載")
     samples = style_samples(d.parent, job["floor_id"])
     refs = [text_of(x) for x in data.get("style_refs", []) if text_of(x) in samples] if isinstance(data.get("style_refs"), list) else []
     if samples and not refs:
@@ -3124,6 +3143,10 @@ def check_draft(job, d, run_id=None):
         heads, imgs = len(pictured_h2(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
+        shown = [x for x in rows(json_file(d / "images.json", {}).get("screenshots")) if text_of(x.get("show")) == "as_is"]
+        if shown and imgs < heads + len(shown):
+            errors.append(f"本文の画像が{imgs}枚で、見出しの画像（{heads}枚）と、そのまま載せる公式スクリーンショット（{len(shown)}枚）の合計より少ないです。"
+                          "images.json の screenshots で show が as_is の画像を、アップロードして、その h2 の本文（その画面の話をしている段落の近く）に、そのまま載せてください")
         if isinstance(job.get("talk"), dict):
             need, have = 2 * len(talk_spots(html)), len(TALK_BLOCK.findall(html))
             if have < need:
@@ -3802,13 +3825,15 @@ def seed(job, d, stage):
         put("facts_check.json", {"is_template": True, "rows": [{"claim": "本文に書いた数字・条件・固有名詞・URL", "fact_id": "F1", "match": False}]})
     elif stage == "images":
         put("images.json", {"is_template": True, "viewed": False, "size_exception": "", "engine": "", "style_refs": [],
-                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し"}],
+                            "screenshots": [{"file": "images/shot-01.png", "source_url": "", "used_in": "アイキャッチ／H2の見出し", "show": "as_is", "h2": "本文にそのまま載せる見出しの文", "alt": ""}],
+                            "as_is_skip": "",
                             "materials": [{"file": "", "kind": "product／logo", "source_url": "", "via": "screenshot／api", "api": "", "used_in": "アイキャッチ／表／本文"}],
                             "screenshot_shortfall": {"reason": "", "tried": []}, "style_shortfall": {"reason": "", "tried": []},
                             "hero": {"file": "images/hero.png", "alt": "", "made": "", "inputs": ["images/shot-01.png"], "prompt": ""},
                             "body": [{"h2": "H2の見出しの文をそのまま", "file": "images/h2-01.png", "alt": "", "made": "", "inputs": [], "prompt": ""}],
                             "_書き方": {"made": "画像生成AIに1回の指示で1枚まるごと作ったら ai_one_shot。背景だけ作って、文字や素材をあとから重ねた画像は使わない",
-                                     "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く"}})
+                                     "inputs": "画像生成に素材として渡したファイル（スクリーンショット、商品写真、ロゴ、デザイン見本）", "prompt": "画像生成に渡した指示。短く",
+                                     "show": "撮った公式スクリーンショットのうち、本文にそのまま載せるものに as_is（1枚以上）。h2 に載せる見出しの文、alt にどの公式ページの何の画面かを書く。素材に渡すだけの画像には書かない"}})
         carry_shots(d)
     elif stage == "draft":
         was = json_file(Path(job["redo_of"]) / "wordpress.json", {}) if job.get("redo_of") else {}
@@ -4006,6 +4031,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   images.json  アイキャッチと、H2ごとの画像の対応（h2 には見出しの文をそのまま書く）。確かめたら viewed を true にする""",
         "draft": f"""WordPressに下書きで保存する（この工程では公開しない）。
   画像をアップロードして本文に設置し、アイキャッチを設定する。
+  images.json の screenshots で show が as_is の画像（公式ページのスクリーンショット）は、その h2 の本文の、その画面の話をしている段落の近くに、そのまま載せる（alt を設定する）。
   画像依頼の目印、仮の広告リンク（AFF_LINK）、作業メモを本文に残さない。広告リンクが未確認なら、その誘導を削除する。
   保存した下書きを読み直す。
 
@@ -4193,6 +4219,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・撮る係が撮ったスクリーンショット（shots.json と images/shot-*.png）があれば、それを使う。足りない画面だけ、追加で撮る。
   ・なければ、公式ページのスクリーンショットを自分で撮って保存する（商品ページ、手続きの画面、料金表など）。アイキャッチは、写真の背景に公式ページのスクリーンショットを大きく見せる型にする。
     撮った画像は images.json の screenshots に、撮ったページのURLと一緒に書く。撮れないときは screenshot_shortfall に理由と試した方法を書く。
+  ・撮った公式ページのスクリーンショットは、1枚以上を本文にもそのまま載せる（画像生成の素材に渡すのとは別。読者に、本物の公式の画面を見せる）。
+    料金表・条件の表・手続きの画面・キャンペーンの案内など、その見出しの答えが写っている画面を選ぶ。手順の記事は、操作する画面を載せる。
+    screenshots のその画像に "show": "as_is"、h2（載せる見出しの文）、alt（どの公式ページの、何の画面か）を書く。下書きの担当が、その見出しの本文に置く。
+    そのまま載せる画像には、撮ったあとで文字・図・別の画像を重ねない。見せたい所が大きく写る範囲で切り出す（赤枠が要るなら、撮る前にページの上で付ける）。
   ・{"デザイン見本を参照画像として渡し、同じテイストで作る：" + str(style_folder(d.parent, job["floor_id"])) + "（" + "、".join(samples[:3]) + "）。使った見本を style_refs に書く。" if samples else "デザイン見本は未登録。同じサイトの公開済みの記事（直近の3本）の画像を開き、テイストと人物をそろえる。参考にした記事か画像のURLを style_refs に書く（画像つきの記事がまだなければ style_shortfall に理由と確かめた方法）。人物・商品・アイコンで、ひと目で内容が伝わる画像にする（文字ばかりの図にしない）。"}
   ・商品写真・パッケージ・ロゴも、公式サイト（メーカー・ブランド・提供元）のページからスクリーンショットで取得して使う。images.json の materials に、
     file・kind（product／logo）・source_url（撮ったページ）・via（screenshot）を書く。使い道は2つ：素材として画像生成に渡す（アイキャッチ・見出しの画像に入れる）か、
@@ -4965,6 +4995,8 @@ def cmd_shots(a):
 守ること
   ・ボタンや1行だけを切り抜かない。どのページのどこにあるかが分かる範囲で撮る（目安：横600×縦340以上）。余白だらけにしない。
   ・アイキャッチに使う1枚（答えが一番よく分かる画面）を、必ず入れる。手順の記事は、手順の順に撮る。
+  ・撮ったうち1枚以上は、本文にもそのまま載せる（読者に、本物の公式の画面を見せる）。その見出しの答えが写っている画面（料金表・条件の表・手続きの画面・キャンペーンの案内）を、
+    スマホでも文字が読める大きさで、見せたい所が大きく写る範囲で撮る。撮ったあとの画像に、文字・図・別の画像を重ねない（赤枠が要るなら、撮る前にページの上で付ける）。
   ・商品写真・パッケージ・ロゴも撮る：公式サイト（メーカー・ブランド・提供元）のページで、商品やロゴが大きく写る範囲を撮る（画像の工程で、アイキャッチや表に使う）。
   ・楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページは撮らない（そのサイト自体がテーマの記事は別）。
   ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
