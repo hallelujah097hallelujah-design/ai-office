@@ -141,6 +141,38 @@ class PreviewOfflineTests(unittest.TestCase):
         with self.assertRaises(po.Stop):
             po.fetch("file:///etc/passwd", 1000)
 
+    def test_when_python_is_refused_the_same_link_is_fetched_with_curl(self):
+        # 作業環境によっては、Python の取得だけが 403（機械的なアクセスとして拒否）や証明書エラーになる。curl で取り直す
+        po.fetch = self.real
+        import urllib.error
+        calls = []
+
+        class Refuse:
+            def open(self, req, timeout=0):
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+
+        def fake_run(cmd, capture_output=True):
+            calls.append(cmd)
+            class Done:
+                returncode = 0
+                stdout = b"<html>ok</html>\n200 text/html; charset=utf-8"
+            return Done()
+        real_opener, real_run, real_which = po.OPENER, po.subprocess.run, po.shutil.which
+        po.OPENER, po.subprocess.run, po.shutil.which = Refuse(), fake_run, lambda name: "/usr/bin/curl"
+        self.addCleanup(lambda: (setattr(po, "OPENER", real_opener), setattr(po.subprocess, "run", real_run), setattr(po.shutil, "which", real_which)))
+        data, kind = po.fetch(URL, 1000)
+        self.assertEqual((data, kind), (b"<html>ok</html>", "text/html; charset=utf-8"))
+        self.assertEqual(calls[0][-1], URL)
+        self.assertIn("=https", calls[0])                      # curl でも https だけ
+        # 期限切れ（404）は、取り直さない
+        class Gone:
+            def open(self, req, timeout=0):
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        po.OPENER = Gone()
+        with self.assertRaises(po.Stop):
+            po.fetch(URL, 1000)
+        self.assertEqual(len(calls), 1)
+
     def test_saved_page_opens_offline_at_phone_and_pc_widths(self):
         try:
             from playwright.sync_api import sync_playwright  # noqa: F401

@@ -53,26 +53,28 @@ def host_of(url):
 
 
 def fetch(url, limit):
-    """https のURLを取得する。(中身, Content-Type)。Python で取れないとき（証明書・プロキシの都合）は curl を使う。URLは表示しない。"""
+    """https のURLを取得する。(中身, Content-Type)。Python で取れないとき（証明書・プロキシの都合、機械的なアクセスとして断られた）は curl を使う。URLは表示しない。"""
     if urllib.parse.urlsplit(url).scheme != "https":
         raise Stop("https 以外のURLは取得しません")
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8", "Accept-Language": "ja,en;q=0.8"})
         with OPENER.open(req, timeout=30) as res:
             data = res.read(limit + 1)
             kind = res.headers.get("Content-Type", "")
-    except urllib.error.HTTPError as e:
-        raise Stop(f"HTTP {e.code}")
-    except Exception as first:                      # 証明書やプロキシの設定が Python に効いていない環境がある
+    except Exception as first:
+        # Python だけ断られる環境がある（証明書やプロキシの設定が効かない、403 で断られる）。同じURLを curl で取り直す
+        why = f"HTTP {first.code}" if isinstance(first, urllib.error.HTTPError) else f"取得できません（{type(first).__name__}）"
+        if isinstance(first, urllib.error.HTTPError) and first.code in (404, 410):
+            raise Stop(why)
         curl = shutil.which("curl")
         if not curl:
-            raise Stop(f"取得できません（{type(first).__name__}）")
+            raise Stop(why)
         done = subprocess.run([curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", "40", "--max-filesize", str(limit),
-                               "-A", UA, "-o", "-", "-w", "\n%{http_code} %{content_type}", "--", url], capture_output=True)
+                               "-A", UA, "-H", "Accept-Language: ja,en;q=0.8", "-o", "-", "-w", "\n%{http_code} %{content_type}", "--", url], capture_output=True)
         body, _, tail = done.stdout.rpartition(b"\n")
         code, _, kind = tail.decode("utf-8", "replace").partition(" ")
         if done.returncode != 0 or not code.isdigit():
-            raise Stop(f"取得できません（curl の終了コード {done.returncode}）")
+            raise Stop(f"{why}。curl でも取得できません（終了コード {done.returncode}）")
         if code != "200":
             raise Stop(f"HTTP {code}")
         data = body
