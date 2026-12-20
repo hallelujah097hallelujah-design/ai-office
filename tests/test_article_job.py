@@ -2129,6 +2129,46 @@ class SupervisorRoundsTests(unittest.TestCase):
         self.assertIsNone(aj.round_return(job, "research"))        # 回を数え直す：やり直した成果物は、最初から確かめる
         self.assertIsNotNone(aj.round_return(dict(job, events=[e for e in job["events"] if e["kind"] != "self_return"]), "research"))
 
+    def test_the_worker_is_told_before_submitting_which_checks_were_returned_most_often(self):
+        # 差し戻しを減らすには、1回目で通る率を上げる。このオフィスの記録で×が多かった確認を、担当の提出前チェックとして出す
+        j = Job(self, supervise="on")
+        j.through("write")
+        self.assertNotIn("提出の前に、自分で確かめること", run(["next", "--job", str(j.dir)])[1])   # 記録がなければ出さない
+        j.do_write()
+        self.waiting(j)
+        rev = j.review("write")
+        for q in rev["questions"]:
+            if q["id"] in ("official", "dead_end"):
+                q.update(answer=False, note="公式の締め切りを計算し直している")
+        rev.update(verdict="return", return_reasons=["公式の締め切りを、記事の側で計算し直している"])
+        j.put("reviews/write.json", rev)
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 1)
+        self.assertNotIn("提出の前に、自分で確かめること", run(["next", "--job", str(j.dir)])[1])   # 1回だけでは、傾向とは言えない
+        job = j.job
+        job["returns"].append(dict(job["returns"][0]))                                           # 同じ確認で、もう1回差し戻された記録
+        j.put("job.json", job)
+        rev2 = json.loads((j.dir / "reviews/write-returned-1.json").read_text(encoding="utf-8"))
+        next(q for q in rev2["questions"] if q["id"] == "dead_end")["answer"] = True
+        j.put("reviews/write-returned-2.json", rev2)
+        out = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn("提出の前に、自分で確かめること（このオフィスで、上司の差し戻しが多かった順。直近14日の記録から）", out)
+        self.assertIn("  1. 公式の日付・締め切り・金額・条件は、公式ページ（事実表）の文面どおりに書く。自分で計算し直した日付や、言い換えた条件を書かない（差し戻し2回）", out)
+        self.assertNotIn("「公式で確認」「確認できませんでした」で終わらせない。分からない点は", out.split("提出の前に、自分で確かめること")[1])   # 1回だけの確認は出さない
+        # どの質問・照合にも、担当向けの言い方がある
+        for stage in ("write", "finish", "images"):
+            for q in aj.review_plan(Job(self, supervise="on").job, j.dir, stage, {})[1]:
+                if q["id"] not in ("mistake", "carried"):
+                    self.assertIn(q["id"], aj.WORKER_HINTS, q["id"])
+
+    def test_inspection_brief_offers_a_way_to_check_the_display_when_the_browser_cannot_reach_the_internet(self):
+        j = Job(self)
+        j.through("inspect")
+        out = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn(f"python3 {ROOT / 'scripts' / 'preview_offline.py'} --url '<そのURL>' --out {j.dir}/preview", out)
+        self.assertIn("ERR_EMPTY_RESPONSE", out)
+        self.assertNotIn("{d}", out)
+        self.assertTrue((ROOT / "scripts" / "preview_offline.py").is_file())
+
     def test_image_checks_stay_as_returns_because_no_later_stage_can_fix_an_image(self):
         j = Job(self, supervise="on")
         plan = aj.review_plan(j.job, j.dir, "images", {})[1]
