@@ -141,15 +141,11 @@ class PreviewOfflineTests(unittest.TestCase):
         with self.assertRaises(po.Stop):
             po.fetch("file:///etc/passwd", 1000)
 
-    def test_when_python_is_refused_the_same_link_is_fetched_with_curl(self):
-        # 作業環境によっては、Python の取得だけが 403（機械的なアクセスとして拒否）や証明書エラーになる。curl で取り直す
+    def test_fetching_names_the_tool_honestly_and_stops_when_refused(self):
+        # 取得は curl（なければ Python）。ブラウザに見せかけない。断られたら、名乗りを変えて取り直さない
         po.fetch = self.real
         import urllib.error
-        calls = []
-
-        class Refuse:
-            def open(self, req, timeout=0):
-                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        calls, opened = [], []
 
         def fake_run(cmd, capture_output=True):
             calls.append(cmd)
@@ -157,21 +153,40 @@ class PreviewOfflineTests(unittest.TestCase):
                 returncode = 0
                 stdout = b"<html>ok</html>\n200 text/html; charset=utf-8"
             return Done()
-        real_opener, real_run, real_which = po.OPENER, po.subprocess.run, po.shutil.which
-        po.OPENER, po.subprocess.run, po.shutil.which = Refuse(), fake_run, lambda name: "/usr/bin/curl"
-        self.addCleanup(lambda: (setattr(po, "OPENER", real_opener), setattr(po.subprocess, "run", real_run), setattr(po.shutil, "which", real_which)))
-        data, kind = po.fetch(URL, 1000)
-        self.assertEqual((data, kind), (b"<html>ok</html>", "text/html; charset=utf-8"))
-        self.assertEqual(calls[0][-1], URL)
-        self.assertIn("=https", calls[0])                      # curl でも https だけ
-        # 期限切れ（404）は、取り直さない
-        class Gone:
+
+        class Never:
             def open(self, req, timeout=0):
-                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
-        po.OPENER = Gone()
+                opened.append(req)
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        real_opener, real_run, real_which = po.OPENER, po.subprocess.run, po.shutil.which
+        po.OPENER, po.subprocess.run, po.shutil.which = Never(), fake_run, lambda name: "/usr/bin/curl"
+        self.addCleanup(lambda: (setattr(po, "OPENER", real_opener), setattr(po.subprocess, "run", real_run), setattr(po.shutil, "which", real_which)))
+        self.assertEqual(po.fetch(URL, 1000), (b"<html>ok</html>", "text/html; charset=utf-8"))
+        cmd = calls[0]
+        self.assertEqual(cmd[-1], URL)
+        self.assertIn("=https", cmd)                                   # https だけ
+        self.assertNotIn("-A", cmd)                                    # curl の名乗りを変えない
+        self.assertFalse(any("Mozilla" in str(x) for x in cmd))
+        self.assertNotIn("Mozilla", po.UA)
+        self.assertIn("ai-office-preview-offline", po.UA)
+        self.assertEqual(opened, [])
+        # 断られたら（403）、そこで止まる。Python で取り直さない
+        def refused(cmd, capture_output=True):
+            calls.append(cmd)
+            class Done:
+                returncode = 0
+                stdout = b"error code: 1010\n403 text/plain"
+            return Done()
+        po.subprocess.run = refused
+        with self.assertRaises(po.Stop) as stop:
+            po.fetch(URL, 1000)
+        self.assertEqual(str(stop.exception), "HTTP 403")
+        self.assertEqual(opened, [])
+        # curl がない環境では Python で取る。名乗りは道具の名前
+        po.shutil.which = lambda name: None
         with self.assertRaises(po.Stop):
             po.fetch(URL, 1000)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(opened[0].get_header("User-agent"), po.UA)
 
     def test_saved_page_opens_offline_at_phone_and_pc_widths(self):
         try:

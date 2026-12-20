@@ -2,7 +2,8 @@
 """表示確認のページを、HTML・CSS・画像ごと手元に保存する。保存した index.html は、通信なしでブラウザで開ける。
 
 作業環境のブラウザ（ヘッドレスのChromiumなど）が外へつながらず、表示確認のURLを開けないときに使う。
-取得は Python（だめなら curl）で行うので、ブラウザは保存したファイルを開くだけでよい。
+取得は curl（なければ Python）で行うので、ブラウザは保存したファイルを開くだけでよい。取得するときは道具の名前をそのまま名乗り、
+ブラウザに見せかけない。取得を断られたら（HTTP 403 など）、名乗りを変えて取り直さずに、そこで止まる。
 
   python3 scripts/preview_offline.py --url '<表示確認のURL>' --out <作業票>/preview
 
@@ -27,7 +28,7 @@ import urllib.parse
 import urllib.request
 
 MAX_HTML, MAX_ASSET, MAX_TOTAL, MAX_ASSETS = 3 * 1024 * 1024, 8 * 1024 * 1024, 60 * 1024 * 1024, 120
-UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+UA = "ai-office-preview-offline/1.0 (+https://github.com/hallelujah097hallelujah-design/ai-office)"   # 道具の名前を名乗る。ブラウザに見せかけない
 IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/svg+xml": ".svg", "image/avif": ".avif", "image/x-icon": ".ico"}
 
 
@@ -53,31 +54,37 @@ def host_of(url):
 
 
 def fetch(url, limit):
-    """https のURLを取得する。(中身, Content-Type)。Python で取れないとき（証明書・プロキシの都合、機械的なアクセスとして断られた）は curl を使う。URLは表示しない。"""
+    """https のURLを取得する。(中身, Content-Type)。URLは表示しない。
+
+    取得は curl（なければ Python）で行い、道具の名前をそのまま名乗る。ブラウザに見せかけない。断られたとき（HTTP 403 など）は、
+    名乗りを変えて取り直さず、そこで止める。
+    """
     if urllib.parse.urlsplit(url).scheme != "https":
         raise Stop("https 以外のURLは取得しません")
+    curl = shutil.which("curl")
+    if curl:
+        done = subprocess.run([curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", "40", "--max-filesize", str(limit),
+                               "-o", "-", "-w", "\n%{http_code} %{content_type}", "--", url], capture_output=True)
+        body, _, tail = done.stdout.rpartition(b"\n")
+        code, _, kind = tail.decode("utf-8", "replace").partition(" ")
+        if done.returncode == 63:
+            raise Stop("大きすぎます")
+        if done.returncode == 0 and code.isdigit():
+            if code != "200":
+                raise Stop(f"HTTP {code}")
+            if len(body) > limit:
+                raise Stop("大きすぎます")
+            return body, kind
+        # curl 自体が動かなかったとき（つながらない・証明書の設定がない）だけ、Python で試す
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8", "Accept-Language": "ja,en;q=0.8"})
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
         with OPENER.open(req, timeout=30) as res:
             data = res.read(limit + 1)
             kind = res.headers.get("Content-Type", "")
-    except Exception as first:
-        # Python だけ断られる環境がある（証明書やプロキシの設定が効かない、403 で断られる）。同じURLを curl で取り直す
-        why = f"HTTP {first.code}" if isinstance(first, urllib.error.HTTPError) else f"取得できません（{type(first).__name__}）"
-        if isinstance(first, urllib.error.HTTPError) and first.code in (404, 410):
-            raise Stop(why)
-        curl = shutil.which("curl")
-        if not curl:
-            raise Stop(why)
-        done = subprocess.run([curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", "40", "--max-filesize", str(limit),
-                               "-A", UA, "-H", "Accept-Language: ja,en;q=0.8", "-o", "-", "-w", "\n%{http_code} %{content_type}", "--", url], capture_output=True)
-        body, _, tail = done.stdout.rpartition(b"\n")
-        code, _, kind = tail.decode("utf-8", "replace").partition(" ")
-        if done.returncode != 0 or not code.isdigit():
-            raise Stop(f"{why}。curl でも取得できません（終了コード {done.returncode}）")
-        if code != "200":
-            raise Stop(f"HTTP {code}")
-        data = body
+    except urllib.error.HTTPError as e:
+        raise Stop(f"HTTP {e.code}")
+    except Exception as e:
+        raise Stop(f"取得できません（{type(e).__name__}）")
     if len(data) > limit:
         raise Stop("大きすぎます")
     return data, kind
