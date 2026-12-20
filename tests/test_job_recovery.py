@@ -105,6 +105,45 @@ class JobRecoveryTests(unittest.TestCase):
             self.invoke("next", *self.arg, "--run-id", "w")
         self.assertEqual(self.job(), before)
 
+    def test_a_worker_that_could_not_save_anything_is_replaced_without_waiting_for_the_time_limit(self):
+        # 担当の実行環境が読み取り専用で、何も保存できずに終わることがある。時間の目安（15〜60分）を待つと、その間その記事が止まる
+        self.invoke("next", *self.arg, "--run-id", "readonly-1")
+        job = self.job()
+        job["events"][-1]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+        aj.write_json(self.d / "job.json", job)
+        old = (datetime.now(timezone.utc) - timedelta(minutes=3)).timestamp()
+        for f in self.d.rglob("*"):                                      # 受け取りのときに置かれたひな形（3分前のもの）
+            if f.is_file() and f.name != "job.json":
+                os.utime(f, (old, old))
+        args = ["next", *self.arg, "--run-id", "writer-2", "--takeover-from", "readonly-1"]
+        with self.assertRaises(SystemExit) as stop:                      # 理由なしでは、これまでどおり時間を待つ
+            self.invoke(*args)
+        self.assertIn("--prev-ended <終了した理由> を足すと、時間を待たずに引き継げます", str(stop.exception))
+        with self.assertRaises(SystemExit) as stop:                      # 理由は具体的に
+            self.invoke(*args, "--prev-ended", "だめ")
+        self.assertIn("前の実行が終了した理由を具体的に", str(stop.exception))
+        with self.assertRaises(SystemExit):                              # 引き継ぐ相手のIDが違う
+            self.invoke("next", *self.arg, "--run-id", "writer-2", "--takeover-from", "someone", "--prev-ended", "担当の実行環境が読み取り専用で、保存できずに終了した")
+        self.invoke(*args, "--prev-ended", "担当の実行環境が読み取り専用で、保存できずに終了した")
+        job = self.job()
+        self.assertEqual(aj.current_take(job)["run_id"], "writer-2")
+        take = job["events"][-1]
+        self.assertEqual((take["replaces"], take["prev_ended"]), ("readonly-1", "担当の実行環境が読み取り専用で、保存できずに終了した"))
+        with self.assertRaises(SystemExit):                              # 古い担当は、もう提出できない
+            self.invoke("submit", *self.arg, "--run-id", "readonly-1")
+
+    def test_early_takeover_is_refused_when_the_previous_worker_already_saved_something(self):
+        self.invoke("next", *self.arg, "--run-id", "w")
+        job = self.job()
+        job["events"][-1]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(timespec="seconds")
+        aj.write_json(self.d / "job.json", job)
+        (self.d / "research.json").write_text("{}", encoding="utf-8")   # 受け取りのあとに保存がある＝途中まで進んでいる
+        with self.assertRaises(SystemExit) as stop:
+            self.invoke("next", *self.arg, "--run-id", "w2", "--takeover-from", "w", "--prev-ended", "担当の実行環境が読み取り専用で、保存できずに終了した")
+        self.assertIn("前の実行は、受け取ったあとに成果物を保存しています", str(stop.exception))
+        self.assertEqual(aj.current_take(self.job())["run_id"], "w")
+        self.assertIn("--prev-ended", aj.HANDOFF_NOTE)
+
     def test_owner_and_draft_only_hold_remain_protected(self):
         self.invoke("plan", "--jobs-dir", str(self.base), "--floor", "A", "--publish-mode", "auto")
         self.invoke("hold", *self.arg, "--kind", "owner", "--reason", "接続の再認証を本人に依頼")

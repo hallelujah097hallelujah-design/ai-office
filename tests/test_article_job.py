@@ -3897,6 +3897,30 @@ class ConnectionLimitTests(unittest.TestCase):
         starts = [line.split("：")[0].strip() for line in out.splitlines() if " start --jobs-dir " in line]
         self.assertCountEqual(starts, ["floor-1", "B"])     # 接続がなくても、新しい記事は止めない
 
+    def test_a_connection_proven_on_another_site_is_checked_and_registered_without_waiting_for_the_owner(self):
+        # 同じ中継が、ほかのサイトでは画像のアップロードに使えている。足りないのは接続ではなく、このサイトでの確かめと登録
+        j = Job(self)
+        base = j.tmp.name
+        run(["plan", "--jobs-dir", base, "--floor", "floor-1", "--daily", "2", "--add", "ケノン 口コミ"])
+        run(["plan", "--jobs-dir", base, "--floor", "B", "--site", "https://b.example.com", "--daily", "1", "--add", "B1"])
+        run(["plan", "--jobs-dir", base, "--floor", "C", "--site", "https://c.example.com", "--daily", "1", "--add", "C1"])
+        run(["connect", "--jobs-dir", base, "--floor", "floor-1", "--name", "自前の中継", "--kind", "relay", "--ops", "draft,update"])
+        run(["connect", "--jobs-dir", base, "--floor", "B", "--name", "自前の中継", "--kind", "relay", "--ops", "draft,media,update,publish", "--verified"])
+        run(["connect", "--jobs-dir", base, "--floor", "C", "--name", "別の中継（本文だけ）", "--kind", "relay", "--ops", "draft,update"])
+        out = run(["today", "--jobs-dir", base])[1]
+        self.assertIn("いま確かめて登録する接続（本人を待たない。", out)
+        self.assertIn("・floor-1：接続「自前の中継」は、B では画像のアップロードに使えています。このサイトでも同じ接続で、画像1枚のアップロードと読み戻し・下書き保存を1回試し", out)
+        self.assertIn("connect --jobs-dir " + base + " --floor floor-1 --name '自前の中継' --ops draft,media,update,publish --verified で登録する", out)
+        # 同じ接続がほかで使えていないサイトは、これまでどおり本人に頼む
+        self.assertIn("入稿で待つ原因：C には、画像をアップロードできる接続がありません", out)
+        self.assertNotIn("入稿で待つ原因：floor-1", out)
+        # 確かめていない接続（--verified なし）は、根拠にしない
+        run(["connect", "--jobs-dir", base, "--floor", "B", "--name", "自前の中継", "--remove"])
+        run(["connect", "--jobs-dir", base, "--floor", "B", "--name", "自前の中継", "--kind", "relay", "--ops", "draft,media,update,publish"])
+        out = run(["today", "--jobs-dir", base])[1]
+        self.assertNotIn("いま確かめて登録する接続", out)
+        self.assertIn("入稿で待つ原因：floor-1、C には", out)
+
     def test_a_redo_is_published_through_a_connection_that_can_update_live_posts(self):
         j = Job(self)
         base = j.tmp.name

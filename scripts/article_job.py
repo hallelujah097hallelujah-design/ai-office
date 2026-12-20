@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20g"
+BUILD = "2026-12-20h"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -1041,8 +1041,20 @@ def current_take(job, role=""):
     return None
 
 
-def check_take(job, run, role, previous):
-    """旧担当の終了確認後に限り、そのIDを明示して引き継ぐ。時間経過だけでは奪わない。"""
+def saved_since(d, at):
+    """受け取りのあとに、成果物が保存されたか（job.json は数えない）。確かめられないときは、保存されたものとして扱う。"""
+    try:
+        took = datetime.fromisoformat(at).timestamp()
+        # 受け取りと同時に作業票が置くひな形は数えない（受け取りから90秒より後の保存だけを見る）
+        return any(x.stat().st_mtime > took + 90 for x in Path(d).rglob("*") if x.is_file() and x.name != "job.json")
+    except (TypeError, ValueError, OSError):
+        return True
+
+
+def check_take(job, run, role, previous, early=False):
+    """旧担当の終了確認後に限り、そのIDを明示して引き継ぐ。時間経過だけでは奪わない。
+
+    early：前の実行が、保存できない環境などで何も保存せずに終了したと確かめたとき。時間の目安を待たずに引き継ぐ。"""
     active = current_take(job, role)
     if active and run == active["run_id"]:
         return False
@@ -1052,8 +1064,9 @@ def check_take(job, run, role, previous):
         sys.exit("引き継ぎの対象が変わりました。正本で現在の担当を確認してください")
     if active:
         limit = TIME_LIMIT[{"shots": "shots", "supervisor": "review"}.get(role, job["stage"])]
-        if not previous or minutes_since(active["at"]) < limit:
-            sys.exit(f"受け取り済みです（実行 {active['run_id']}）。重ねて作業しません。{limit}分を超え、前の実行が終了し、未反映の外部処理がないと確認した場合のみ --takeover-from <前の実行ID> を付けます")
+        if not previous or (minutes_since(active["at"]) < limit and not early):
+            sys.exit(f"受け取り済みです（実行 {active['run_id']}）。重ねて作業しません。{limit}分を超え、前の実行が終了し、未反映の外部処理がないと確認した場合のみ --takeover-from <前の実行ID> を付けます。"
+                     "前の実行が、保存できない環境（読み取り専用など）で何も保存せずに終了したと確かめたときは、--prev-ended <終了した理由> を足すと、時間を待たずに引き継げます（下書き・公開の工程は除く）")
     return True
 
 
@@ -4245,7 +4258,9 @@ def research_line(job):
 
 HANDOFF_NOTE = ("\n受け渡しの決まり：担当に渡したら、担当自身が next を --run-id つきで実行する（＝受け取った）。保存ファイルが動けば「作業中」、submit で提出になる。"
                 "\n渡したつもりで届いていないときも、受け取り済みは再配布しない。時間の目安を超え、保存も止まった仕事は、上の一覧に［引き継ぎ］として --takeover-from つきのコマンドが出る。"
-                "それを新しい担当に実行させる（確かめ直しを待って止めない）。［引き継ぎ］が出ていない仕事を、自分の判断で奪わない。")
+                "それを新しい担当に実行させる（確かめ直しを待って止めない）。［引き継ぎ］が出ていない仕事を、自分の判断で奪わない。"
+                "\n担当の実行環境が読み取り専用などで、何も保存できずに終了したと分かったときは、時間を待たない：保存できる新しい担当に、"
+                "next --run-id <新しい担当ID> --takeover-from <前の実行ID> --prev-ended <終了した理由> を実行させる（受け取りのあとに保存がない仕事だけ。下書き・公開の工程は除く）。")
 
 
 def task_of(job, d, me):
@@ -4460,8 +4475,19 @@ def cmd_next(a):
         previous = getattr(a, "takeover_from", "").strip()
         if role and (previous or (current_take(job) or {}).get("run_id") == run):
             sys.exit("制作担当と別の実行で確認してください。確認担当の交代は submit --worker-id <制作担当ID> --takeover-from <旧確認担当ID> を使います")
-        if check_take(job, run, role, previous):
-            log(job, "take", job["stage"], run_id=run, role=role, replaces=previous, model=text_of(getattr(a, "model", ""))[:60])
+        ended, early = text_of(getattr(a, "prev_ended", "")).strip(), False
+        if previous and ended:
+            # 担当の実行環境が読み取り専用などで、何も保存できずに終わったとき。時間の目安（工程ごとに15〜60分）を待つと、その間その記事が止まる
+            if job["stage"] in ("draft", "publish"):
+                sys.exit("下書き・公開の工程は、外への操作が残っているかもしれないので、時間の目安を待ってから引き継ぎます")
+            if len(ended) < 8:
+                sys.exit("--prev-ended には、前の実行が終了した理由を具体的に書いてください（例：担当の実行環境が読み取り専用で、保存できずに終了した）")
+            took = current_take(job, role)
+            if took and took.get("run_id") == previous and saved_since(d, took.get("at")):
+                sys.exit("前の実行は、受け取ったあとに成果物を保存しています。途中まで進んでいるので、時間の目安を待つか、［引き継ぎ］が出てから引き継いでください")
+            early = True
+        if check_take(job, run, role, previous, early):
+            log(job, "take", job["stage"], run_id=run, role=role, replaces=previous, model=text_of(getattr(a, "model", ""))[:60], **({"prev_ended": ended[:200]} if early else {}))
             job["updated_at"] = now()
             write_json(d / "job.json", job)
         note = f"\n受け取りを記録しました（実行 {run}）。着手は、このフォルダの保存ファイルが動いた時刻から自動で読み取ります。"
@@ -5503,6 +5529,23 @@ def cmd_today(a):
             print(f"\n注意：{c['floor']} は接続の一覧が未登録です。どの接続で下書き保存・画像・公開をするかを、connect で登録します（rules/access-keys.md の6節）。")
         elif not any("media" in x.get("operations", []) for x in mine):
             nomedia.append(c["floor"])
+    # 同じ名前の接続が、ほかのサイトでは画像のアップロードに使えている：足りないのは接続ではなく、このサイトでの確かめと登録。本人を待たずに、いま確かめる
+    proven = {}
+    for floor, rows_ in conns.items():
+        for x in rows_ if isinstance(rows_, list) else []:
+            if isinstance(x, dict) and "media" in x.get("operations", []) and x.get("verified_at"):
+                proven.setdefault(text_of(x.get("name")), (floor, x))
+    todo = []
+    for floor in list(nomedia):
+        same = next(((x, proven[text_of(x.get("name"))]) for x in conns.get(floor) or [] if isinstance(x, dict) and text_of(x.get("name")) in proven), None)
+        if same:
+            mine, (other, full) = same
+            nomedia.remove(floor)
+            todo.append(f"  ・{floor}：接続「{mine['name']}」は、{other} では画像のアップロードに使えています。このサイトでも同じ接続で、画像1枚のアップロードと読み戻し・下書き保存を1回試し、"
+                        f"できたら {me} connect --jobs-dir {base} --floor {shlex.quote(floor)} --name {shlex.quote(text_of(mine['name']))} --ops {','.join(full.get('operations', []))} --verified で登録する")
+    if todo:
+        print("\nいま確かめて登録する接続（本人を待たない。ほかのサイトで使えている同じ接続を、このサイトでも確かめるだけ。試した画像は、使わなければメディアライブラリに残してよい）\n" + "\n".join(todo)
+              + "\n  公開の関所の確かめ（--gate-blocked／--no-gate）は、これまでどおりサイトごとに行う。")
     if nomedia:
         print(f"\n入稿で待つ原因：{'、'.join(nomedia)} には、画像をアップロードできる接続がありません（登録済みの接続は、本文の保存・書き換えだけ）。"
               f"調査・執筆・画像までは止めずに進め、入稿の手前で待たせる（制作枠には数えない。サイトごとに{OUTSIDE_MAX}本まで）。"
@@ -5624,6 +5667,7 @@ def main(argv=None):
         s.add_argument("--job", required=True)
         if name == "next":
             s.add_argument("--takeover-from", default="", help="時間超過後、停止と外部処理を確認した前の実行ID")
+            s.add_argument("--prev-ended", default="", help="前の実行が、何も保存できずに終了した理由（読み取り専用の環境だった、など）。--takeover-from と一緒に付けると、時間の目安を待たずに引き継ぐ")
             s.add_argument("--run-id", default="", help="この工程を受け取る担当の実行ID。付けると「受け取った」と記録される")
             s.add_argument("--model", default="", help="この担当が動いているモデルと推論レベル（例：GPT-6.3 Astra・Extra High）。受け取りと一緒に記録される")
         if name == "resume":
