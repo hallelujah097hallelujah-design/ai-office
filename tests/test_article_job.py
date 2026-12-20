@@ -3412,6 +3412,7 @@ class ImageMethodTests(unittest.TestCase):
         self.assertIn("made が pasted の画像は、paste_reason のとおり、生成でロゴ・画面が崩れたための例外か", ask)
         self.assertIn("元の画面と違う内容に変わっていないか", ask)
         self.assertIn("形や文字が崩れたロゴ", next(q["q"] for q in rev["questions"] if q["id"] == "logo"))
+        self.assertIn("つづり・色・形が同じに見えれば合格（AIが描き直すので、ピクセル単位の一致は求めない）", next(q["q"] for q in rev["questions"] if q["id"] == "logo"))
         k = Job(self)
         k.through("images")
         self.assertIn("できた画像のロゴを公式のロゴと見比べる", run(["next", "--job", str(k.dir)])[1])
@@ -3771,6 +3772,42 @@ class PoolTests(unittest.TestCase):
                          ("images/shot-01.png", "https://example.com/official", ["images/shot-01.png"]))
         self.assertIn("［枠なし］画像の係＝運営Dot本体が、新規チャットで生成する", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
 
+    def test_a_camera_without_a_browser_hands_in_the_official_pictures_it_saved(self):
+        """ブラウザを起動できない実行環境でも、curl で保存した公式の画像の原本を、撮ったものとして提出できる（0枚で終わらせない）。"""
+        j = Job(self)
+        j.through("write")
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1"])
+        self.assertEqual(code, 0)
+        for word in ("ブラウザを起動できない・ページを開けないとき（実行ファイルがない、ERR_EMPTY_RESPONSE、タイムアウト）", "画面のスクリーンショットでなくてよい",
+                     "保存できた原本があるのに、0枚で終わらせない", "保存した原本は、.jpg・.webp のままでよい"):
+            self.assertIn(word, out)
+        import os, struct
+        original = b"\xff\xd8\xff\xc0\x00\x11\x08" + struct.pack(">HH", 450, 800) + os.urandom(20000)   # 公式ページから保存した商品写真（JPEG）
+        j.put("images/shot-01.jpg", original)
+        j.put("shots.json", {"is_template": False, "shots": [{"file": "images/shot-01.jpg", "source_url": "https://example.com/official", "shows": "公式ページに載っている商品の写真（原本を保存）"}]})
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--submit"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["sides"]["shots"]["files"], ["images/shot-01.jpg"])
+
+    def test_a_camera_left_for_hours_is_replaced_without_naming_it(self):
+        j = Job(self)
+        j.through("write")
+        run(["shots", "--job", str(j.dir), "--run-id", "cam-1"])
+        job = j.job
+        long_ago = (datetime.now(timezone.utc) - timedelta(minutes=aj.AUTO_TAKEOVER + 30)).isoformat()
+        for event in job["events"]:
+            if event.get("kind") == "side_take":
+                event["at"] = long_ago
+        aj.write_json(j.dir / "job.json", job)
+        with self.assertRaises(SystemExit):     # ひな形を置いたばかり＝保存が動いている。まだ引き継がない
+            run(["shots", "--job", str(j.dir), "--run-id", "cam-2"])
+        import os
+        quiet = (datetime.now() - timedelta(minutes=aj.QUIET_MINUTES + 5)).timestamp()
+        os.utime(j.dir / "shots.json", (quiet, quiet))
+        code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-2"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(aj.current_take(j.job, "shots")["run_id"], "cam-2")
+
     def test_screens_that_cannot_be_taken_are_recorded_and_the_work_goes_on(self):
         j = Job(self)
         j.through("write")
@@ -3990,7 +4027,9 @@ class OwnerFeedbackTests(unittest.TestCase):
         j = Job(self, supervise="on")
         j.through("images")
         brief = run(["next", "--job", str(j.dir)])[1]
-        for word in ("【オーナー最優先ルール】", "文字とアイコンだけの画像は作らない", "作り直しは1回まで。2回目も違えば、文字だけの画像にせず、次の順で切り替える（保留にしない）",
+        for word in ("【オーナー最優先ルール】", "文字とアイコンだけの画像は作らない", "つづり・色・形が同じに見えれば合格（AIが描き直すので、ピクセル単位では一致しない。一致は求めない）",
+                     "崩れの作り直しは1回まで。まだ崩れるとき（作り直さずに、すぐでもよい）は、文字だけの画像にせず、次のどちらかに切り替えて提出する",
+                     "「切り替えの候補」のまま止めない・保留にしない", "上司・検品の差し戻し（文字が小さい・構図・内容の誤り）を直すための作り直しは、別に行う",
                      "made を pasted、paste_reason に崩れた内容", "plain（公式の素材を外した形）は使えない",
                      "キャラクター・実在の人物が写った公式の画像も、加工せず、そのまま載せてよい", "people を true と書き、画像生成の素材には渡さない",
                      "プレスリリース（PR TIMESなど）／公式アプリのストアページ"):
@@ -4025,7 +4064,7 @@ class OwnerFeedbackTests(unittest.TestCase):
         self.assertIn("公式の絵2枚を、本文にそのまま掲載", " ".join(aj.check_images(j.job, j.dir)[1]))
         rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
         logo = next(q["q"] for q in rev["questions"] if q["id"] == "logo")
-        self.assertIn("作り直しは1枚につき1回まで。2回目も崩れるなら、その見出しを公式の画像そのまま（made を official）にするか、本物のロゴを貼り付けさせる", logo)
+        self.assertIn("崩れの作り直しは1枚につき1回まで。まだ崩れるなら、その見出しを公式の画像そのまま（made を official）にするか、本物のロゴを貼り付けさせる", logo)
         self.assertIn("キャラクターや実在の人物を、AIが描いた画像は差し戻す（公式の画像を、そのまま載せるのはよい）", next(q["q"] for q in rev["questions"] if q["id"] == "one_shot"))
         self.assertEqual(run(["hold", "--job", str(j.dir), "--reason", "画像生成の道具がエラーで、ファイルを保存できない。別の方法も試した"])[0], 0)
         # 3.6.0までに画像の工程で保留にしてあった分は、today が「いま再開する」と出す

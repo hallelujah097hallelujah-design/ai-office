@@ -240,6 +240,31 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("前の設定の文（「公式素材なし」「独自図解のみ」「no_official」など）が残っていても、いまの設定で作る", buf.getvalue())
         self.assertIn("上司の合格の取り直しも、本人への確認も要らない", buf.getvalue())
 
+    def test_a_take_left_for_hours_passes_to_the_next_worker_without_naming_the_old_one(self):
+        self.site("A")
+        stuck = self.job("A", "stuck", "write", events=[dict(kind="take", stage="write", at=self.ago(aj.AUTO_TAKEOVER + 30), run_id="gone-1")])
+        out = self.invoke("today")
+        self.assertIn("前の担当が動いているかは、確かめなくてよい", out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(aj.main(["next", "--job", str(stuck), "--run-id", "fresh-1"]), 0)   # --takeover-from なし
+        job = aj.load_job(stuck)
+        self.assertEqual(aj.current_take(job)["run_id"], "fresh-1")
+        self.assertEqual(job["events"][-1].get("replaces"), "gone-1")
+
+    def test_a_take_is_not_passed_on_while_it_is_recent_or_still_saving(self):
+        self.site("A")
+        recent = self.job("A", "recent", "write", events=[dict(kind="take", stage="write", at=self.ago(aj.TIME_LIMIT["write"] + 10), run_id="slow-1")])
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stdout(io.StringIO()):
+            aj.main(["next", "--job", str(recent), "--run-id", "fresh-1"])
+        self.assertIn("受け取り済みです（実行 slow-1）", str(stop.exception))
+        self.assertIn(f"受け取りから{aj.AUTO_TAKEOVER}分を超え、保存も止まっていれば、付けなくても引き継がれます", str(stop.exception))
+        alive = self.job("A", "alive", "write", events=[dict(kind="take", stage="write", at=self.ago(aj.AUTO_TAKEOVER + 30), run_id="busy-1")])
+        (alive / "article.html").write_text("<p>書いている途中</p>", encoding="utf-8")       # 保存が動いたばかり＝まだ動いている
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stdout(io.StringIO()):
+            aj.main(["next", "--job", str(alive), "--run-id", "fresh-2"])
+        self.assertIn("受け取り済みです（実行 busy-1）", str(stop.exception))
+
     def test_a_camera_take_that_went_quiet_is_handed_to_a_new_camera(self):
         self.site("A")
         long_ago = (datetime.now(timezone.utc) - timedelta(minutes=aj.TIME_LIMIT["shots"] + 40)).isoformat()

@@ -68,7 +68,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-21b"
+BUILD = "2026-12-21c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -108,6 +108,7 @@ OWNER_FIRST = """【オーナー最優先ルール】ほかの決まり・原本
      写真・キービジュアル・商品写真・アプリ画面）②本物のロゴ・画面・商品写真を素材に渡して作る図解 ③写真風の場面＋大きな見出し（アイキャッチ向け。年月は入れない）
   2. キャラクター・実在の人物が写った公式の画像は、加工せず、そのまま載せてよい（AIに描かせない・画像生成の素材に渡さない）。
   3. ロゴ・画面が生成で崩れたら、文字だけの画像に逃げない。①に回すか、本物のロゴ・画面を貼り付ける（貼り付けは、崩れたときだけの例外）。
+     ロゴの合否は、公式と並べた見た目で決める：つづり・色・形が同じに見えれば合格。ピクセル単位の一致は求めない（AIは描き直すので一致しない）。
   4. 本文にそのまま載せる公式の絵は2枚以上。文章の切り抜きは数えない（文章で伝わる内容は、本文に書く）。
   5. 記事は5,000〜8,000字が標準。H2とH3の両方を使う。本編のH2は、結論→理由→具体例→結論の順で、1つ300字以上。
      足すのは、同じ人が次に調べる疑問・状況別の答え・具体例。言い換えや一般論で水増ししない。
@@ -1072,7 +1073,8 @@ HOLD_KINDS = {"retry": "次の起動で見直す", "owner": "本人待ち"}
 # 決まりで答えが出ていること。本人に聞かずに進める
 SETTLED = re.compile(r"公式素材|素材の(?:指定|許可|判断|可否)|(?:図解|イラスト).{0,10}(?:許可|判断|可否|指定)|オリジナル(?:の)?図解|ロゴ.{0,10}(?:許可|指定|判断)|(?:縦|横)(?:長|画像).{0,14}(?:作り直|判断|許可)")
 SETTLED_IMAGE = re.compile(r"公式素材|公式(?:の)?(?:画像|撮影|写真)|真正素材|素材|ロゴ|パッケージ|商品写真|見本|候補|再生成|各\s*\d+\s*回|一致")
-IMAGE_NOTE = ("画像の工程は、素材が合わないことを理由に保留にしません。ロゴ・画面が公式と違う画像は、作り直しを1回までにし、それでも違えば、文字だけの画像にはせず、"
+IMAGE_NOTE = ("画像の工程は、素材が合わないことを理由に保留にしません。ロゴ・画面は、公式と並べて見た目で確かめます（つづり・色・形が同じに見えれば合格。ピクセル単位の一致は求めません）。"
+              "崩れた画像は、作り直し（1回まで）か、すぐの切り替えで進めます。文字だけの画像にはせず、"
               "その見出しを公式の画像そのまま（made を official）にするか、本物のロゴ・画面を貼り付けて（made を pasted と paste_reason）進めます。")
 SETTLED_NOTE = ("公式素材の使用は、本人が許可済みです（キャラクター・人物が写った公式の画像を、そのまま載せることも含む）。公式と同じに出せないロゴは、本人に聞かずに、"
                 "公式の画像をそのまま載せるか、本物のロゴを貼り付けて進めます。画像の寸法は、フロアの設定（標準はアイキャッチも本文も1200×630）どおりに作り直します。")
@@ -1134,7 +1136,8 @@ def check_take(job, run, role, previous, early=False):
     if active:
         limit = TIME_LIMIT[{"shots": "shots", "supervisor": "review"}.get(role, job["stage"])]
         if not previous or (minutes_since(active["at"]) < limit and not early):
-            sys.exit(f"受け取り済みです（実行 {active['run_id']}）。重ねて作業しません。{limit}分を超え、前の実行が終了し、未反映の外部処理がないと確認した場合のみ --takeover-from <前の実行ID> を付けます。"
+            sys.exit(f"受け取り済みです（実行 {active['run_id']}）。重ねて作業しません。{limit}分を超えて today に［引き継ぎ］が出たら、--takeover-from <前の実行ID> を付けて引き継ぎます"
+                     f"（受け取りから{AUTO_TAKEOVER}分を超え、保存も止まっていれば、付けなくても引き継がれます。前の実行が動いているかを確かめられなくても、待ち続けません）。"
                      "前の実行が、保存できない環境（読み取り専用など）で何も保存せずに終了したと確かめたときは、--prev-ended <終了した理由> を足すと、時間を待たずに引き継げます（下書き・公開の工程は除く）")
     return True
 
@@ -3770,8 +3773,9 @@ def review_plan(job, d, stage, basis):
                      {"id": "logo", "q": ("アイキャッチと本文のすべての画像に、正式名称が入っているか。このサイトは公式の商品写真・ロゴを使わない設定なので、写真・ロゴがないことは差し戻しの理由にしない。文字だけで、何の商品か分からない画像が1枚でもあれば差し戻す"
                                           if no_official else "アイキャッチと本文のすべての画像を開く。公式の絵（商品の写真・ロゴ・公式の画面・キービジュアル）と正式名称が入っているか。"
                                           "文字とアイコン（記号のイラスト）だけの画像が1枚でもあれば差し戻す（理由が書いてあっても通さない）。"
-                                          "ロゴは、素材として渡した公式のロゴと見比べる。形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば差し戻す。"
-                                          "作り直しは1枚につき1回まで。2回目も崩れるなら、その見出しを公式の画像そのまま（made を official）にするか、本物のロゴを貼り付けさせる（made を pasted。保留にしない）。"
+                                          "ロゴは、素材として渡した公式のロゴと見比べる。つづり・色・形が同じに見えれば合格（AIが描き直すので、ピクセル単位の一致は求めない）。"
+                                          "形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば差し戻す。"
+                                          "崩れの作り直しは1枚につき1回まで。まだ崩れるなら、その見出しを公式の画像そのまま（made を official）にするか、本物のロゴを貼り付けさせる（made を pasted。保留にしない）。"
                                           "material_shortfall で公式の素材なしの記事は、写真風の場面になっているか（図解とアイコンだけなら差し戻す）"), "answer": None, "note": ""}]
     # 選ばれた対象のほかに、上司が間違いを見つけたときの出口。これがないと、見つけた間違いを差し戻せない
     questions.append({"id": "mistake", "q": "上の確認のほかに、公開すると読者が困る間違い（事実・金額・期限・リンク先の誤り、公式との食い違い）を見つけていないか。"
@@ -4456,9 +4460,11 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・文字とアイコンだけの画像は作らない。アイキャッチと見出しの画像は、どれも、公式の素材（screenshots か materials に書いたファイル）を inputs に入れて作る。plain（公式の素材を外した形）は使えない。
   ・素材の扱いは、いまの作業票の設定と、この指示で決める。前の工程で作った image_requests.md に、前の設定の文（「公式素材なし」「独自図解のみ」「no_official」など）が残っていても、いまの設定で作る。
     image_requests.md のその行は、いまの設定に書き直してよい（どの見出しに何の画像かの計画は生かす。合格済みの装飾は、submit のときに機械が数え直すので、上司の合格の取り直しも、本人への確認も要らない）。
-  ・ロゴ・商品・画面の文字が、できた画像で公式と違っていたら、作り直しは1回まで。2回目も違えば、文字だけの画像にせず、次の順で切り替える（保留にしない）：
+  ・ロゴ・商品・画面の文字は、できた画像を公式の素材と並べて、見た目で確かめる：つづり・色・形が同じに見えれば合格（AIが描き直すので、ピクセル単位では一致しない。一致は求めない）。
+    別の字に見える・線が欠けている・色や形が別物なら「崩れ」。崩れの作り直しは1回まで。まだ崩れるとき（作り直さずに、すぐでもよい）は、文字だけの画像にせず、次のどちらかに切り替えて提出する：
     ①その見出しを型1（公式の画像そのまま）にする ②本物のロゴ・画面を、作った画像に貼り付ける（made を pasted、paste_reason に崩れた内容、inputs に貼ったファイル。貼る素材は変形・色変えしない）。
-    貼り付けは、生成で崩れたときだけの例外。最初から貼り合わせで作らない。
+    「切り替えの候補」のまま止めない・保留にしない。貼り付けは、生成で崩れたときだけの例外。最初から貼り合わせで作らない。
+    この1回は、崩れの作り直しの数え方。上司・検品の差し戻し（文字が小さい・構図・内容の誤り）を直すための作り直しは、別に行う。
   ・公式のページを開けない・保存できないときは、あきらめる前に次を試す：プレスリリース（PR TIMESなど）／公式アプリのストアページ／会社が公式のSNSに載せた画像／
     サイトの接続（中継）に、画像のURLから直接取り込ませる（取り込んだ画像は file を空にし、relay に media_id・width・height を書く）。
     それでも公式の素材が1つも手に入らないときだけ、material_shortfall に理由と、試した方法を3つ以上書けば進める（その記事の画像は、型3の写真風で作る。図解とアイコンだけにしない）。
@@ -4762,6 +4768,9 @@ def cmd_next(a):
             if took and took.get("run_id") == previous and saved_since(d, took.get("at")):
                 sys.exit("前の実行は、受け取ったあとに成果物を保存しています。途中まで進んでいるので、時間の目安を待つか、［引き継ぎ］が出てから引き継いでください")
             early = True
+        gone = current_take(job) if not role and not previous else None
+        if gone and gone.get("run_id") != run and minutes_since(gone.get("at")) >= AUTO_TAKEOVER and stalled_take(job, d, job["stage"], gone):
+            previous = text_of(gone.get("run_id"))   # 前の担当が動いているかは確かめられない。長く止まっていれば、動いていないと決めて引き継ぐ
         if check_take(job, run, role, previous, early):
             log(job, "take", job["stage"], run_id=run, role=role, replaces=previous, model=text_of(getattr(a, "model", ""))[:60], **({"prev_ended": ended[:200]} if early else {}))
             job["updated_at"] = now()
@@ -5220,6 +5229,9 @@ def cmd_shots(a):
         print("運営Dot本体へ「スクリーンショットを撮り終えた」とだけ返す。\n\n" + write_board(d.parent))
         return 0
     previous = getattr(a, "takeover_from", "").strip()
+    gone = current_take(job, "shots") if not previous and not a.submit else None
+    if gone and gone.get("run_id") != run and minutes_since(gone.get("at")) >= AUTO_TAKEOVER and stalled_take(job, d, "shots", gone):
+        previous = text_of(gone.get("run_id"))
     taking = check_take(job, run, "shots", previous)
     if not (d / "shots.json").exists():
         write_json(d / "shots.json", {"is_template": True, "shots": [{"file": "images/shot-01.png", "source_url": "", "shows": "何の画面で、読者に何を見せるか"}],
@@ -5250,10 +5262,13 @@ def cmd_shots(a):
   ・楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページは撮らない（そのサイト自体がテーマの記事は別）。
   ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
   ・ロボット確認（CAPTCHA）が出たページは、回避しない。撮れなかったページとして記録する。
+  ・ブラウザを起動できない・ページを開けないとき（実行ファイルがない、ERR_EMPTY_RESPONSE、タイムアウト）は、ページのHTMLを curl か Python で取得し、
+    ページにある公式の画像の原本（キービジュアル・商品写真・バナー・図・表の画像・ロゴ）を保存して、それを提出する（画面のスクリーンショットでなくてよい。
+    source_url には、その画像が載っているページのURL）。保存できた原本があるのに、0枚で終わらせない。
   ・1ページに10分以上かけない。2通りの方法で撮れないページは、shortfall の tried に試した方法を書いて、次のページへ進む（止まらない）。
 
 保存するもの
-  {d}/images/shot-01.png、shot-02.png …
+  {d}/images/shot-01.png、shot-02.png …（保存した原本は、.jpg・.webp のままでよい）
   {d}/shots.json（file・source_url＝撮ったページのURL・shows＝何の画面で、読者に何を見せるか。is_template を false に）
 
 終わったら
@@ -5584,6 +5599,7 @@ OUTSIDE_MAX = 5      # 接続や障害の解決を待つ記事を、サイトご
 QUIET_MINUTES = 20   # 受け取った仕事で、保存が止まっていると見なすまでの時間
 LANE_IDLE = 60       # 同じサイトで1件ずつ進める仕事（画像・WordPress）で、先頭の票がこの分数進まなければ、後ろの票も配る
 LANE_YIELD = 2       # 進まない票を飛ばして配る数の上限（同じサイトの同じ作業で）
+AUTO_TAKEOVER = 120  # 受け取りからこの分数を超え、保存も止まっている仕事は、前の担当を指定しなくても、次に受け取った実行が引き継ぐ
 
 
 def waits_outside(job, d, blocked, routes):
@@ -5682,7 +5698,7 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             if stale:
                 print(f"{lines[0]} --takeover-from {shlex.quote(text_of(busy.get('run_id')))}")
                 print(f"      ［引き継ぎ］前担当 {busy.get('run_id')} は、受け取りから{minutes_since(busy.get('at'))}分たち、保存も{QUIET_MINUTES}分以上止まっている。打ち切って、新しい担当に上のコマンドで引き継がせる"
-                      + ("（WordPressの操作は、先に接続先を照合する：投稿は全ステータスをスラッグとタイトルで検索、画像はメディア一覧をファイル名で検索。見つかればそのIDを使い、0件なら届いていないと決めて送り直す。照合が0件なのに「結果を確定できない」と止めない）。" if kind in ("draft", "publish") else "（保存済みのファイルは残っているので、続きから進める）。"))
+                      + ("（WordPressの操作は、先に接続先を照合する：投稿は全ステータスをスラッグとタイトルで検索、画像はメディア一覧をファイル名で検索。見つかればそのIDを使い、0件なら届いていないと決めて送り直す。照合が0件なのに「結果を確定できない」と止めない）。" if kind in ("draft", "publish") else "（保存済みのファイルは残っているので、続きから進める。前の担当が動いているかは、確かめなくてよい）。"))
             else:
                 print("\n".join(lines[:2]))
             assigned += 1
