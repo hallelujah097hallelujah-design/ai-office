@@ -175,6 +175,71 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(aj.current_take(aj.load_job(stuck))["run_id"], "fresh-1")
         self.assertIn("［受取済］再配布しない。前担当 fresh-1", self.invoke("today"))
 
+    def ago(self, minutes):
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+    def test_a_job_nobody_takes_does_not_hold_back_the_rest_of_its_site(self):
+        self.site("A")
+        self.job("A", "a-stuck", created_at=self.ago(aj.LANE_IDLE + 300))
+        for key in ("b", "c", "d"):
+            self.job("A", key)
+        out = self.invoke("today")
+        self.assertEqual(out.count(" next --job "), 2)                 # 進まない先頭と、その次の1本
+        self.assertEqual(out.count("［進んでいない］"), 1)
+        self.assertIn("hold（--kind retry＝次の起動で見直す。本人待ちにしない）", out)
+        self.assertEqual(out.count("［順番待ち］同じサイトの同じ作業は1件ずつ"), 2)
+        self.assertIn(f"先頭の票が{aj.LANE_IDLE}分進まなければ、次の票も配る", out)
+
+    def test_only_a_few_idle_jobs_are_passed_over_and_a_job_in_hand_still_keeps_the_site_serial(self):
+        self.site("A")
+        for key in ("a", "b", "c", "d", "e"):
+            self.job("A", key, created_at=self.ago(aj.LANE_IDLE + 60))
+        out = self.invoke("today")
+        self.assertEqual(out.count(" next --job "), aj.LANE_YIELD + 1)  # 飛ばすのは上限まで。その次の票が先頭になる
+        self.assertEqual(out.count("［進んでいない］"), aj.LANE_YIELD)
+        self.assertEqual(out.count("［順番待ち］同じサイトの同じ作業は1件ずつ"), 5 - aj.LANE_YIELD - 1)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            aj.main(["next", "--job", str(self.root / "b"), "--run-id", "painter-1"])
+        out = self.invoke("today")                                      # 1本が受け取られたら、同じサイトのほかの票は待つ
+        self.assertNotIn(" next --job ", out)
+        self.assertEqual(out.count("［順番待ち］同じサイトの同じ作業は1件ずつ"), 4)
+
+    def test_a_wordpress_job_left_in_dead_hands_does_not_stop_another_article_of_the_site(self):
+        self.site("A")
+        dead = [dict(kind="take", stage="draft", at=self.ago(aj.LANE_IDLE + 300), run_id="gone-1")]
+        self.job("A", "p", "draft", events=dead)
+        waiting = self.job("A", "q", "draft")
+        out = self.invoke("today")
+        self.assertIn("--takeover-from gone-1", out)
+        self.assertIn("0件なら届いていないと決めて送り直す", out)
+        self.assertEqual(out.count("［進んでいない］"), 1)
+        self.assertEqual(out.count(" next --job "), 2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(aj.main(["next", "--job", str(waiting), "--run-id", "wp-2"]), 0)
+        self.assertIn("0件なら届いていないと決めて、送り直す", buf.getvalue())
+        self.assertIn("照合をしないまま作成・更新・公開を再送しない", buf.getvalue())
+
+    def test_a_wordpress_job_taken_a_moment_ago_still_keeps_the_site_serial(self):
+        self.site("A")
+        self.job("A", "p", "draft", events=[dict(kind="take", stage="draft", at=self.ago(3), run_id="busy-1")])
+        waiting = self.job("A", "q", "draft")
+        self.assertNotIn(" next --job ", self.invoke("today"))
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stdout(io.StringIO()):
+            aj.main(["next", "--job", str(waiting), "--run-id", "wp-2"])
+        self.assertIn("同じサイトのWordPress作業が進行中です", str(stop.exception))
+
+    def test_the_picture_brief_follows_the_setting_of_today_over_an_older_request_sheet(self):
+        self.site("A")
+        folder = self.job("A", "a", assets="official_ok")
+        (folder / "image_requests.md").write_text("素材：この票は no_official。独自図解と背景のみ。", encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(aj.main(["next", "--job", str(folder), "--run-id", "painter-1"]), 0)
+        self.assertIn("前の設定の文（「公式素材なし」「独自図解のみ」「no_official」など）が残っていても、いまの設定で作る", buf.getvalue())
+        self.assertIn("上司の合格の取り直しも、本人への確認も要らない", buf.getvalue())
+
     def test_a_camera_take_that_went_quiet_is_handed_to_a_new_camera(self):
         self.site("A")
         long_ago = (datetime.now(timezone.utc) - timedelta(minutes=aj.TIME_LIMIT["shots"] + 40)).isoformat()

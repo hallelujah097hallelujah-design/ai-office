@@ -68,7 +68,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-21a"
+BUILD = "2026-12-21b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -4332,7 +4332,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += "\n\n作り直しの記事：WordPressの下書きはない。公開記事に上書きする前の article_final.html と画像を開いて確かめる（公開中の記事は、まだ前のまま）。"
     if stage in ("draft", "publish"):
         body = ("操作の前に作業票の担当を再確認し、投稿ID・スラッグで公開・予約・下書きとメディアを照合する。"
-                "再開後に保存済みと判明したら同じものを読み直す。結果不明のまま作成・更新・公開を再送しない。"
+                "再開後に保存済みと判明したら同じものを読み直す。照合をしないまま作成・更新・公開を再送しない。"
+                "送信が時間切れ・応答なしで終わったら、接続先を照合する：投稿は全ステータスをスラッグとタイトルで検索、画像はメディア一覧をファイル名で検索。"
+                "見つかればそのIDを使う。0件なら届いていないと決めて、送り直す（転送の途中経過までは調べない。照合が0件なのに「結果を確定できない」と止めない。"
+                "画像が重複しても記事の二重投稿にはならず、余った画像は後で消せる）。"
                 "作り直しでは公開中の投稿を下書きに戻さず、公開したまま同じ投稿の本文を更新する。\n" + body)
     if stage == "draft" and not job.get("redo_of") and URL.match(text_of(job.get("site_url"))) and job_slug(d):
         ok, post = published_with_slug(job["site_url"], job_slug(d))
@@ -4451,6 +4454,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・型3 写真風の場面＋大きな見出し（made を ai_one_shot。アイキャッチ向け）：商品や、使っている場面を写真のように見せ、見出しを大きく入れる。公式の商品写真・ロゴを素材に渡す。年月は入れない。
     アイキャッチは、型3か、公式の画面を大きく見せる型2にする。
   ・文字とアイコンだけの画像は作らない。アイキャッチと見出しの画像は、どれも、公式の素材（screenshots か materials に書いたファイル）を inputs に入れて作る。plain（公式の素材を外した形）は使えない。
+  ・素材の扱いは、いまの作業票の設定と、この指示で決める。前の工程で作った image_requests.md に、前の設定の文（「公式素材なし」「独自図解のみ」「no_official」など）が残っていても、いまの設定で作る。
+    image_requests.md のその行は、いまの設定に書き直してよい（どの見出しに何の画像かの計画は生かす。合格済みの装飾は、submit のときに機械が数え直すので、上司の合格の取り直しも、本人への確認も要らない）。
   ・ロゴ・商品・画面の文字が、できた画像で公式と違っていたら、作り直しは1回まで。2回目も違えば、文字だけの画像にせず、次の順で切り替える（保留にしない）：
     ①その見出しを型1（公式の画像そのまま）にする ②本物のロゴ・画面を、作った画像に貼り付ける（made を pasted、paste_reason に崩れた内容、inputs に貼ったファイル。貼る素材は変形・色変えしない）。
     貼り付けは、生成で崩れたときだけの例外。最初から貼り合わせで作らない。
@@ -4738,7 +4743,10 @@ def cmd_next(a):
                 except (TypeError, ValueError, AttributeError):
                     sys.exit("予約時刻を確認してください。公開や予約の操作を再送しません")
             for other, folder in all_jobs(d.parent):
-                if folder != d and other["floor_id"] == job["floor_id"] and other["stage"] in ("draft", "publish") and current_take(other):
+                held_by = current_take(other) if folder != d and other["floor_id"] == job["floor_id"] and other["stage"] in ("draft", "publish") else None
+                if held_by and stalled_take(other, folder, other["stage"], held_by) and minutes_since(held_by.get("at")) >= LANE_IDLE:
+                    continue    # 受け取ったまま長く止まっている票は、別の記事のWordPress操作を止めない（その票は today の［引き継ぎ］で立て直す）
+                if held_by:
                     sys.exit(f"同じサイトのWordPress作業が進行中です。先に {folder.name} を確認してください")
         previous = getattr(a, "takeover_from", "").strip()
         if role and (previous or (current_take(job) or {}).get("run_id") == run):
@@ -5574,6 +5582,8 @@ def redo_wait(job, d, kind, reason, routes):
 
 OUTSIDE_MAX = 5      # 接続や障害の解決を待つ記事を、サイトごとにためてよい本数。これを超えたら、そのサイトの新しい記事は始めない
 QUIET_MINUTES = 20   # 受け取った仕事で、保存が止まっていると見なすまでの時間
+LANE_IDLE = 60       # 同じサイトで1件ずつ進める仕事（画像・WordPress）で、先頭の票がこの分数進まなければ、後ろの票も配る
+LANE_YIELD = 2       # 進まない票を飛ばして配る数の上限（同じサイトの同じ作業で）
 
 
 def waits_outside(job, d, blocked, routes):
@@ -5639,7 +5649,7 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             lanes.add(lane)
         jobs.append((j, d, t, lines, lane, busy, camera, stale, shooter))
 
-    slots, assigned = max(0, limit - taken), 0
+    slots, assigned, passed = max(0, limit - taken), 0, {}
     for j, d, t, lines, lane, busy, camera, stale, shooter in jobs:
         floor, kind = j["floor_id"], t["kind"]
         blocked = blocks.get(floor, {})
@@ -5672,12 +5682,18 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             if stale:
                 print(f"{lines[0]} --takeover-from {shlex.quote(text_of(busy.get('run_id')))}")
                 print(f"      ［引き継ぎ］前担当 {busy.get('run_id')} は、受け取りから{minutes_since(busy.get('at'))}分たち、保存も{QUIET_MINUTES}分以上止まっている。打ち切って、新しい担当に上のコマンドで引き継がせる"
-                      + ("（WordPressの操作は、投稿ID・スラッグで保存済みかを照合してから。結果が分からないまま送り直さない）。" if kind in ("draft", "publish") else "（保存済みのファイルは残っているので、続きから進める）。"))
+                      + ("（WordPressの操作は、先に接続先を照合する：投稿は全ステータスをスラッグとタイトルで検索、画像はメディア一覧をファイル名で検索。見つかればそのIDを使い、0件なら届いていないと決めて送り直す。照合が0件なのに「結果を確定できない」と止めない）。" if kind in ("draft", "publish") else "（保存済みのファイルは残っているので、続きから進める）。"))
             else:
                 print("\n".join(lines[:2]))
             assigned += 1
             slots -= int(t["slot"])
-            if lane:
+            waited = (minutes_since(busy.get("at")) if stale else minutes_since(handoff(j)["opened_at"])) if lane else 0
+            if lane and waited >= LANE_IDLE and passed.get(lane, 0) < LANE_YIELD:
+                # 先頭の票が進まないまま、同じサイトの後ろの票を何時間も待たせない（一案件の停止を、ほかの案件へ連鎖させない）
+                passed[lane] = passed.get(lane, 0) + 1
+                print(f"      ［進んでいない］この票は{waited}分、進んでいない。後ろの票を止めないよう、同じサイトの次の票も配る。"
+                      "この票をいま進められない理由があるなら、hold（--kind retry＝次の起動で見直す。本人待ちにしない）にして、次の票へ進む。同じ票で止まり続けない。")
+            elif lane:
                 lanes.add(lane)
         if len(lines) > 2:
             if camera:
@@ -5827,7 +5843,7 @@ def cmd_today(a):
     slots, assigned = limit, 0
     if active:
         print(f"\n1. 途中の作業票を先に進める（{len(active)}件。サイトを一巡しながら、各サイトで差し戻し・確認・終わりに近い工程を優先）"
-              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。同じサイトの画像生成とWordPress操作はそれぞれ1件ずつ。")
+              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。同じサイトの画像生成とWordPress操作はそれぞれ1件ずつ（先頭の票が{LANE_IDLE}分進まなければ、次の票も配る）。")
         slots, assigned = dispatch_work(active, me, limit, blocks, conns, suspect)
         print(HANDOFF_NOTE)
     picks, blocked_new, waiting_outside = [], [], []
