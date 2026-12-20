@@ -121,7 +121,7 @@ LSI = ["ケノン 価格", "ケノン 保証", "ケノン 公式ショップ", "
 CONDS = ["公式の保証を受けたい", "できるだけ安く買いたい", "すぐに届けてほしい"]
 COND_Q = ["【条件・必須】" + CONDS[0], "【条件・希望】" + CONDS[1], "【条件・希望】" + CONDS[2]]
 PAA = ["ケノンの保証は何年ですか", "ケノンはどこで買うのが安いですか", "ケノンは本当にお得ですか"]
-META = {"is_template": False, "title": "ケノンの口コミは本当？買う前に確認したい保証と価格", "title_candidates": ["a", "b", "c"], "title_reason": "答えが入っているため", "slug": "kenon-kuchikomi", "category": "美容家電",
+META = {"is_template": False, "title": "ケノンの口コミは本当？買う前に確認したい保証と価格", "title_candidates": ["a", "b", "c"], "title_reason": "答えが入っているため", "slug": "kenon-kuchikomi", "category": "美容家電", "category_fit": "ケノンは家庭用の脱毛器で、美容家電の記事だから",
         "description": "ケノンの口コミを調べ、公式ショップの価格69,800円と3年保証、買う前に確認したい点をまとめました。どこで買うのが一番お得かも分かります。",
         "lead_answers": ["公式ショップ", "一番お得"], "lsi_skip": {},
         "originals_used": [{"text": "上位記事にない情報1", "quote": "ケノンは公式ショップで買うのが一番お得です。"}, {"text": "上位記事にない情報2", "quote": "ケノンの価格は公式ショップで69,800円です。"}],
@@ -728,6 +728,8 @@ class ArticleJobTests(unittest.TestCase):
             (META, DRAFT + '<p><a href="https://shop.example.com/review/574550.html">購入した人の例</a></p>', "レビューへのリンクが本文にあります"),
             (META, DRAFT.replace("価格は公式ショップで69,800円です。</p>", "価格は公式ショップで69,800円です。購入確認済みの例もあります。</p>", 1), "出どころが分かる形で本文に書いています"),
             (dict(META, category="未分類"), None, "未分類のままにしない"),
+            (dict(META, category_fit=""), None, "category_fit に、そのカテゴリーにした理由"),
+            (dict(META, category_fit="なんとなく"), None, "合わないカテゴリーへ入れません"),
             (META, DRAFT + '<p><a href="https://review.rakuten.co.jp/item/1/1/">購入者のレビュー</a></p>', "レビューへのリンクが本文にあります"),
         )
         for meta, article, message in cases:
@@ -784,6 +786,7 @@ class ArticleJobTests(unittest.TestCase):
         cases = (
             (FINAL.replace('alt="ケノンの価格"', 'alt=""'), WP, "alt（画像の説明）のない画像が1枚あります"),
             (FINAL, dict(WP, categories=["未分類"]), "未分類のまま保存しません"),
+            (FINAL, dict(WP, categories=["アパレル"]), "執筆の工程で決めたカテゴリー「美容家電」がありません"),
             (FINAL, dict(WP, slug="kenon-kuchikomi-44454"), "決めたスラッグ（kenon-kuchikomi）と違います"),
             (FINAL + link.format("a"), dict(WP, internal_links_shortfall=""), "関連記事への内部リンクが1本です"),
             (FINAL, dict(WP, internal_links_checked=["https://example.com/category/beauty/", "https://other.example.org/a/", "https://other.example.org/b/"]),
@@ -2221,6 +2224,61 @@ class SupervisorRoundsTests(unittest.TestCase):
             for q in aj.review_plan(Job(self, supervise="on").job, j.dir, stage, {})[1]:
                 if q["id"] not in ("mistake", "carried"):
                     self.assertIn(q["id"], aj.WORKER_HINTS, q["id"])
+
+    def test_category_must_fit_the_article_and_can_be_new(self):
+        """サイトにカテゴリーが少ないからと、合わないカテゴリーへ入れない。合うものがなければ新しい名前を決め、下書きで足す。検品でも確かめる。"""
+        j = Job(self)
+        j.through("write")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for words in ("合わないカテゴリーへ入れず", "category_new を true", "category_fit に、そのカテゴリーにした理由"):
+            self.assertIn(words, brief)
+        tpl = json.loads((j.dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual((tpl["category_fit"], tpl["category_new"]), ("", False))
+        j.do_write()
+        j.put("meta.json", dict(META, category="オンラインショップ", category_new=True, category_fit="通販の配送の記事で、既存のアパレルには合わないため"))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("カテゴリーを新しく足す予定：オンラインショップ", out)
+        # 下書き：決めたカテゴリーを設定する（HTMLの文字参照・空白・大文字小文字の違いは同じとみなす）
+        for name in ("finish", "images"):
+            getattr(j, "do_" + name)()
+            code, out = j.submit()
+            self.assertEqual(code, 0, out)
+        self.assertIn("合わない既存のカテゴリーで代用しない", run(["next", "--job", str(j.dir)])[1])
+        j.do_draft()
+        j.put("meta.json", dict(META, category="Q&A  よくある質問", category_new=True, category_fit="質問に答える記事をまとめるカテゴリーのため"))
+        j.put("wordpress.json", dict(WP, categories=["美容家電"]))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("執筆の工程で決めたカテゴリー「Q&A  よくある質問」がありません", out)
+        self.assertIn("create_missing_categories", out)
+        j.put("wordpress.json", dict(WP, categories=["q&amp;a よくある質問"], category_added={"name": "Q&A よくある質問", "slug": "qa"}))
+        self.assertEqual(j.submit()[0], 0)
+        # 検品：カテゴリーが主題に合っているかを、項目として確かめる
+        self.assertIn("category", aj.INSPECTION_CHECKS)
+        brief = run(["next", "--job", str(j.dir), "--run-id", "checker-9"])[1]
+        self.assertIn("category の確かめ方", brief)
+        self.assertIn("合わないものに入っていないか", brief)
+        j.do_inspect(run_id="checker-9")
+        data = json.loads((j.dir / "inspection.json").read_text(encoding="utf-8"))
+        del data["checks"]["category"]
+        j.put("inspection.json", data)
+        code, out = j.submit(run_id="checker-9")
+        self.assertEqual(code, 1)
+        self.assertIn("カテゴリーが記事の主題に合っている", out)
+
+    def test_category_reason_is_not_asked_of_jobs_that_already_passed_writing(self):
+        """執筆に合格済みの作業票には、さかのぼって求めない（あとの工程でファイルが変わって確かめ直されても止めない）。"""
+        j = Job(self)
+        j.through("finish")
+        old = {k: v for k, v in META.items() if k != "category_fit"}
+        j.put("meta.json", old)
+        job = json.loads((j.dir / "job.json").read_text(encoding="utf-8"))
+        errors = aj.check_write(job, j.dir)[0]
+        self.assertFalse([e for e in errors if "category_fit" in e], errors)
+        # 下書きでも、理由のない古い作業票では、決めたカテゴリーとの照合をしない
+        self.assertTrue(aj.same_category("Q&amp;A  よくある質問", "q&a よくある質問"))
+        self.assertFalse(aj.same_category("アパレル", "オンラインショップ"))
 
     def test_inspection_brief_offers_a_way_to_check_the_display_when_the_browser_cannot_reach_the_internet(self):
         j = Job(self)

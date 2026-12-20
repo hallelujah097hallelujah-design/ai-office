@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20i"
+BUILD = "2026-12-20j"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -727,6 +727,7 @@ INSPECTION_CHECKS = {"facts": "価格・期限・条件・固有名詞・リン�
                      "images": "アイキャッチと全H2の画像を実際に開き、本文との一致・寸法・設置を確認した",
                      "display": "下書きのスマホ表示とPC表示（表・ボタン・画像）が崩れていない",
                      "links": "リンク切れ・仮リンク・作業メモ・画像依頼の目印が残っていない",
+                     "category": "カテゴリーが記事の主題に合っている（合わないカテゴリーに入っていたら、合うものへ直した。サイトになければ足した）",
                      "permission": "公開の委任（フロアのpermissions）が対象・操作・条件を満たす",
                      "next_check": "次回の鮮度確認、期間限定情報の期限対応、公開3〜4週間後の検索語の確認（記事が答えていない条件の追記）が台帳にある"}
 
@@ -2275,6 +2276,16 @@ def site_categories(site):
     return names
 
 
+CATEGORY_FIT = ("meta.json の category_fit に、そのカテゴリーにした理由（記事の主題とカテゴリーの関係）を15字以上で書いてください。"
+                "サイトのカテゴリーに合うものがないときは、合わないカテゴリーへ入れません。既存の付け方（名前の粒度）に合わせた新しい名前を category に書き、"
+                "category_new を true にします（下書きの工程で足します。本人の返事は待ちません）")
+
+
+def same_category(a, b):
+    tidy = lambda v: re.sub(r"\s+", " ", html_lib.unescape(text_of(v))).strip().lower()
+    return tidy(a) == tidy(b)
+
+
 CATEGORY_STOP = ("記事を入れるカテゴリーが、サイトに「未分類」しかありません。このままでは執筆の工程で止まるので、リサーチを始める前に用意します。"
                  "カテゴリーを足すとサイトの見え方が変わるため、サイトのテーマに合う名前とスラッグの案を1〜3個にまとめ、本人の許可を1回で取ってから作ります（rules/onboarding.md）")
 
@@ -2847,7 +2858,11 @@ def check_write(job, d, run_id=None):
         if not job.get("redo_of") and (not SLUG.match(slug) or DATE_IN_SLUG.search(slug)):
             errors.append("meta.json の slug は、日付なしの半角英小文字・数字・ハイフンで10〜20字にしてください")
         if text_of(meta.get("category")).lower() in NO_CATEGORY:
-            errors.append("meta.json の category に、サイトにあるカテゴリー名を書いてください（未分類のままにしない）")
+            errors.append("meta.json の category に、記事の主題に合うカテゴリー名を書いてください（未分類のままにしない）")
+        elif len(text_of(meta.get("category_fit"))) < 15 and not any(p.get("stage") == "write" and not p.get("superseded") for p in job.get("passes", [])):
+            errors.append(CATEGORY_FIT)
+        elif meta.get("category_new") is True:
+            flags.append(f"カテゴリーを新しく足す予定：{text_of(meta.get('category'))}（{text_of(meta.get('category_fit'))[:40]}）")
     article = d / "article.html"
     html = ""
     if not article.is_file():
@@ -3192,9 +3207,15 @@ def check_draft(job, d, run_id=None):
         if not cats or any(c.lower() in NO_CATEGORY for c in cats):
             errors.append("wordpress.json の categories に、設定したカテゴリー名を書いてください。未分類のまま保存しません")
         try:
-            want = text_of(json.loads((d / "meta.json").read_text(encoding="utf-8")).get("slug"))
+            planned_meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+            planned_meta = planned_meta if isinstance(planned_meta, dict) else {}
         except (OSError, ValueError):
-            want = ""
+            planned_meta = {}
+        want = text_of(planned_meta.get("slug"))
+        planned_cat = text_of(planned_meta.get("category"))
+        if cats and planned_cat and len(text_of(planned_meta.get("category_fit"))) >= 15 and not any(same_category(planned_cat, c) for c in cats):
+            errors.append(f"wordpress.json の categories（{'、'.join(cats)}）に、執筆の工程で決めたカテゴリー「{planned_cat}」がありません。決めたカテゴリーを設定してください"
+                          "（サイトにまだなければ、既存の付け方に合わせて足します。自前の中継なら set_post_fields の create_missing_categories を yes）。合わない既存のカテゴリーで代用しません")
         if want and site and not job.get("redo_of"):
             ok, post = published_with_slug(site, want)
             if post and post.get("id") != wp.get("post_id"):
@@ -3811,11 +3832,12 @@ def seed(job, d, stage):
                 "facts": [{"id": "F1", "text": "事実を1文で", "source_url": "https://example.com/official", "checked_at": "2026-12-11", "class": "official／shop／experience／competitor／other", "grade": "実体験だけ A か B", "posted_at": "実体験だけ 投稿日"}],
                 "voice_policy.decision": "required／optional／none"}})
     elif stage == "write":
-        put("meta.json", {"is_template": True, "title": "", "title_candidates": ["", "", ""], "title_reason": "", "slug": "", "category": "",
+        put("meta.json", {"is_template": True, "title": "", "title_candidates": ["", "", ""], "title_reason": "", "slug": "", "category": "", "category_fit": "", "category_new": False,
                           "lead_answers": ["", ""], "description": "", "lsi_skip": {}, "originals_used": [{"text": "", "quote": ""}],
                           "strong_claims": [{"phrase": "", "fact_id": "", "reason": ""}], "spinoffs": [], "not_in_official": [{"quote": "", "checked": []}],
                           "coverage": [{"q": q, "heading": "", "quote": "", "skip_reason": ""} for q in coverage_asks(job, d)],
-                          "_書き方": {"lead_answers": "検索した人が一番知りたい答えの語（連絡先・受付時間・締め切り・費用・縛りの有無など）。導入文にそのまま入れる",
+                          "_書き方": {"category_fit": "そのカテゴリーにした理由（記事の主題との関係）。合う既存のカテゴリーがなければ、新しい名前を category に書いて category_new を true",
+                                     "lead_answers": "検索した人が一番知りたい答えの語（連絡先・受付時間・締め切り・費用・縛りの有無など）。導入文にそのまま入れる",
                                      "coverage": "読者の疑問・PAAの質問・【必須】の話題・【条件】ごとに、答えている見出しの文（H2かH3をそのまま）と、答えになっている本文の一文（quote）。扱わないものは skip_reason に理由",
                                      "lsi_skip": "本文で触れないLSIの語と、その理由", "originals_used": "上位記事にない情報と、それを書いた本文の一文",
                                      "description": "検索結果に出る説明文。60〜130字",
@@ -4056,6 +4078,9 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
       python3 {Path(__file__).resolve().parent / "preview_offline.py"} --url '<そのURL>' --out {d}/preview
       HTML・CSS・画像が保存され、通信なしで開ける index.html と、幅390・幅1280のスクリーンショット（Playwright があるとき）ができる。それを開いて確かめる。
     会話の吹き出しは、読者役が左・案内役が右に出ているかも見る（違っていたら、公開の前に本文のブロックの設定を直す）。
+  category の確かめ方：記事の主題（何の・どんな疑問の記事か）と、設定されているカテゴリーの名前を見比べる。サイトにカテゴリーが少ないからと、合わないものに入っていないか。
+    合っていなければ、その場で合うカテゴリーへ直して fixed にする（サイトになければ、既存の付け方に合わせて足す。自前の中継なら set_post_fields の create_missing_categories を yes。
+    足した名前とスラッグは wordpress.json の category_added に書く）。
     note に、どちらの方法で、どの幅で確かめたかを書く。URLそのものは、記事にも記録にも書かない。
     どちらの方法も使えないときは pass にしない。trouble --kind access --floor <サイト名> --block inspect で残して、次の記事へ進む（本人へのお願いは、1日のまとめで1回だけ）。
   誤字・リンク切れ・altなど意味を変えない不備は、その場で直して result を fixed にする。
@@ -4192,7 +4217,9 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・1つの記事に全部を詰め込まない。この記事で扱いきれない疑問は、理由を書いて省き、別の記事にするキーワードを meta.json の spinoffs に書く（ノルマ表に足される）。
   ・「絶対」「必ず」「誰でも」「最安値」「No.1」「デメリットなし」「今だけ」などの強い言い方は、条件つきの具体的な言い方に直す。使うときは根拠を strong_claims に書く。
   ・年月や「最新」は、その時点で内容を確かめたものにだけ使う。終了したキャンペーンや古い価格を、最新として書かない。
-  ・meta.json の category に、サイトにあるカテゴリー名を書く（未分類にしない）。"""
+  ・meta.json の category に、この記事の主題に合うカテゴリー名を書く（未分類にしない）。サイトのカテゴリーに合うものがあればその名前を書く。
+    合うものがなければ、合わないカテゴリーへ入れず、既存の付け方（名前の粒度）に合わせた新しい名前を書いて category_new を true にする（下書きの工程で足す）。
+    例：通販の配送の記事を「アパレル」に入れない。福袋の記事を「セール」に入れない。category_fit に、そのカテゴリーにした理由（主題との関係）を15字以上で書く。"""
     if stage == "finish":
         body += """
 
@@ -4247,7 +4274,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += """
 
 保存するときに守ること
-  ・すべての画像に alt を設定する。カテゴリーを設定する（未分類にしない）。スラッグは決めたものをそのまま使う（投稿IDや番号を足さない）。
+  ・すべての画像に alt を設定する。カテゴリーは、執筆の工程で決めたもの（meta.json の category）を設定する（未分類にしない。合わない既存のカテゴリーで代用しない）。
+    スラッグは決めたものをそのまま使う（投稿IDや番号を足さない）。
   ・同じサイトの関連記事へ、本文の流れに合う場所で2本以上リンクする。関係する記事を探すときは、同じカテゴリーの一覧とサイト内検索を見る。それでもなければ、wordpress.json の internal_links_shortfall に理由を、internal_links_checked に確かめたページのURLを3つ以上書く。
   ・wordpress.json に、categories（設定したカテゴリー名）と slug（保存したスラッグ）を書く。
   ・合うカテゴリーがサイトにないときは、本人の返事を待たずに、サイトの既存のカテゴリーの付け方（名前の粒度・スラッグの形）に合わせて1つ足して使う（自前の中継なら set_post_fields の create_missing_categories を yes）。
