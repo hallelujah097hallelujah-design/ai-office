@@ -181,6 +181,11 @@ class Job:
         if "peer" in rev:
             rev["peer"] = {"run_id": "peer-1", "verdict": "pass", "note": "件数と根拠を照合した"}
         rev.update(is_template=False, supervisor_run_id=run_id, verdict="pass")
+        if over.get("verdict") == "return" and "items" not in over and "questions" not in over:
+            # 差し戻せるのは、間違いに当たる確認に×が付いたときだけ。上司は、見つけた間違いの確認を false にする
+            for q in rev["questions"]:
+                if q["id"] == "mistake":
+                    q["answer"] = False
         rev.update(over)
         self.put(f"reviews/{stage}.json", rev)
         return rev
@@ -445,7 +450,7 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual([i["kind"] for i in rev["items"]], ["公式・販売店", "競合記事", "YouTube", "Yahoo!知恵袋", "事実表", "事実表"])
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 0, out)
-        self.assertIn("上司の確認：6項目（担当と別の実行）", out)
+        self.assertIn("上司の確認：7項目（担当と別の実行）", out)
         self.assertIn("工程2/7 構成・執筆", out)
         self.assertIn("｜上司確認1/4", run(["status", "--job", str(j.dir)])[1])
         self.assertEqual(j.job["passes"][0]["supervisor"]["worker_run_id"], "maker-1")
@@ -535,7 +540,7 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
         self.assertEqual([e["kind"] for e in j.job["events"]], ["start", "fail", "review_wait", "review_return", "review_wait", "pass"])
         page = board.read_text(encoding="utf-8")
-        for text in ("受け取り待ち｜工程2/7 構成・執筆", "リサーチ：合格", "上司が確かめた内容（12項目）", "リサーチ：上司の判定は差し戻し（6項目）", "リサーチ：上司の判定は合格（6項目）", '<a href="https://example.com/official" rel="noopener">', "上司が見た内容：上司が開いて見えた内容 S1", '<span class="ok">合う</span>', "30分以上動きのない記事があります", "data-open>最後の動き", "上司の確認 6項目（担当と別の実行）", "検索10／競合5／公式1", "上司確認1/4（差し戻し1）"):
+        for text in ("受け取り待ち｜工程2/7 構成・執筆", "リサーチ：合格", "上司が確かめた内容（8項目）", "リサーチ：上司の判定は差し戻し（7項目）", "リサーチ：上司の判定は合格（1項目）", '<a href="https://example.com/official" rel="noopener">', "上司が見た内容：上司が開いて見えた内容 S1", '<span class="ok">合う</span>', "30分以上動きのない記事があります", "data-open>最後の動き", "上司の確認 1項目（担当と別の実行）", "検索10／競合5／公式1", "上司確認1/4（差し戻し1）"):
             self.assertIn(text, page)
         state = json.loads((Path(j.tmp.name) / "progress.json").read_text(encoding="utf-8"))
         self.assertEqual((state["totals"]["sites"], state["totals"]["articles"], state["totals"]["working"]), (1, 1, 1))
@@ -845,7 +850,7 @@ class ArticleJobTests(unittest.TestCase):
         code, out = k.submit("boss-1", "maker-1")
         self.assertEqual(code, 2, out)
         self.assertEqual(out.count("［PAAへの答え］質問「"), 2)
-        self.assertIn("質問 original：検索上位の記事の言い換えだけになっていないか", out)
+        self.assertIn("質問 original〔引き継ぎ〕：検索上位の記事の言い換えだけになっていないか", out)
 
     def test_finish_needs_decoration_and_steps_need_a_screenshot_in_the_body(self):
         j = Job(self)
@@ -1154,7 +1159,7 @@ class ArticleJobTests(unittest.TestCase):
         code, out = j.submit("boss-1", "maker-1")
         self.assertEqual(code, 2)
         self.assertIn("［本文と事実表］事実 F", out)
-        self.assertIn("質問 lead：導入文", out)
+        self.assertIn("質問 lead〔差し戻し〕：導入文", out)
         rev = j.review("write")
         j.review("write", items=[dict(rev["items"][0], quote="本文にない作り話の一文です")] + rev["items"][1:])
         self.assertIn("article.html の一文をそのまま写してください", j.submit("boss-1", "maker-1")[1])
@@ -1972,6 +1977,166 @@ class PublicCheckTests(unittest.TestCase):
         self.assertEqual((m["h2"], m["h2_found"], m["sample"], m["sample_found"], m["permit_left"]), (1, 1, 1, 1, False))
 
 
+class SupervisorRoundsTests(unittest.TestCase):
+    """上司の差し戻しが増え続けないようにする。差し戻すのは間違いに当たる確認だけ・2回目は前回の指摘だけ・各工程1回まで。"""
+
+    def waiting(self, j):
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        return out
+
+    def test_finish_points_do_not_return_the_stage_and_are_handed_to_the_next_stage(self):
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        out = self.waiting(j)
+        self.assertIn("質問 prose〔引き継ぎ〕：", out)
+        self.assertIn("質問 official〔差し戻し〕：", out)
+        self.assertIn("〔引き継ぎ〕の質問は、仕上がりの確認。満たさなくても差し戻さない", out)
+        plan = json.loads((j.dir / "reviews/write.json").read_text(encoding="utf-8"))
+        soft = {q["id"] for q in plan["questions"] if q.get("soft")}
+        self.assertEqual(soft, {"prose", "original", "concrete", "relevance", "next_search", "title", "structure", "toc", "headings"})
+        self.assertTrue(all("差し戻す" not in q["q"].replace("×でも差し戻さない", "") for q in plan["questions"] if q.get("soft")))
+        # 仕上がりの質問に×：note がないと通らない
+        rev = j.review("write")
+        prose = next(q for q in rev["questions"] if q["id"] == "prose")
+        prose.update(answer=False, note="")
+        j.put("reviews/write.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("質問 prose：answer が false のときは、note に、どこをどう直すかを具体的に書いてください", out)
+        # 仕上がりの×だけでは、差し戻しにできない
+        prose["note"] = "2つ目のH2の下が、箇条書きを読み上げたような文の並びになっている。理由と具体例をつなげて書き直す"
+        rev["verdict"], rev["return_reasons"] = "return", ["文章が説明書のよう"]
+        j.put("reviews/write.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("差し戻せるのは、間違いに当たる確認（照合の項目と〔差し戻し〕の質問）に×が付いたときだけです", out)
+        self.assertEqual(j.job.get("returns", []), [])
+        # verdict を pass にすると合格。指摘は、次の工程（装飾）と検品へ引き継がれる
+        rev["verdict"], rev["return_reasons"] = "pass", []
+        j.put("reviews/write.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("上司の指摘1件を、装飾・画像依頼と検品へ引き継ぎ（人が書いた文章として自然）", out)
+        self.assertIn("【上司から引き継いだ指摘：1件】", out)
+        self.assertIn("write-1［執筆｜人が書いた文章として自然］2つ目のH2の下が", out)
+        retro = run(["retro", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("差し戻さずに引き継いだ上司の指摘", retro)
+        self.assertIn("1. [執筆] 人が書いた文章として自然 ×1", retro)
+        self.assertIn("引き継いだ指摘の分は言い回しを直してよいが、結論・数値・CTAの位置は変えない", out)
+        job = j.job
+        self.assertEqual([(c["id"], c["from"], c["hard"]) for c in job["carry"]], [("write-1", "write", False)])
+        self.assertIn("引き継いだ指摘1", run(["status", "--job", str(j.dir)])[1])
+        # 次の工程の上司は、引き継いだ指摘が直ったかを確かめる。直っていれば、指摘は片づく
+        j.do_finish()
+        out = self.waiting(j)
+        self.assertIn("質問 carried〔差し戻し〕：前の工程から引き継いだ指摘が、この工程の成果物で直っているか", out)
+        j.review("finish")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        self.assertEqual(aj.open_carry(j.job), [])
+        self.assertNotIn("引き継いだ指摘", run(["status", "--job", str(j.dir)])[1])
+
+    def test_a_stage_is_returned_once_and_the_second_review_only_checks_the_earlier_points(self):
+        j = Job(self, supervise="on")
+        j.do_research()
+        self.waiting(j)
+        first = json.loads((j.dir / "reviews/research.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(first["items"]), 6)
+        j.review("research", verdict="return", return_reasons=["S3のYouTubeは開くと別の商品の動画だった", "事実表F2の金額が公式ページと違う"])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("次の確認は、上の差し戻しの指摘が直ったかだけを見ます（この工程の差し戻しは1回まで", out)
+        data = research()
+        data["youtube"]["deep"][0]["findings"] = ["届くまで4日"]
+        j.put("research.json", data)
+        out = self.waiting(j)
+        # 2回目：確かめる対象を選び直さない。前回の指摘ごとの質問だけ
+        self.assertIn("2回目の確認。前回の差し戻しの指摘が直ったかだけを", out)
+        again = json.loads((j.dir / "reviews/research.json").read_text(encoding="utf-8"))
+        self.assertEqual(again["items"], [])
+        self.assertEqual([q["q"] for q in again["questions"]], ["前回の指摘が直っているか：S3のYouTubeは開くと別の商品の動画だった", "前回の指摘が直っているか：事実表F2の金額が公式ページと違う"])
+        # 2回目は、差し戻しにできない
+        rev = j.review("research", verdict="return", return_reasons=["まだ直っていない"])
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("この工程の差し戻しは1回までです", out)
+        self.assertEqual(len(j.job["returns"]), 1)
+        # 直っていない指摘は false と note。合格になり、次の工程と検品へ引き継がれる
+        rev["verdict"], rev["return_reasons"] = "pass", []
+        rev["questions"][1].update(answer=False, note="公式ページは69,800円のままで、事実表F2は68,000円のまま")
+        j.put("reviews/research.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("上司の指摘1件を、構成・執筆と検品へ引き継ぎ（直っていない指摘）", out)
+        self.assertIn("【上司から引き継いだ指摘：1件】", out)
+        self.assertIn("research-1［リサーチ｜直っていない指摘］事実表F2の金額が公式ページと違う　→　上司の2回目の確認：公式ページは69,800円のまま", out)
+        self.assertIn("根拠を確かめ直すか、その根拠を本文に使わない", out)
+        self.assertEqual([(c["from"], c["hard"]) for c in j.job["carry"]], [("research", True)])
+        self.assertEqual([e["kind"] for e in j.job["events"] if e["kind"] in ("review_return", "pass")], ["review_return", "pass"])
+        # 次の工程（執筆）の上司は、引き継いだ指摘が直ったかも確かめる
+        j.do_write()
+        self.assertIn("質問 carried〔差し戻し〕：前の工程から引き継いだ指摘が", self.waiting(j))
+
+    def test_points_left_open_must_be_confirmed_at_the_inspection(self):
+        j = Job(self, supervise="on")
+        j.through("finish")
+        j.do_finish()
+        self.waiting(j)
+        rev = j.review("finish")
+        next(q for q in rev["questions"] if q["id"] == "decoration").update(answer=False, note="黄色マーカーが1つの段落に3か所あり、どこが大事か分からない。結論の1か所だけにする")
+        j.put("reviews/finish.json", rev)
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        j.do_images()
+        self.waiting(j)
+        j.review("images")
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        self.assertIn("【上司から引き継いだ指摘：1件】", run(["next", "--job", str(j.dir)])[1])   # 下書きの担当へ
+        j.do_draft()
+        code, out = j.submit("maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("【上司から引き継がれた指摘：1件】", out)
+        self.assertIn("finish-1［装飾｜装飾の決まり］黄色マーカーが1つの段落に3か所", out)
+        seeded = json.loads((j.dir / "inspection.json").read_text(encoding="utf-8"))
+        self.assertEqual([(c["id"], c["point"]) for c in seeded["carried"]], [("finish-1", "装飾の決まり")])
+        j.do_inspect()
+        code, out = j.submit("checker-1")
+        self.assertEqual(code, 1)
+        self.assertIn("上司から引き継がれた指摘 finish-1（装飾の決まり：黄色マーカーが1つの段落に3か所", out)
+        j.do_inspect(carried=[{"id": "finish-1", "result": "fixed", "note": "マーカーを結論の1か所だけに直して保存し直した"}])
+        self.assertEqual(j.submit("checker-1")[0], 0)
+
+    def test_going_back_starts_a_new_round_and_clears_the_points_from_that_stage_on(self):
+        j = Job(self, supervise="on")
+        j.do_research()
+        self.waiting(j)
+        j.review("research", verdict="return", return_reasons=["S3のYouTubeは開くと別の商品の動画だった"])
+        j.submit("boss-1", "maker-1")
+        data = research()
+        data["youtube"]["deep"][0]["findings"] = ["届くまで4日"]
+        j.put("research.json", data)
+        self.waiting(j)
+        rev = j.review("research")
+        rev["questions"][0].update(answer=False, note="S3は、まだ別の商品の動画のままだった")
+        j.put("reviews/research.json", rev)
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 0)
+        self.assertEqual(len(j.job["carry"]), 1)
+        j.do_write()
+        code, out = run(["back", "--job", str(j.dir), "--to", "research", "--run-id", "maker-2", "--reason", "事実表F2の金額が、公式ページの表示（69,800円）と違っていた"])
+        self.assertEqual(code, 0, out)
+        job = j.job
+        self.assertEqual(job["carry"], [])                         # 戻した工程から先の指摘は消える
+        self.assertIsNone(aj.round_return(job, "research"))        # 回を数え直す：やり直した成果物は、最初から確かめる
+        self.assertIsNotNone(aj.round_return(dict(job, events=[e for e in job["events"] if e["kind"] != "self_return"]), "research"))
+
+    def test_image_checks_stay_as_returns_because_no_later_stage_can_fix_an_image(self):
+        j = Job(self, supervise="on")
+        plan = aj.review_plan(j.job, j.dir, "images", {})[1]
+        self.assertEqual([q["id"] for q in plan if q.get("soft")], [])
+        self.assertEqual(aj.review_plan(j.job, j.dir, "finish", {})[1][-1]["id"], "mistake")
+        self.assertEqual({q["id"] for q in aj.review_plan(j.job, j.dir, "finish", {})[1] if q.get("soft")}, {"decoration"})
+
+
 class RetroTests(unittest.TestCase):
     """つまずき（不合格・差し戻し・保留）と、作業票の外の詰まり・保守を、記録から集計する。"""
 
@@ -1992,6 +2157,53 @@ class RetroTests(unittest.TestCase):
         self.assertEqual(data["counts"], {"fail": 2, "review_return": 0, "inspect_return": 0, "self_return": 0, "hold": 1})
         self.assertEqual(data["redo_per_article"], 2.0)
         self.assertEqual(run(["retro", "--jobs-dir", j.tmp.name, "--floor", "別のサイト"])[1].count("×"), 0)
+
+    def test_retro_shows_which_supervisor_checks_caused_the_returns(self):
+        # 「上司の差し戻しがなぜ多いのか」を、感想ではなく記録で答える。差し戻したときの確認の記録から、×が付いた確認を数える
+        j = Job(self, supervise="on")
+        j.through("write")
+        j.do_write()
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 2)
+        rev = j.review("write")
+        for q in rev["questions"]:
+            if q["id"] in ("prose", "official"):   # prose は引き継ぎの質問（差し戻しの理由に数えない）。official は差し戻しの質問
+                q.update(answer=False, note="2つ目のH2の下の説明が、公式の案内と違う言い方になっている")
+        rev["items"][0]["match"] = False
+        rev.update(verdict="return", return_reasons=["公式の締め切りを、記事の側で計算し直している", "事実表と本文の金額が違う"])
+        j.put("reviews/write.json", rev)
+        self.assertEqual(j.submit("boss-1", "maker-1")[0], 1)
+        data = json.loads(run(["retro", "--jobs-dir", j.tmp.name, "--json"])[1])
+        self.assertEqual(data["counts"]["review_return"], 1)
+        got = {(m["label"], m["point"]): (m["count"], m["jobs"]) for m in data["review_misses"]}
+        self.assertEqual(got, {("執筆", "質問：公式と違う内容にしていない"): (1, 1), ("執筆", "照合：本文と事実表"): (1, 1)})
+        out = run(["retro", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("上司の差し戻しの内訳（どの確認で×が付いたか。差し戻し 1回のうち、その確認に×が付いた回数）", out)
+        self.assertIn("[執筆] 質問：公式と違う内容にしていない ×1（1記事）", out)
+        shared = run(["retro", "--jobs-dir", j.tmp.name, "--share"])[1]
+        self.assertIn("[執筆] 照合：本文と事実表 ×1（1記事）", shared)
+        self.assertNotIn("計算し直している", shared)
+        # 以前の版の記録（引き継ぎの印がない）は、当時は差し戻しの理由だったので数える
+        self.assertEqual(aj.review_misses({"questions": [{"id": "prose", "answer": False}]}), ["質問：人が書いた文章として自然"])
+        self.assertEqual(aj.review_misses({"questions": [{"id": "prose", "answer": False, "soft": True}]}), ["×を付けた確認なし（自由記述の指摘だけ）"])
+        # ×を付けずに、自由記述だけで差し戻したとき
+        self.assertEqual(aj.review_misses({"items": [{"kind": "YouTube", "opened": True, "match": True}], "questions": [{"id": "lead", "answer": True}]}), ["×を付けた確認なし（自由記述の指摘だけ）"])
+        self.assertEqual(aj.review_misses({"items": [{"kind": "YouTube", "opened": False}, {"kind": "公式にないことの確認", "absent": True, "found": True},
+                                                     {"kind": "不足の確認（YouTube）", "query": "x", "opened": False, "match": None}]}), ["照合：YouTube", "照合：公式にないことの確認"])
+        # どの質問にも、内訳に出す短い名前がある
+        j2 = TalkJob(self)
+        for stage in ("write", "finish", "images"):
+            for q in aj.review_plan(j2.job, j2.dir, stage, {})[1]:
+                self.assertIn(q["id"], aj.REVIEW_POINTS, stage)
+
+    def test_status_lists_categories_that_were_added_without_waiting_for_the_owner(self):
+        j = Job(self)
+        j.put("wordpress.json", {"post_id": 12, "category_added": {"name": "IKEA", "slug": "ikea"}})
+        out = run(["status", "--jobs-dir", j.tmp.name])[1]
+        self.assertIn("足したカテゴリー（1日のまとめに載せる。本人が違う名前を望んだら、あとから直す）：floor-1「IKEA」（ikea）", out)
+        j.put("wordpress.json", {"post_id": 12, "category_added": ["無印良品"]})
+        self.assertIn("floor-1「無印良品」", run(["status", "--job", str(j.dir)])[1])
+        j.put("wordpress.json", {"post_id": 12})
+        self.assertNotIn("足したカテゴリー", run(["status", "--jobs-dir", j.tmp.name])[1])
 
     def test_repeated_trouble_points_at_what_is_missing_not_at_trying_harder(self):
         j = Job(self)
@@ -2564,7 +2776,7 @@ class AssetSettingAndImageWeightTests(unittest.TestCase):
 
 
 TALK = ('<!-- wp:loos/balloon {"balloonID":"1"} -->\n<p>ケノンって、結局どこで買うのが一番安いの？</p>\n<!-- /wp:loos/balloon -->\n'
-        '<!-- wp:loos/balloon {"balloonID":"2"} -->\n<p>公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。</p>\n<!-- /wp:loos/balloon -->\n')
+        '<!-- wp:loos/balloon {"balloonID":"2","balloonAlign":"right"} -->\n<p>公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。</p>\n<!-- /wp:loos/balloon -->\n')
 
 
 class TalkJob(Job):
@@ -2646,6 +2858,32 @@ class TalkTests(unittest.TestCase):
         self.assertEqual(aj.structure_check(self.with_talk()), aj.structure_check(DRAFT))
         asking = DRAFT.replace("<p>ケノンの価格は公式ショップで69,800円です。</p>", "<p>ケノンって、結局どこで買うのが一番安いの？</p>")
         self.assertNotEqual(aj.heading_answers(asking), aj.heading_answers(DRAFT))   # 吹き出しの外で質問から始めると、これまでどおり指摘される
+
+    def test_balloon_sides_are_checked_in_the_text_before_anything_is_published(self):
+        # 公開してから「案内役が左に出ている」と分かると、公開後の手直しになる。本文の段階で、向きの設定を確かめる
+        j = TalkJob(self)
+        j.through("write")
+        self.assertIn('案内役のブロックにだけ "balloonAlign":"right" を付ける', run(["next", "--job", str(j.dir)])[1])
+        left_guide = TALK.replace(',"balloonAlign":"right"', "")
+        code, out = j.write(self.with_talk(talk=left_guide), [self.ROW])
+        self.assertEqual(code, 1)
+        self.assertIn("会話の吹き出しの向きの設定が、決まり（読者役は左、案内役は右）と違います（右になっていない案内役1個、右になっている読者役0個）", out)
+        self.assertIn('案内役のふきだしブロックに "balloonAlign":"right" を付け', out)
+        self.assertIn("WordPressへのログインは要りません", out)
+        right_reader = TALK.replace('{"balloonID":"1"}', '{"balloonID":"1","balloonAlign":"right"}')
+        self.assertIn("右になっている読者役1個", j.write(self.with_talk(talk=right_reader), [self.ROW])[1])
+        self.assertEqual(j.write(self.with_talk(), [self.ROW])[0], 0)
+        # SWELL以外のテーマ（目印で囲む書き方）は、向きの書き方がテーマごとに違うので、ここでは止めない
+        other = ("<!-- talk:reader -->\n<p>ケノンって、結局どこで買うのが一番安いの？</p>\n<!-- /talk -->\n"
+                 "<!-- talk:guide -->\n<p>公式ショップが一番安いですよ！69,800円で、保証も3年付くので安心してくださいね。</p>\n<!-- /talk -->\n")
+        self.assertEqual(aj.talk_sides(j.job, self.with_talk(talk=other)), [])
+        self.assertEqual(aj.talk_sides({}, self.with_talk(talk=left_guide)), [], "会話の設定がないサイトは対象外")
+        # 公開ページで見つかったときも、直し方まで出す（ログインを頼んで止まらない）
+        page = '<div class="c-balloon -bln-left"></div><div class="c-balloon -bln-left"></div>'
+        msg = aj.balloon_sides(j.job, page)[0]
+        self.assertIn('"balloonAlign":"right"', msg)
+        self.assertIn("公開したまま、接続の記事更新で本文を直します", msg)
+        self.assertEqual(aj.balloon_sides(j.job, '<div class="c-balloon -bln-left"></div><div class="c-balloon -bln-right"></div>'), [])
 
     def test_draft_must_keep_the_balloons_and_sites_without_the_setting_are_unaffected(self):
         j = TalkJob(self)

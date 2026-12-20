@@ -67,7 +67,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-20d"
+BUILD = "2026-12-20f"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -83,6 +83,13 @@ HOW = {
     "finish": "article_finished.html と image_requests.md を上司が自分で読む。quote に、その見出しの画像の計画（image_requests.md の一文）をそのまま写し、match に見出しの内容が一目で伝わる計画か（true／false）を書く。questions は answer（true／false）と note を書く",
     "images": "上の画像ファイルを、上司が自分で開いて見る。opened に開けたか（true／false）、seen に画像に実際に写っているものと入っている文字、match に見出しの内容と合い、正式名称が入り、文字が崩れていないか（true／false）を書く",
 }
+# 上司の質問のうち、×が付いても差し戻さないもの（仕上がりの指摘。好みが入り、別の実行が読むたびに判定が変わりやすい）。
+# note に書かれた指摘を、次に本文を直せる工程と検品へ引き継ぐ。差し戻すのは、間違いに当たる確認（照合の項目と、ここにない質問）だけで、工程ごとに1回まで。
+SOFT_POINTS = {"prose", "original", "talk", "concrete", "relevance", "next_search", "title", "structure", "toc", "headings", "decoration"}
+CARRY_TO = {"research": "write", "write": "finish", "finish": "draft", "images": "draft"}   # 引き継いだ指摘を直す工程
+CARRY_HOW = {"write": "根拠を確かめ直すか、その根拠を本文に使わない",
+             "finish": "装飾の前に本文を直し、article.html と article_finished.html の両方に入れる。引き継いだ指摘の分は言い回しを直してよいが、結論・数値・CTAの位置は変えない",
+             "draft": "保存する本文（article_final.html）で直す。画像への指摘は、その画像を作り直してから入稿する"}
 # 前の工程の成果物（入力）。入力が変わったのに出力が同じままなら、反映漏れとして止める。
 INPUTS = {"finish": ("article.html", "article_finished.html"), "draft": ("article_finished.html", "article_final.html")}
 MIN = {"serp": 8, "competitors": {"pinpoint": 5, "roundup": 8}, "official": 1, "listed": 40, "deep": 5, "facts": 5}
@@ -470,6 +477,28 @@ def talk_check(job, d, html, meta):
     if extra:
         errors.append(f"導入文・まとめ・よくある質問に、会話の吹き出しが{extra}個あります。会話は、まとめ・よくある質問を除くH2とH3に1往復ずつだけ置きます")
     return errors
+
+
+SWELL_BALLOON = re.compile(r"<!--\s*wp:loos/balloon\b(.*?)-->", re.S | re.I)
+BALLOON_FIX = ('案内役のふきだしブロックに "balloonAlign":"right" を付け、読者役には付けません（例：<!-- wp:loos/balloon {"balloonAlign":"right"} -->）。'
+               "本文のブロックを直して保存し直せば直ります（WordPressへのログインは要りません）")
+
+
+def talk_sides(job, html):
+    """SWELLのふきだしブロック：読者役は左、案内役は右。公開してから直す手戻りをなくすため、本文の段階で向きの設定を確かめる。"""
+    if not isinstance(job.get("talk"), dict):
+        return []
+    reader_right = guide_left = 0
+    for i, m in enumerate(TALK_BLOCK.finditer(html)):
+        head = SWELL_BALLOON.match(m.group(0))
+        if not head:
+            continue   # SWELL以外のテーマは、向きの書き方がテーマごとに違う。公開ページで確かめる
+        right = re.search(r'"balloonAlign"\s*:\s*"right"', head.group(1)) is not None
+        reader_right += i % 2 == 0 and right
+        guide_left += i % 2 == 1 and not right
+    if reader_right or guide_left:
+        return [f"会話の吹き出しの向きの設定が、決まり（読者役は左、案内役は右）と違います（右になっていない案内役{guide_left}個、右になっている読者役{reader_right}個）。{BALLOON_FIX}"]
+    return []
 
 
 def talk_decor(job, html):
@@ -960,7 +989,8 @@ def review_views(d):
                 checks.append({"kind": text_of(i.get("kind")), "target": target[:300], "claim": text_of(i.get("claim"))[:200], "saw": saw[:300],
                                "opened": i.get("opened") if isinstance(i.get("opened"), bool) else None, "match": i.get("match") if isinstance(i.get("match"), bool) else None})
             for q in rows(rev.get("questions")):
-                checks.append({"kind": "質問", "target": text_of(q.get("q"))[:200], "claim": "", "saw": (text_of(q.get("quote")) or text_of(q.get("note")))[:300],
+                checks.append({"kind": "前回の指摘の確認" if q.get("recheck") else "質問・引き継ぎ（×でも差し戻さない）" if q.get("soft") else "質問",
+                               "target": text_of(q.get("q"))[:200], "claim": "", "saw": (text_of(q.get("quote")) or text_of(q.get("note")))[:300],
                                "opened": None, "match": q.get("answer") if isinstance(q.get("answer"), bool) else None})
             out.append({"stage": st, "label": LABELS[st], "returned": "-returned-" in path.name, "verdict": text_of(rev.get("verdict")),
                         "supervisor": text_of(rev.get("supervisor_run_id")), "checks": checks})
@@ -1565,6 +1595,28 @@ def reason_key(text):
     return re.sub(r"[0-9０-９]+(?:[.,][0-9]+)?", "N", text)
 
 
+REVIEW_POINTS = {"lead": "導入文で結論が目に入る", "concrete": "金額・日数・理由まで具体的", "original": "上位記事の言い換えだけでない", "prose": "人が書いた文章として自然",
+                 "decide": "読者任せにせず言い切る", "relevance": "疑問に答えない段落がない", "official": "公式と違う内容にしていない", "covered": "必須の問いに本当に答えている",
+                 "conditions": "条件・例外・対象外が分かる", "next_search": "読後に別の検索が要らない", "title": "タイトルに答えの手がかり", "structure": "H2とH3の組み立て",
+                 "toc": "目次だけで答えが分かる", "headings": "H2に商標ワードと結論", "dead_end": "「公式で確認」で終わらない", "intent": "検索意図に答えている", "talk": "会話の人格・口調",
+                 "unchanged": "結論・数値・CTAを変えていない", "decoration": "装飾の決まり", "taste": "画像のテイスト", "message": "画像で伝えたいことが大きい",
+                 "one_shot": "1枚まるごとの生成（貼り合わせでない）", "big": "一番知りたい情報が大きい", "shots": "スクリーンショットの見やすさ", "logo": "商品の写真・ロゴと正式名称", "carried": "引き継いだ指摘が直っている", "mistake": "ほかに見つけた間違い"}
+
+
+def review_misses(rev):
+    """差し戻した確認の記録（reviews/<工程>-returned-N.json）で、×が付いた確認の名前。質問は内容の短い名前、抜き取りの照合は種類の名前。"""
+    out = []
+    for i in rows(rev.get("items")):
+        miss = (i.get("found") is True if i.get("absent") else i.get("captured") is True if i.get("noshot")
+                else i.get("match") is False or (i.get("opened") is False and "query" not in i))
+        if miss:
+            out.append("照合：" + text_of(i.get("kind")))
+    for q in rows(rev.get("questions")):
+        if q.get("answer") is False and not q.get("soft"):   # 引き継ぎの質問（soft）の×は、差し戻しの理由ではない
+            out.append("質問：" + REVIEW_POINTS.get(text_of(q.get("id")), text_of(q.get("id"))))
+    return out or ["×を付けた確認なし（自由記述の指摘だけ）"]
+
+
 def retro_data(base, days=RETRO_DAYS, floor=None):
     """作業票の記録から、つまずき（不合格・差し戻し・保留）を集計する。担当や上司の感想ではなく、コマンドの結果だけを数える。"""
     base, since = Path(base), datetime.now(timezone.utc) - timedelta(days=days)
@@ -1575,11 +1627,25 @@ def retro_data(base, days=RETRO_DAYS, floor=None):
         except (TypeError, ValueError):
             return False
 
-    jobs = []
+    jobs, misses, handed = [], {}, {}
     for p in sorted(base.glob("*/job.json")):
         job = json_file(p, {})
         if job.get("job_id") and (not floor or job.get("floor_id") == floor):
             jobs.append(job)
+            # 差し戻さずに、次の工程と検品へ引き継いだ上司の指摘
+            for c in rows(job.get("carry")):
+                if recent(c.get("at")) and c.get("from") in STAGES:
+                    h = handed.setdefault((c["from"], text_of(c.get("point"))), {"stage": c["from"], "label": SHORT.get(c["from"], c["from"]), "point": text_of(c.get("point")), "count": 0})
+                    h["count"] += 1
+            # 上司の差し戻し：どの確認で×が付いたか。差し戻したときの記録が、作業票のフォルダーに残っている
+            for n, ret in enumerate(rows(job.get("returns")), 1):
+                stage = text_of(ret.get("stage"))
+                if recent(ret.get("at")) and stage in STAGES:
+                    rev = json_file(p.parent / "reviews" / f"{stage}-returned-{n}.json", {})
+                    for name in dict.fromkeys(review_misses(rev) if rev else ["確認の記録が残っていない"]):
+                        m = misses.setdefault((stage, name), {"stage": stage, "label": SHORT.get(stage, stage), "point": name, "count": 0, "jobs": set()})
+                        m["count"] += 1
+                        m["jobs"].add(job["job_id"])
     counts, stages, groups, touched, passes, drops = {k: 0 for k in RETRO_KINDS}, {}, {}, set(), 0, {k: 0 for k in DROP_KINDS}
     for job in jobs:
         for e in job.get("events", []):
@@ -1621,6 +1687,8 @@ def retro_data(base, days=RETRO_DAYS, floor=None):
             "counts": counts, "passes": passes, "redo": redo, "redo_per_article": round(redo / len(touched), 1) if touched else 0.0,
             "stages": [dict(stages[s], stage=s, label=SHORT.get(s, s or "工程の外")) for s in STAGES + [""] if s in stages],
             "top": top, "repeated": [g for g in top if g["count"] >= 3],
+            "review_misses": [dict(m, jobs=len(m["jobs"])) for m in sorted(misses.values(), key=lambda m: (-m["count"], STAGES.index(m["stage"]), m["point"]))],
+            "handed_on": sorted(handed.values(), key=lambda h: (-h["count"], STAGES.index(h["stage"]), h["point"])),
             "troubles_open": [e for e in troubles if not e.get("resolved_at")],
             "troubles_resolved": sum(1 for e in troubles if e.get("resolved_at") and recent(e.get("resolved_at"))),
             "upkeep": sorted(upkeep.values(), key=lambda u: u["at"], reverse=True)}
@@ -1651,6 +1719,14 @@ def retro_text(r, share=False):
             lines.append(f"  {i}. [{g['stage_label'] or '工程の外'}・{g['label']}] ×{g['count']}（{g['jobs']}記事）{'最新の例：' if free and not share else ''}{example}")
     else:
         lines.append("\nつまずきの記録はありません。")
+    if r.get("review_misses"):
+        lines.append(f"\n上司の差し戻しの内訳（どの確認で×が付いたか。差し戻し {c['review_return']}回のうち、その確認に×が付いた回数）")
+        for i, m in enumerate(r["review_misses"][:12], 1):
+            lines.append(f"  {i}. [{m['label']}] {m['point']} ×{m['count']}（{m['jobs']}記事）")
+    if r.get("handed_on"):
+        lines.append("\n差し戻さずに引き継いだ上司の指摘（次の工程で直し、検品で確かめる。いま作業票に残っている分）")
+        for i, h in enumerate(r["handed_on"][:10], 1):
+            lines.append(f"  {i}. [{h['label']}] {h['point']} ×{h['count']}")
     if r["repeated"]:
         lines.append(f"\n同じつまずきが3回以上：{len(r['repeated'])}種類。「もっと注意する」では直らない。資料・道具・完成条件・役割・記録・権限のどれが足りないかを見直す（rules/learning-log.md）。")
     if r["troubles_open"]:
@@ -1728,7 +1804,8 @@ def balloon_sides(job, page):
     """会話の吹き出しの向き。質問する読者役は左、教える案内役は右。テーマが出力した向きを、公開ページで確かめる。"""
     sides = re.findall(r"c-balloon\s+-bln-(left|right)", page)
     if isinstance(job.get("talk"), dict) and sides and any(side != ("left", "right")[i % 2] for i, side in enumerate(sides)):
-        return ["会話の吹き出しの向きが決まりと違います。質問する読者役のアイコンは左、教える案内役のアイコンは右にしてください"]
+        return ["会話の吹き出しの向きが決まりと違います。質問する読者役のアイコンは左、教える案内役のアイコンは右にしてください。"
+                + BALLOON_FIX + "。公開したまま、接続の記事更新で本文を直します"]
     return []
 
 
@@ -2839,6 +2916,7 @@ def check_write(job, d, run_id=None):
                 errors.append(f"meta.json の description（検索結果に出る説明文）を、60〜130字で、キーワードと答えを入れて書いてください（いま{len(desc)}字）")
         if meta is not None:
             errors.extend(talk_check(job, d, html, meta))
+        errors.extend(talk_sides(job, html))
         run_check(SKILLS / "yamaken-seo-writing/scripts/check_article.py", ["--file", str(article), "--names", ",".join(names + job["keyword"].split()[:1])],
                   d / "checks" / "check_article.json", errors, "本文チェック")
     fc = read_json(d / "facts_check.json", errors, "事実の照合表")
@@ -2876,7 +2954,7 @@ def check_finish(job, d, run_id=None):
         errors.append("article_finished.html（装飾済みの本文）がありません")
     else:
         html = fin.read_text(encoding="utf-8", errors="replace")
-        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html) + decor_check(job, html) + brand_h2_check(job, d, html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {}), decorated=True) + jump_check(html) + talk_decor(job, html) + talk_sides(job, html) + decor_check(job, html) + brand_h2_check(job, d, html)
         args = ["--file", str(fin), "--names", ",".join(names + job["keyword"].split()[:1])] + (["--requests", str(req)] if req.is_file() else [])
         run_check(SKILLS / "yamaken-seo-finish/scripts/check_decoration.py", args, d / "checks" / "check_decoration.json", errors, "装飾チェック")
         if len(DECORATION.findall(html)) < 3:
@@ -3029,7 +3107,7 @@ def check_draft(job, d, run_id=None):
         for needle, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("GPT依頼", "画像依頼の目印"), ("画像候補", "画像候補の目印"), ("装飾候補", "装飾候補の目印")):
             if needle in html:
                 errors.append(f"{label}が本文に残っています。確認済みのものへ置き換えるか、削除してください")
-        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html) + decor_check(job, html) + brand_h2_check(job, d, html)
+        errors += layout_check(html) + intro_check(html, json_file(d / "meta.json", {})) + jump_check(html) + talk_sides(job, html) + decor_check(job, html) + brand_h2_check(job, d, html)
         heads, imgs = len(pictured_h2(html)), len(re.findall(r"<img\b", html, flags=re.I))
         if imgs < heads:
             errors.append(f"本文の画像が{imgs}枚で、H2（{heads}個）より少ないです。全H2に画像を設置してください")
@@ -3130,6 +3208,12 @@ def check_inspect(job, d, run_id):
         c = checks.get(key) if isinstance(checks.get(key), dict) else {}
         if c.get("result") not in ("pass", "fixed") or len(text_of(c.get("note"))) < 8:
             errors.append(f"検品項目「{label}」（{key}）：result を pass か fixed にし、note に確かめた内容を書いてください。満たさない場合は verdict を return にします")
+    seen = {text_of(c.get("id")): c for c in rows(ins.get("carried"))}
+    for c in open_carry(job):
+        got = seen.get(c["id"], {})
+        if got.get("result") not in ("pass", "fixed") or len(text_of(got.get("note"))) < 8:
+            errors.append(f"上司から引き継がれた指摘 {c['id']}（{c['point']}：{c['note'][:50]}）：inspection.json の carried に、result（直っていれば pass、検品で直したら fixed）と note（確かめた内容）を書いてください。"
+                          "直っておらず、検品でも直せないときは verdict を return にします")
     text = strip_tags(final.read_text(encoding="utf-8", errors="replace")) if final.is_file() else ""
     walked = {text_of(w.get("who")): w for w in rows(ins.get("walkthrough"))}
     for x in research_rows(d, "situations"):
@@ -3221,9 +3305,44 @@ def pick(job, salt, basis, pool, n):
     return pool[:n]
 
 
+def round_return(job, stage):
+    """この工程で、いまの回に上司が差し戻した記録（番号, 記録）。検品や担当が工程を戻したあとは数え直す。上司の差し戻しは、工程ごとに1回まで。"""
+    opened = max([text_of(e.get("at")) for e in job.get("events", []) if isinstance(e, dict) and e.get("kind") in ("inspect_return", "self_return")
+                  and e.get("back") in STAGES and STAGES.index(e["back"]) <= STAGES.index(stage)] or [""])
+    hits = [(n, r) for n, r in enumerate(rows(job.get("returns")), 1) if r.get("stage") == stage and text_of(r.get("at")) > opened]   # 時刻は秒まで。同じ秒なら、差し戻しが先
+    return hits[-1] if hits else None
+
+
+def open_carry(job, to=None):
+    """上司から引き継いだ指摘のうち、まだ確かめ終わっていないもの。to を渡すと、その工程で直すものだけ。"""
+    return [c for c in rows(job.get("carry")) if not c.get("done_at") and (to is None or CARRY_TO.get(c.get("from")) == to)]
+
+
+def set_carry(job, stage, notes):
+    """この工程の上司の指摘を、引き継ぎの一覧に入れる（同じ工程の古い分は入れ替える）。"""
+    keep = [c for c in rows(job.get("carry")) if c.get("from") != stage]
+    job["carry"] = keep + [{"id": f"{stage}-{i}", "from": stage, "point": text_of(n.get("point"))[:60], "note": text_of(n.get("note"))[:400], "hard": bool(n.get("hard")), "at": now()}
+                           for i, n in enumerate(rows(notes), 1)]
+
+
+def drop_carry(job, back):
+    """工程を戻したときは、その工程から先の指摘を消す（やり直した成果物を、上司がもう一度確かめる）。"""
+    job["carry"] = [c for c in rows(job.get("carry")) if c.get("from") in STAGES and STAGES.index(c["from"]) < STAGES.index(back)]
+
+
+def carry_lines(notes):
+    return [f"  ・{c['id']}［{SHORT.get(c['from'], c['from'])}｜{c['point']}］{c['note']}" for c in notes]
+
+
 def review_plan(job, d, stage, basis):
     """上司が確かめる対象（items）と質問（questions）を、成果物から作る。"""
     items, questions = [], []
+    prev = round_return(job, stage)
+    if prev:
+        # 2回目の確認：前回の指摘が直ったかだけを見る。確かめる対象を選び直さない（直すたびに別の点で落ちる、をなくす）
+        reasons = [text_of(x) for x in prev[1].get("reasons", []) if text_of(x)] if isinstance(prev[1].get("reasons"), list) else []
+        return [], [{"id": f"fix{i}", "recheck": True, "q": f"前回の指摘が直っているか：{r[:300]}", "answer": None, "note": ""}
+                    for i, r in enumerate(reasons or ["（前回の指摘の記録がない。成果物を読み、公開すると読者が困る間違いが残っていないかを見る）"], 1)]
 
     def add(kind, **fields):
         items.append({"id": f"S{len(items) + 1}", "kind": kind, **fields})
@@ -3348,7 +3467,25 @@ def review_plan(job, d, stage, basis):
                                           "ロゴは、素材として渡した公式のロゴと見比べる。形や文字が崩れたロゴ（別の字に見える、線が欠けている）が1枚でもあれば、作り直す。"
                                           "作り直しは1枚につき1回まで。2回目も公式と同じに出なければ、その画像は写真・ロゴを外した形に切り替えさせる（images.json のその画像に plain と理由。保留にしない）。"
                                           "plain が書いてある画像は、写真・ロゴがないことを差し戻しの理由にせず、正式名称が大きな文字で入り、崩れたロゴや別物の商品が描かれていないことを確かめる"), "answer": None, "note": ""}]
+    # 選ばれた対象のほかに、上司が間違いを見つけたときの出口。これがないと、見つけた間違いを差し戻せない
+    questions.append({"id": "mistake", "q": "上の確認のほかに、公開すると読者が困る間違い（事実・金額・期限・リンク先の誤り、公式との食い違い）を見つけていないか。"
+                                            "見つけていなければ true。見つけたら false にして差し戻す（文章の好みや仕上がりの指摘は、ここに入れない）", "answer": None, "note": ""})
+    for q in questions:
+        if q["id"] in SOFT_POINTS:
+            q["soft"] = True
+            q["q"] = re.sub(r"差し戻す", "指摘する", q["q"]) + "（×でも差し戻さない。note に、どこをどう直すかを具体的に書く）"
+    notes = open_carry(job, stage)
+    if notes and stage in ("write", "finish"):
+        questions.append({"id": "carried", "q": "前の工程から引き継いだ指摘が、この工程の成果物で直っているか（直っていないものが1件でもあれば差し戻す）："
+                                                + "／".join(f"{c['point']}：{c['note']}"[:120] for c in notes[:8]), "answer": None, "note": ""})
     return items, questions
+
+
+REVIEW_RULE = ("照合の項目と〔差し戻し〕の質問は、間違いに当たる確認。1つでも開けない・合わない・満たさないものがあれば verdict を return にし、return_reasons に具体的な指摘を書く（差し戻しは、この工程では1回まで）。"
+               "〔引き継ぎ〕の質問は、仕上がりの確認。満たさなくても差し戻さない：answer を false にして、note にどこをどう直すかを具体的に書く（次の工程の担当へそのまま渡り、そこで直す）。"
+               "間違いに当たる確認がすべて合えば pass。")
+RECHECK_HOW = ("2回目の確認。前回の差し戻しの指摘が直ったかだけを、成果物を自分で開いて確かめる（ほかの点を新しく探さない）。直っていれば answer を true、直っていなければ false にして、note に確かめた内容・残っている点を書く。"
+               "verdict は pass にする（この工程の差し戻しは1回まで。直っていない指摘は、次の工程と検品へ引き継がれる）。")
 
 
 def check_supervisor(job, d, stage, run_id, worker_id, basis):
@@ -3368,7 +3505,7 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
     if not isinstance(rev, dict) or rev.get("basis") != basis or outdated:
         rev = {"is_template": True, "stage": stage, "basis": basis, "build": BUILD, "supervisor_run_id": "", "worker_run_id": "", "self_reason": "",
                "items": items, "questions": questions, "verdict": "", "return_reasons": [],
-               "_確かめ方": HOW[stage] + "。1つでも開けない・合わないものがあれば verdict を return にし、return_reasons に具体的な指摘を書く。すべて合えば pass。basis と、各項目の id・kind・url・file・fact・claim・h2・q は書き換えない。"}
+               "_確かめ方": (RECHECK_HOW if any(q.get("recheck") for q in questions) else HOW[stage] + "。" + REVIEW_RULE) + "basis と、各項目の id・kind・url・file・fact・claim・h2・q は書き換えない。"}
         if job.get("review_level") == "full":
             rev["peer"] = {"run_id": "", "verdict": "", "note": "", "_書き方": "社員Bが別の実行で根拠を照合し、verdict（pass）と note（確かめた内容）を書く"}
         path.parent.mkdir(exist_ok=True)
@@ -3442,10 +3579,23 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
             bad.append(f"{label}が合わない")
     got = {text_of(q.get("id")): q for q in rows(rev.get("questions"))}
     lead = strip_tags(re.split(r"<h2\b", article, maxsplit=1, flags=re.I)[0])
+    carry = []
     for want in questions:
         q, label = got.get(want["id"], {}), f"質問 {want['id']}"
         if not isinstance(q.get("answer"), bool):
             incomplete.append(f"{label}：answer に true／false を書いてください（{want['q']}）")
+        elif want.get("recheck") and len(text_of(q.get("note"))) < 8:
+            incomplete.append(f"{label}：note に、成果物を開いて確かめた内容（直っていないときは、残っている点）を書いてください")
+        elif q["answer"] is False and (want.get("soft") or want.get("recheck")):
+            # 差し戻さない。指摘を、次の工程と検品へ引き継ぐ
+            if len(text_of(q.get("note"))) < 8:
+                incomplete.append(f"{label}：answer が false のときは、note に、どこをどう直すかを具体的に書いてください（次の工程の担当へ、そのまま渡ります）")
+            elif want.get("recheck"):
+                carry.append({"point": "直っていない指摘", "note": want["q"].split("：", 1)[1][:200] + "　→　上司の2回目の確認：" + text_of(q["note"])[:180], "hard": True})
+            else:
+                carry.append({"point": REVIEW_POINTS.get(want["id"], want["id"]), "note": text_of(q["note"])[:380], "hard": False})
+        elif want.get("recheck"):
+            pass
         elif q["answer"] is False:
             bad.append(f"{label}（{want['q']}）が満たされていない")
         elif "quote" in want:
@@ -3455,9 +3605,13 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
         elif len(text_of(q.get("note"))) < 8:
             incomplete.append(f"{label}：note に、そう判断した根拠を書いてください")
     reasons = [text_of(x) for x in rev.get("return_reasons", []) if text_of(x)] if isinstance(rev.get("return_reasons"), list) else []
-    info["reasons"] = reasons
+    info["reasons"], info["carry"] = reasons, carry
     if rev.get("verdict") == "return":
-        if not reasons:
+        if any(q.get("recheck") for q in questions):
+            errors.append("この工程の差し戻しは1回までです。直っていない指摘は、その質問の answer を false にして note に残っている点を書き、verdict は pass にしてください（次の工程と検品へ引き継がれます）")
+        elif not bad:
+            errors.append("差し戻せるのは、間違いに当たる確認（照合の項目と〔差し戻し〕の質問）に×が付いたときだけです。〔引き継ぎ〕の質問の×は、note に具体的な指摘を書いて verdict を pass にします（次の工程で直します）")
+        elif not reasons:
             errors.append("差し戻すときは、return_reasons に具体的な指摘を書いてください")
         return ("invalid" if errors else "return"), errors, info
     if rev.get("verdict") != "pass":
@@ -3488,12 +3642,13 @@ def supervisor_request(job, d, stage, info, line):
         out.append(f"  {i['id']}［{i['kind']}］{target}")
         if i.get("claim"):
             out.append(f"      担当の記録：{i['claim']}")
+    recheck = any(q.get("recheck") for q in info["plan"]["questions"])
     for q in info["plan"]["questions"]:
-        out.append(f"  質問 {q['id']}：{q['q']}")
+        out.append(f"  質問 {q['id']}{'' if recheck else '〔引き継ぎ〕' if q.get('soft') else '〔差し戻し〕'}：{q['q']}")
     out.append(f"""
 やり方
-  1. {HOW[stage]}。
-  2. 1つでも開けない・合わないものがあれば verdict を return にし、return_reasons に具体的な指摘を書く。すべて合えば pass にする。
+  1. {RECHECK_HOW if recheck else HOW[stage] + '。'}
+  2. {'すべての質問に answer と note を書き、verdict を pass にする。' if recheck else REVIEW_RULE}
   3. supervisor_run_id に上司の実行IDを書き、is_template を false にして、同じ submit をもう一度実行する。
 
 記入するファイル
@@ -3505,7 +3660,7 @@ def supervisor_note(job):
     if not supervised(job):
         return "上司確認なし"
     done = [p["supervisor"] for p in job["passes"] if not p.get("superseded") and p.get("supervisor")]
-    extra = [f"{label}{n}" for label, n in (("同じ実行", sum(1 for x in done if x.get("mode") == "self")), ("差し戻し", len(job.get("returns", [])))) if n]
+    extra = [f"{label}{n}" for label, n in (("同じ実行", sum(1 for x in done if x.get("mode") == "self")), ("差し戻し", len(job.get("returns", []))), ("引き継いだ指摘", len(open_carry(job)))) if n]
     return f"上司確認{len(done)}/{len(SUPERVISED)}" + (f"（{'・'.join(extra)}）" if extra else "")
 
 
@@ -3590,6 +3745,7 @@ def seed(job, d, stage):
     elif stage == "inspect":
         put("inspection.json", {"is_template": True, "run_id": "", "agent_id": "", "article_sha256": "",
                                 "checks": {k: {"result": "", "note": "", "_確かめること": v} for k, v in INSPECTION_CHECKS.items()},
+                                "carried": [{"id": c["id"], "point": c["point"], "said": c["note"], "result": "", "note": ""} for c in open_carry(job)],
                                 "walkthrough": [{"who": text_of(x.get("who")), "wants": text_of(x.get("wants")), "quote": "", "unclear": ""} for x in research_rows(d, "situations")],
                                 "_walkthroughの書き方": "読者の状況（who）ごとに、その人になったつもりで記事を読む。次に何をすればよいかが分かる本文の一文を quote にそのまま写す。分からないことが残れば unclear に書き、verdict を return にする",
                                 "verdict": "", "return_to": None, "return_reasons": []})
@@ -3618,7 +3774,7 @@ def talk_line(job):
   ・見出しのすぐ下の本文は、結論から書く（あとの会話で答えるから本文では省く、をしない）。会話を消しても記事が成り立つようにする。
   ・案内役の返事の中の答えの語（できる・できない、金額、期限、押す場所）に、赤太字・太字・黄色マーカーを入れる（装飾は仕上げの工程で付ける）。
   ・吹き出しの中には、話す言葉だけを書く。「{reader}：」「{guide}：」のような名前・コロン・【名前】を入れない（だれの言葉かは、吹き出しの向きで分かる）。
-  ・会話は、テーマのふきだしブロックで書く。SWELLなら <!-- wp:loos/balloon … -->。ほかのテーマは、ふきだしの前後を <!-- talk:reader -->…<!-- /talk --> と <!-- talk:guide -->…<!-- /talk --> で囲む。
+  ・会話は、テーマのふきだしブロックで書く。SWELLなら <!-- wp:loos/balloon … -->（読者役は左、案内役は右。案内役のブロックにだけ "balloonAlign":"right" を付ける）。ほかのテーマは、ふきだしの前後を <!-- talk:reader -->…<!-- /talk --> と <!-- talk:guide -->…<!-- /talk --> で囲む。
   ・meta.json の talk に、見出し（H2・H3）ごとに {{"heading": 見出しの文, "reader": 読者役の言葉, "guide": 案内役の返事, "basis": もとにした疑問（reader_questions・paa・lsi・situations・conditions の文をそのまま）}} を書く。"""
 
 
@@ -3677,6 +3833,12 @@ def brief(job, d):
     if stage in PRODUCTION[1:]:
         done += (f"\n前の工程の成果物（根拠・本文など）に誤りを見つけたら、この工程で取りつくろわない。その工程へ戻してやり直す（合格の記録は消えない）："
                  f"\n  {me} back --job {d} --to <戻る工程：{'／'.join(PRODUCTION[:PRODUCTION.index(stage)])}> --reason \"<どこが・どう違っていたか>\" --run-id <この実行のID>")
+    notes = open_carry(job) if stage == "inspect" else open_carry(job, stage)
+    if notes and stage == "inspect":
+        head += (f"\n【上司から引き継がれた指摘：{len(notes)}件】制作の途中で上司が付けた指摘です。1件ずつ、いまの本文・画像で直っているかを確かめ、inspection.json の carried に、"
+                 "result（直っていれば pass、検品で直したら fixed）と note（確かめた内容）を書く。直っておらず、検品でも直せないものがあれば、verdict を return にする。\n" + "\n".join(carry_lines(notes)))
+    elif notes and stage in CARRY_HOW:
+        head += (f"\n【上司から引き継いだ指摘：{len(notes)}件】前の工程の確認で付いた指摘です。この工程で、先に直してから進めます（{CARRY_HOW[stage]}）。\n" + "\n".join(carry_lines(notes)))
     came = next((b for b in reversed(job.get("backs", [])) if b.get("to") == stage and not b.get("cleared")), None)
     if came:
         head += (f"\n【やり直し】{LABELS[came['from']]}の途中で、この工程の成果物に誤りが見つかりました：{came['reason']}"
@@ -3790,6 +3952,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   display の確かめ方：WordPressにログインしているブラウザがあれば、下書きのプレビューを、PCの幅とスマホの幅（390px前後）で開く。
     ログインしていない（プレビューが404やログイン画面になる）ときは、自前の中継の preview_post が返すURL（20分有効）を、同じ2つの幅で開いて確かめる。
     このURLは、同じサイトの公開ページの見た目（テーマのCSS）に、下書きの本文・タイトル・アイキャッチを入れて表示する。スクリプトは動かないので、目次・開閉などの動きとアイコンは対象外。
+    会話の吹き出しは、読者役が左・案内役が右に出ているかも見る（違っていたら、公開の前に本文のブロックの設定を直す）。
     note に、どちらの方法で、どの幅で確かめたかを書く。URLそのものは、記事にも記録にも書かない。
     どちらの方法も使えないときは pass にしない。trouble --kind access --floor <サイト名> --block inspect で残して、次の記事へ進む（本人へのお願いは、1日のまとめで1回だけ）。
   誤字・リンク切れ・altなど意味を変えない不備は、その場で直して result を fixed にする。
@@ -3980,6 +4143,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・すべての画像に alt を設定する。カテゴリーを設定する（未分類にしない）。スラッグは決めたものをそのまま使う（投稿IDや番号を足さない）。
   ・同じサイトの関連記事へ、本文の流れに合う場所で2本以上リンクする。関係する記事を探すときは、同じカテゴリーの一覧とサイト内検索を見る。それでもなければ、wordpress.json の internal_links_shortfall に理由を、internal_links_checked に確かめたページのURLを3つ以上書く。
   ・wordpress.json に、categories（設定したカテゴリー名）と slug（保存したスラッグ）を書く。
+  ・合うカテゴリーがサイトにないときは、本人の返事を待たずに、サイトの既存のカテゴリーの付け方（名前の粒度・スラッグの形）に合わせて1つ足して使う（自前の中継なら set_post_fields の create_missing_categories を yes）。
+    足したカテゴリーの名前とスラッグを wordpress.json の category_added に書き、1日のまとめで報告する。
+  ・画像のアップロードが、接続先ではなく実行環境の理由で通らないとき（自前の中継の日本語の説明がない返事。例：INVALID_ARGUMENT）は、同じ画像を送り直して待たない。
+    自前の中継の upload_ticket で送り先URL（15分・1回だけ有効）をもらい、作業環境から画像ファイルの中身をそのURLへ直接送る。URLは記事にも記録にも書かない。
   ・verified_on に、本文の事実を最後に確かめた日を書く。内容を確かめた日と、記事を更新した日は別に記録する。
   ・内容を変えずに、タイトルの年月や更新日だけを新しくしない。作り直しのときは、変えた点を change_note に書く。"""
     if stage in ("finish", "images"):
@@ -4334,13 +4501,18 @@ def submit(a):
             if state == "return":
                 returns = job.setdefault("returns", [])
                 (d / "reviews" / f"{stage}.json").replace(d / "reviews" / f"{stage}-returned-{len(returns) + 1}.json")
-                returns.append({"stage": stage, "at": now(), "run_id": run_id, "worker_run_id": review["worker_run_id"], "reasons": review["reasons"], "basis": basis, "build": BUILD})
+                returns.append({"stage": stage, "at": now(), "run_id": run_id, "worker_run_id": review["worker_run_id"], "reasons": review["reasons"], "basis": basis, "build": BUILD,
+                                "soft": review.get("carry", [])})
                 log(job, "review_return", stage, run_id=run_id, worker_run_id=review["worker_run_id"], reasons=review["reasons"])
                 write_json(d / "job.json", job)
                 print(f"↩ 上司の差し戻し：工程{STAGES.index(stage) + 1}/{len(STAGES)} {LABELS[stage]} をやり直します。上司は、次の指摘を言い換えずに担当へ渡します。")
                 for r in review["reasons"]:
                     print("  - " + r)
-                print("直ったら、同じ submit をもう一度実行します（確かめる対象は選び直されます）。")
+                if review.get("carry"):
+                    print("あわせて、仕上がりの指摘（差し戻しの理由ではない。今回直せるものは直す。残りは次の工程へ引き継がれる）")
+                    for c in review["carry"]:
+                        print(f"  ・{c['point']}：{c['note']}")
+                print("直ったら、同じ submit をもう一度実行します。次の確認は、上の差し戻しの指摘が直ったかだけを見ます（この工程の差し戻しは1回まで。直らなかった指摘は、次の工程と検品へ引き継がれます）。")
                 if job["attempts"][stage] >= 3:
                     print(f"\n同じ工程で{job['attempts'][stage]}回やり直しています。直せない場合は、基準をゆるめずに hold で保留にし、理由を書いて次の記事へ進んでください（止まらない）。")
                 return 1
@@ -4375,6 +4547,16 @@ def submit(a):
         entry["article_sha256"] = sha(d / "article_final.html")
     if review is not None:
         entry["supervisor"] = {k: v for k, v in review.items() if k != "plan"}
+        # 上司の指摘を引き継ぐ：仕上がりの指摘（1回目の差し戻しのときの分も）と、2回目の確認で直っていなかった指摘
+        went = round_return(job, stage)
+        notes = (rows(went[1].get("soft")) if went else []) + rows(review.get("carry"))
+        answers = {text_of(q.get("id")): q.get("answer") for q in rows(json_file(d / "reviews" / f"{stage}.json", {}).get("questions"))}
+        if answers.get("carried") is True:
+            for c in open_carry(job, stage):
+                c["done_at"] = now()   # 前の工程から引き継いだ指摘は、この工程で直ったと上司が確かめた
+        set_carry(job, stage, notes)
+        if notes:
+            flags.append(f"上司の指摘{len(notes)}件を、{LABELS[CARRY_TO[stage]]}と検品へ引き継ぎ（{'・'.join(dict.fromkeys(n['point'] for n in notes))[:80]}）")
     job["passes"].append(entry)
     if came:
         came["cleared"] = True
@@ -4385,6 +4567,7 @@ def submit(a):
                 p["superseded"] = True
         entry["superseded"] = True
         job["stage"] = back
+        drop_carry(job, back)
         log(job, "inspect_return", "inspect", run_id=run_id, back=back, reasons=summary["reasons"])
         (d / "inspection.json").replace(d / f"inspection-returned-{len(job['passes'])}.json")
         write_json(d / "job.json", job)
@@ -4428,6 +4611,20 @@ def submit(a):
     return 0
 
 
+def category_notes(pairs):
+    """合うカテゴリーがなくて足したもの（wordpress.json の category_added）。本人の返事を待たずに足すかわりに、まとめで必ず見えるようにする。"""
+    out = []
+    for job, d in pairs:
+        made = json_file(Path(d) / "wordpress.json", {}).get("category_added")
+        for row in made if isinstance(made, list) else [made] if made else []:
+            name = text_of(row.get("name") if isinstance(row, dict) else row)
+            slug = text_of(row.get("slug")) if isinstance(row, dict) else ""
+            note = f"{job['floor_id']}「{name[:30]}」" + (f"（{slug[:40]}）" if slug else "")
+            if name and note not in out:
+                out.append(note)
+    return out
+
+
 def cmd_status(a):
     if a.open:
         me, found = f"python3 {Path(__file__).resolve()}", []
@@ -4447,16 +4644,20 @@ def cmd_status(a):
         print(agent_note(load_plan(Path(a.jobs_dir).expanduser().resolve())))
         return 0
     if a.job:
-        jobs = [load_job(Path(a.job).expanduser())]
+        pairs = [(load_job(Path(a.job).expanduser()), Path(a.job).expanduser())]
     else:
-        jobs = [load_job(p.parent) for p in sorted(Path(a.jobs_dir).expanduser().glob("*/job.json"))]
+        pairs = [(load_job(p.parent), p.parent) for p in sorted(Path(a.jobs_dir).expanduser().glob("*/job.json"))]
         if a.since:
-            jobs = [j for j in jobs if j["updated_at"][:10] >= a.since]
+            pairs = [x for x in pairs if x[0]["updated_at"][:10] >= a.since]
+    jobs = [j for j, _ in pairs]
     if a.json:
         print(json.dumps([{"job_id": j["job_id"], "floor_id": j["floor_id"], "keyword": j["keyword"], "stage": j["stage"], "state": j["state"],
                            "research": research_line(j), "supervisor": supervisor_note(j), "updated_at": j["updated_at"]} for j in jobs], ensure_ascii=False, indent=2))
     else:
         print("\n".join(status_line(j) for j in jobs) or "作業票はありません")
+        added = category_notes(pairs)
+        if added:
+            print("足したカテゴリー（1日のまとめに載せる。本人が違う名前を望んだら、あとから直す）：" + "、".join(added))
     return 0
 
 
@@ -4714,6 +4915,7 @@ def cmd_back(a):
     job.setdefault("backs", []).append({"from": cur, "to": to, "at": now(), "run_id": a.run_id.strip(), "reason": reason, "basis": dict((prior or {}).get("files") or {})})
     job["stage"] = to
     job["updated_at"] = now()
+    drop_carry(job, to)
     log(job, "self_return", cur, run_id=a.run_id.strip(), back=to, reasons=[reason])
     write_json(d / "job.json", job)
     print(f"↩ 工程を戻しました：「{LABELS[to]}」からやり直します（{LABELS[cur]}の途中で見つけた誤り：{reason}）。")
