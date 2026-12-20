@@ -23,17 +23,24 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 MAX_HTML, MAX_ASSET, MAX_TOTAL, MAX_ASSETS = 3 * 1024 * 1024, 8 * 1024 * 1024, 60 * 1024 * 1024, 120
+CURL_LATER = {5, 6, 7, 18, 28, 35, 52, 55, 56}   # curl の終了コードのうち、つながらない・時間切れ・途中で切れた
+WAITS = (2, 6)                                   # 取り直す前に待つ秒数（2回まで）
 UA = "ai-office-preview-offline/1.0"   # 道具の名前を名乗る。ブラウザに見せかけない
 IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/svg+xml": ".svg", "image/avif": ".avif", "image/x-icon": ".ico"}
 
 
 class Stop(Exception):
     pass
+
+
+class Later(Stop):
+    """時間切れ・接続の失敗。相手に断られたのではないので、少し待って取り直してよい。"""
 
 
 class HttpsOnly(urllib.request.HTTPRedirectHandler):
@@ -57,10 +64,20 @@ def fetch(url, limit):
     """https のURLを取得する。(中身, Content-Type)。URLは表示しない。
 
     取得は curl（なければ Python）で行い、道具の名前をそのまま名乗る。ブラウザに見せかけない。断られたとき（HTTP 403 など）は、
-    名乗りを変えて取り直さず、そこで止める。
+    名乗りを変えて取り直さず、そこで止める。時間切れ・接続の失敗だけ、少し待って2回まで取り直す。
     """
     if urllib.parse.urlsplit(url).scheme != "https":
         raise Stop("https 以外のURLは取得しません")
+    for n in range(len(WAITS) + 1):
+        try:
+            return fetch_once(url, limit)
+        except Later as e:
+            if n == len(WAITS):
+                raise Stop(f"{e}（{n + 1}回試した）")
+            time.sleep(WAITS[n])
+
+
+def fetch_once(url, limit):
     curl = shutil.which("curl")
     if curl:
         done = subprocess.run([curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", "40", "--max-filesize", str(limit),
@@ -69,6 +86,8 @@ def fetch(url, limit):
         code, _, kind = tail.decode("utf-8", "replace").partition(" ")
         if done.returncode == 63:
             raise Stop("大きすぎます")
+        if done.returncode in CURL_LATER:
+            raise Later("時間切れ・接続の失敗")
         if done.returncode == 0 and code.isdigit():
             if code != "200":
                 raise Stop(f"HTTP {code}")
@@ -83,6 +102,8 @@ def fetch(url, limit):
             kind = res.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
         raise Stop(f"HTTP {e.code}")
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        raise Later("時間切れ・接続の失敗")
     except Exception as e:
         raise Stop(f"取得できません（{type(e).__name__}）")
     if len(data) > limit:
@@ -91,8 +112,8 @@ def fetch(url, limit):
 
 
 class Saver:
-    def __init__(self, out):
-        self.out, self.assets, self.total, self.failed = out, {}, 0, []
+    def __init__(self, out, fresh=False):
+        self.out, self.assets, self.total, self.failed, self.fresh, self.reused = out, {}, 0, [], fresh, 0
 
     def keep(self, url, kind_hint):
         """素材を保存して、index.html からの相対パスを返す。取れないものは元のURLのまま残さず、空にする（通信させない）。"""
@@ -102,6 +123,15 @@ class Saver:
             self.failed.append((host_of(url), "上限に達したため保存しない"))
             self.assets[url] = ""
             return ""
+        key = hashlib.sha256(url.encode()).hexdigest()[:16]
+        if kind_hint != "css" and not self.fresh:
+            # 前の実行で取れた画像は、そのまま使う（スタイルシートは、中の参照をたどり直すので毎回取る）
+            had = next((f for f in sorted((self.out / "assets").glob(key + ".*")) if f.suffix != ".css" and f.stat().st_size > 0), None)
+            if had:
+                self.assets[url] = f"assets/{had.name}"
+                self.total += had.stat().st_size
+                self.reused += 1
+                return self.assets[url]
         try:
             data, ctype = fetch(url, MAX_ASSET)
         except Stop as e:
@@ -112,7 +142,7 @@ class Saver:
         ext = ".css" if kind_hint == "css" else IMAGE_EXT.get(ctype) or (os.path.splitext(urllib.parse.urlsplit(url).path)[1].lower()[:6] or ".bin")
         if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext) or ext in (".js", ".mjs", ".html", ".htm", ".php"):
             ext = ".bin"
-        name = f"assets/{hashlib.sha256(url.encode()).hexdigest()[:16]}{ext}"
+        name = f"assets/{key}{ext}"
         self.assets[url] = name                      # CSSの中の参照が自分を指していても、止まらないよう先に登録する
         if kind_hint == "css":
             data = self.css(data.decode("utf-8", "replace"), url, inside=True).encode("utf-8")
@@ -137,7 +167,7 @@ class Saver:
         return CSS_REF.sub(one, text)                # 1回で書き換える（書き換えた参照を、もう一度たどらない）
 
 
-def save_page(url, out):
+def save_page(url, out, fresh=False):
     out = Path(out).expanduser().resolve()
     (out / "assets").mkdir(parents=True, exist_ok=True)
     try:
@@ -153,7 +183,7 @@ def save_page(url, out):
     page = re.sub(r"<script\b.*?</script\s*>", "", page, flags=re.I | re.S)          # スクリプトは保存しない・動かさない
     page = re.sub(r"<(?:iframe|object|embed)\b.*?(?:</(?:iframe|object)\s*>|/?>)", "", page, flags=re.I | re.S)
     page = re.sub(r"<link\b(?=[^>]*\brel\s*=\s*['\"]?(?:preload|prefetch|preconnect|dns-prefetch|modulepreload|manifest)\b)[^>]*>", "", page, flags=re.I)
-    saver = Saver(out)
+    saver = Saver(out, fresh)
 
     def absolute(value):
         target = urllib.parse.urljoin(base, html.unescape(value.strip()))
@@ -161,8 +191,8 @@ def save_page(url, out):
 
     def link(m):
         tag = m.group(0)
-        if not re.search(r"\brel\s*=\s*['\"]?[^'\">]*stylesheet", tag, flags=re.I):
-            return ""                                 # アイコン・別形式の案内などは、表示の確認に要らない
+        if not re.search(r"\brel\s*=\s*['\"]?[^'\">]*stylesheet", tag, flags=re.I) or re.search(r"\bmedia\s*=\s*(['\"])\s*print\s*\1", tag, flags=re.I):
+            return ""                                 # アイコン・別形式の案内・印刷用のスタイルシートは、表示の確認に要らない
         href = re.search(r"\bhref\s*=\s*(['\"])(.*?)\1", tag, flags=re.I | re.S)
         target = absolute(href.group(2)) if href else ""
         local = saver.keep(target, "css") if target else ""
@@ -218,10 +248,11 @@ def main():
     ap.add_argument("--url", required=True, help="表示確認のURL（https）。画面にもファイルにも残さない")
     ap.add_argument("--out", required=True, help="保存先のフォルダー（例：<作業票>/preview）")
     ap.add_argument("--widths", default="390,1280", help="スクリーンショットを撮る幅（Playwright があるときだけ）。既定は 390,1280")
+    ap.add_argument("--fresh", action="store_true", help="前の実行で保存した画像を使わず、すべて取り直す")
     a = ap.parse_args()
     try:
         widths = [int(x) for x in a.widths.split(",") if x.strip()]
-        out, saver = save_page(a.url.strip(), a.out)
+        out, saver = save_page(a.url.strip(), a.out, a.fresh)
     except Stop as e:
         print(f"保存できませんでした：{e}")
         return 1
@@ -230,11 +261,13 @@ def main():
         return 1
     index = out / "index.html"
     saved = sum(1 for v in saver.assets.values() if v)
-    print(f"保存しました：{index}（取得元 {host_of(a.url)}｜スタイルシートと画像 {saved}個・{saver.total // 1024}KB）")
+    print(f"保存しました：{index}（取得元 {host_of(a.url)}｜スタイルシートと画像 {saved}個・{saver.total // 1024}KB" + (f"｜うち前の実行の画像 {saver.reused}個" if saver.reused else "") + "）")
     if saver.failed:
         print(f"取れなかった素材：{len(saver.failed)}個（表示の確認では、その部分が出ません）")
-        for where, why in saver.failed[:8]:
+        for where, why in saver.failed[:20]:
             print(f"  ・{where}：{why}")
+        if any("時間切れ" in why for _, why in saver.failed):
+            print("時間切れの素材があります。少し待って、同じコマンドをもう一度実行してください（表示確認のURLが期限内なら同じURLで）。取れた画像はそのまま使い、取れなかったものだけ取り直します。")
     made = shots(index, widths)
     for target in made:
         print(f"スクリーンショット：{target}")

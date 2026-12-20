@@ -21,6 +21,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><base href="https://s
 <link rel="stylesheet" href="/wp-content/themes/swell/style.css?ver=2">
 <link rel="preload" href="https://shop.example.jp/font.woff2" as="font">
 <link rel="icon" href="/favicon.ico">
+<link rel='stylesheet' id='print-css' href='/wp-content/themes/swell/print.css' media='print' />
 <style>.hero{background:url('/img/bg.png')} .x{background:url(data:image/gif;base64,AAAA)}</style>
 <script>location.href="https://evil.example.com/"</script>
 </head><body>
@@ -86,7 +87,8 @@ class PreviewOfflineTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         page = (self.out / "index.html").read_text(encoding="utf-8")
         # スクリプト・base・埋め込み・先読みは残さない
-        for gone in ("<script", "<base", "<iframe", "evil.example.com", "preload", "favicon", "srcset", "sizes="):
+        self.assertFalse(any(u.endswith("print.css") for u in self.asked), "印刷用のスタイルシートは取らない")
+        for gone in ("<script", "<base", "<iframe", "evil.example.com", "preload", "favicon", "srcset", "sizes=", "print"):
             self.assertNotIn(gone, page)
         # 残っている参照は、保存したファイルか data: だけ（外へつながる参照がない）
         import html as _html
@@ -187,6 +189,61 @@ class PreviewOfflineTests(unittest.TestCase):
         with self.assertRaises(po.Stop):
             po.fetch(URL, 1000)
         self.assertEqual(opened[0].get_header("User-agent"), po.UA)
+
+    def test_timeouts_are_retried_and_a_second_run_only_fetches_what_is_missing(self):
+        # サイトの応答が遅くて時間切れになることがある。断られたのではないので、少し待って取り直す。もう一度実行すれば、取れた画像はそのまま使う
+        po.fetch = self.real
+        waits, calls = [], []
+
+        def slow_then_ok(cmd, capture_output=True):
+            calls.append(cmd)
+            class Done:
+                returncode = 28 if len(calls) < 3 else 0
+                stdout = b"" if len(calls) < 3 else b"body{}\n200 text/css"
+            return Done()
+        real_run, real_which, real_sleep = po.subprocess.run, po.shutil.which, po.time.sleep
+        po.subprocess.run, po.shutil.which, po.time.sleep = slow_then_ok, (lambda name: "/usr/bin/curl"), waits.append
+        self.addCleanup(lambda: (setattr(po.subprocess, "run", real_run), setattr(po.shutil, "which", real_which), setattr(po.time, "sleep", real_sleep)))
+        self.assertEqual(po.fetch("https://shop.example.jp/a.css", 1000), (b"body{}", "text/css"))
+        self.assertEqual((len(calls), waits), (3, [2, 6]))
+        calls.clear(); waits.clear()
+
+        def always_slow(cmd, capture_output=True):
+            calls.append(cmd)
+            class Done:
+                returncode = 28
+                stdout = b""
+            return Done()
+        po.subprocess.run = always_slow
+        with self.assertRaises(po.Stop) as stop:
+            po.fetch("https://shop.example.jp/a.css", 1000)
+        self.assertEqual(str(stop.exception), "時間切れ・接続の失敗（3回試した）")
+        self.assertEqual(len(calls), 3)
+        # 2回目の実行：取れた画像は取り直さない。取れなかった画像だけ取りに行く。スタイルシートは毎回取る
+        po.subprocess.run, po.shutil.which, po.time.sleep = real_run, real_which, real_sleep
+        missing = dict(FILES)
+        late = missing.pop("https://shop.example.jp/img/pic.png")
+
+        def fake(url, limit):
+            self.asked.append(url)
+            if url not in missing:
+                raise po.Stop("時間切れ・接続の失敗（3回試した）")
+            return missing[url]
+        po.fetch = fake
+        code, out = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertIn("pic.png：時間切れ・接続の失敗（3回試した）", out)
+        self.assertIn("時間切れの素材があります。少し待って、同じコマンドをもう一度実行してください", out)
+        missing["https://shop.example.jp/img/pic.png"] = late
+        self.asked.clear()
+        code, out = self.run_main()
+        self.assertEqual(code, 0)
+        images = [u for u in self.asked if not u.endswith(".css") and "style.css" not in u and u != URL]
+        self.assertEqual(sorted(images), ["https://shop.example.jp/img/missing.png", "https://shop.example.jp/img/pic.png"])
+        self.assertIn("うち前の実行の画像", out)
+        self.assertNotIn("pic.png：", out)
+        page = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(page, r'<img src="assets/[0-9a-f]{16}\.png" alt="絵">')
 
     def test_saved_page_opens_offline_at_phone_and_pc_widths(self):
         try:
