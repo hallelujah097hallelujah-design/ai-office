@@ -30,10 +30,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 MAX_HTML, MAX_ASSET, MAX_TOTAL, MAX_ASSETS = 3 * 1024 * 1024, 8 * 1024 * 1024, 60 * 1024 * 1024, 120
 CURL_LATER = {5, 6, 7, 18, 28, 35, 52, 55, 56}   # curl の終了コードのうち、つながらない・時間切れ・途中で切れた
 WAITS = (2, 6)                                   # 取り直す前に待つ秒数（2回まで）
+PARALLEL = 5                                     # ページの画像とスタイルシートを、同時に取る本数。1つずつ取ると、遅い回線（1枚3秒など）では時間の上限までに終わらない
 BUDGET = 50                                      # 1回の実行で取得に使う秒数の目安。超えたら残りは次の実行に回す（実行環境の時間切れで、何も残らないのを防ぐ）
 DEADLINE = [None]                                # この実行の締切（time.monotonic の値）。None は締切なし
 UA = "ai-office-preview-offline/1.0"   # 道具の名前を名乗る。ブラウザに見せかけない
@@ -129,6 +131,40 @@ def fetch_once(url, limit):
 class Saver:
     def __init__(self, out, fresh=False):
         self.out, self.assets, self.total, self.failed, self.fresh, self.reused, self.late = out, {}, 0, [], fresh, 0, 0
+        self.ready = {}                              # 先に同時に取っておいた素材。URL → (中身, Content-Type) か、取れなかった理由（Stop）
+
+    def kept(self, url, kind_hint):
+        """前の実行で保存できた素材。画像はそのファイル、スタイルシートは取得したままの中身（中の参照は、毎回たどり直す）。"""
+        if self.fresh:
+            return None
+        key = hashlib.sha256(url.encode()).hexdigest()[:16]
+        if kind_hint == "css":
+            raw = self.out / "assets" / f"{key}.rawcss"
+            return raw if raw.is_file() and raw.stat().st_size > 0 else None
+        return next((f for f in sorted((self.out / "assets").glob(key + ".*")) if f.suffix not in (".css", ".rawcss") and f.stat().st_size > 0), None)
+
+    def prefetch(self, wanted):
+        """ページの画像とスタイルシートを、数本ずつ同時に取っておく。前の実行で取れたものは取らない。時間の上限を過ぎたら、残りは取りに行かない。"""
+        todo = []
+        for url, kind_hint in wanted:
+            if url and url not in todo and url not in self.ready and not self.kept(url, kind_hint):
+                todo.append(url)
+        todo = todo[:MAX_ASSETS]
+        if PARALLEL < 2 or len(todo) < 2:
+            return
+
+        def one(url):
+            left = time_left()
+            if left is not None and left <= 0:
+                return url, None                     # 時間の上限。keep が「取りに行っていない」と数える
+            try:
+                return url, fetch(url, MAX_ASSET)
+            except Stop as e:
+                return url, e
+        with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+            for url, got in pool.map(one, todo):
+                if got is not None:
+                    self.ready[url] = got
 
     def keep(self, url, kind_hint):
         """素材を保存して、index.html からの相対パスを返す。取れないものは元のURLのまま残さず、空にする（通信させない）。"""
@@ -139,26 +175,35 @@ class Saver:
             self.assets[url] = ""
             return ""
         key = hashlib.sha256(url.encode()).hexdigest()[:16]
-        if kind_hint != "css" and not self.fresh:
-            # 前の実行で取れた画像は、そのまま使う（スタイルシートは、中の参照をたどり直すので毎回取る）
-            had = next((f for f in sorted((self.out / "assets").glob(key + ".*")) if f.suffix != ".css" and f.stat().st_size > 0), None)
-            if had:
-                self.assets[url] = f"assets/{had.name}"
-                self.total += had.stat().st_size
-                self.reused += 1
-                return self.assets[url]
-        left = time_left()
-        if left is not None and left <= 0:
-            self.late += 1                           # 時間の上限。取りに行かない（次の実行で続きから取る）
-            self.failed.append((host_of(url) + "/…" + urllib.parse.urlsplit(url).path[-30:].lstrip("/"), "この実行の時間の上限"))
+        had, got = self.kept(url, kind_hint), self.ready.pop(url, None)
+        if had and kind_hint != "css":
+            # 前の実行で取れた画像は、そのまま使う
+            self.assets[url] = f"assets/{had.name}"
+            self.total += had.stat().st_size
+            self.reused += 1
+            return self.assets[url]
+        if had:
+            # 前の実行で取れたスタイルシートは、取り直さない（毎回取り直すと、遅い回線では、それだけで時間の上限に達し、画像まで進まない）。中の参照は、下でたどり直す
+            data, ctype = had.read_bytes(), "text/css"
+        elif isinstance(got, Stop):
+            self.failed.append((host_of(url) + "/…" + urllib.parse.urlsplit(url).path[-30:].lstrip("/"), str(got)))
             self.assets[url] = ""
             return ""
-        try:
-            data, ctype = fetch(url, MAX_ASSET)
-        except Stop as e:
-            self.failed.append((host_of(url) + "/…" + urllib.parse.urlsplit(url).path[-30:].lstrip("/"), str(e)))
-            self.assets[url] = ""
-            return ""
+        elif got is not None:
+            data, ctype = got
+        else:
+            left = time_left()
+            if left is not None and left <= 0:
+                self.late += 1                       # 時間の上限。取りに行かない（次の実行で続きから取る）
+                self.failed.append((host_of(url) + "/…" + urllib.parse.urlsplit(url).path[-30:].lstrip("/"), "この実行の時間の上限"))
+                self.assets[url] = ""
+                return ""
+            try:
+                data, ctype = fetch(url, MAX_ASSET)
+            except Stop as e:
+                self.failed.append((host_of(url) + "/…" + urllib.parse.urlsplit(url).path[-30:].lstrip("/"), str(e)))
+                self.assets[url] = ""
+                return ""
         ctype = ctype.split(";")[0].strip().lower()
         ext = ".css" if kind_hint == "css" else IMAGE_EXT.get(ctype) or (os.path.splitext(urllib.parse.urlsplit(url).path)[1].lower()[:6] or ".bin")
         if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext) or ext in (".js", ".mjs", ".html", ".htm", ".php"):
@@ -166,6 +211,8 @@ class Saver:
         name = f"assets/{key}{ext}"
         self.assets[url] = name                      # CSSの中の参照が自分を指していても、止まらないよう先に登録する
         if kind_hint == "css":
+            if not had:
+                (self.out / "assets" / f"{key}.rawcss").write_bytes(data)       # 取得したままの中身。次の実行で取り直さないため
             data = self.css(data.decode("utf-8", "replace"), url, inside=True).encode("utf-8")
         (self.out / name).write_bytes(data)
         self.total += len(data)
@@ -231,6 +278,19 @@ def save_page(url, out, fresh=False):
         local = src if src.startswith("data:") else saver.keep(absolute(src), "image") if src and absolute(src) else ""
         return tag[:4] + f' src="{html.escape(local, quote=True)}"' + tag[4:]
 
+    wanted = []
+    for tag in re.findall(r"<link\b[^>]*>", page, flags=re.I):
+        href = re.search(r"\bhref\s*=\s*(['\"])(.*?)\1", tag, flags=re.I | re.S)
+        if href and re.search(r"\brel\s*=\s*['\"]?[^'\">]*stylesheet", tag, flags=re.I) and not re.search(r"\bmedia\s*=\s*(['\"])\s*print\s*\1", tag, flags=re.I):
+            wanted.append((absolute(href.group(2)), "css"))
+    for tag in re.findall(r"<img\b[^>]*>", page, flags=re.I | re.S):
+        attrs = {a.group(1).lower(): a.group(2)[1:-1] for a in ATTR.finditer(tag)}
+        src = attrs.get("data-src") or attrs.get("data-lazy-src") or attrs.get("src") or ""
+        if not src or (src.startswith("data:") and (attrs.get("data-srcset") or attrs.get("srcset"))):
+            src = (attrs.get("data-srcset") or attrs.get("srcset") or "").split(",")[0].strip().split(" ")[0]
+        if src and not src.startswith("data:"):
+            wanted.append((absolute(src), "image"))
+    saver.prefetch(wanted)
     page = re.sub(r"<link\b[^>]*>", link, page, flags=re.I)
     page = re.sub(r"<(?:img|source)\b[^>]*>", picture, page, flags=re.I | re.S)
     page = re.sub(r"(<style\b[^>]*>)(.*?)(</style\s*>)", lambda m: m.group(1) + saver.css(m.group(2), base) + m.group(3), page, flags=re.I | re.S)

@@ -374,6 +374,9 @@ class StaticCheckTests(unittest.TestCase):
             return files[url]
         po.fetch, po.time.monotonic = fake, lambda: now[0]
         self.addCleanup(lambda: (setattr(po, "fetch", real), setattr(po.time, "monotonic", clock), po.DEADLINE.__setitem__(0, None)))
+        parallel = po.PARALLEL
+        po.PARALLEL = 1                               # 1つずつしか取れない実行環境として確かめる（時計を手で進めるので、同時には取らせない）
+        self.addCleanup(lambda: setattr(po, "PARALLEL", parallel))
         shots = po.shots
         po.shots = lambda index, widths: []
         self.addCleanup(lambda: setattr(po, "shots", shots))
@@ -400,6 +403,103 @@ class StaticCheckTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("エラー0件", out)
         self.assertIn("display を pass にできます", out)
+
+    def test_every_run_being_slow_still_reaches_the_pictures_because_the_stylesheet_is_not_fetched_again(self):
+        """遅い回線で、毎回スタイルシートを取り直すだけで時間の上限に達し、何回実行しても本文の画像まで進まなかった（下書きが検品で止まり続けた）。"""
+        real, clock = po.fetch, po.time.monotonic
+        files = dict(FILES)
+        sheet = "https://shop.example.jp/wp-content/themes/swell/base.css"
+        page = (self.HEAD.replace('href="assets/aaaaaaaaaaaaaaaa.css"', f'href="{sheet}"')
+                + '<h2>見出し</h2><img src="https://shop.example.jp/img/pic.png" alt="1枚目"><img src="https://shop.example.jp/img/bg.png" alt="2枚目">' + "</div></body></html>")
+        files[URL] = (page.encode(), "text/html")
+        files[sheet] = (b"img{max-width:100%}", "text/css")
+        now, asked = [1000.0], []
+
+        def fake(url, limit):
+            asked.append(url)
+            now[0] += 30                              # どの実行でも、1つ取るのに30秒かかる
+            return files[url]
+        po.fetch, po.time.monotonic = fake, lambda: now[0]
+        parallel, shots = po.PARALLEL, po.shots
+        po.PARALLEL, po.shots = 1, lambda index, widths: []
+        self.addCleanup(lambda: (setattr(po, "fetch", real), setattr(po.time, "monotonic", clock), po.DEADLINE.__setitem__(0, None),
+                                 setattr(po, "PARALLEL", parallel), setattr(po, "shots", shots)))
+
+        def go():
+            del asked[:]
+            buf, argv = io.StringIO(), sys.argv
+            sys.argv = ["preview_offline.py", "--url", URL, "--out", str(self.out)]
+            try:
+                with redirect_stdout(buf):
+                    code = po.main()
+            finally:
+                sys.argv = argv
+            return code, buf.getvalue()
+        code, out = go()                              # 1回目：ページとスタイルシートで時間の上限
+        self.assertEqual(asked, [URL, sheet])
+        self.assertIn("2個は取りに行っていません", out)
+        code, out = go()                              # 2回目：スタイルシートは取り直さず、画像を1枚取る
+        self.assertEqual(asked, [URL, "https://shop.example.jp/img/pic.png"])
+        self.assertIn("1個は取りに行っていません", out)
+        self.assertIn("本文の画像が1枚、表示されません", out)
+        code, out = go()                              # 3回目：残りの1枚。全部そろう
+        self.assertEqual(asked, [URL, "https://shop.example.jp/img/bg.png"])
+        self.assertIn("エラー0件", out)
+        self.assertIn("display を pass にできます", out)
+        self.assertIn("max-width:100%", "".join(f.read_text(encoding="utf-8") for f in (self.out / "assets").glob("*.css")))
+        asked_fresh = []
+        po.fetch = lambda url, limit: (asked_fresh.append(url), files[url])[1]
+        sys_argv = sys.argv
+        sys.argv = ["preview_offline.py", "--url", URL, "--out", str(self.out), "--fresh"]
+        try:
+            with redirect_stdout(io.StringIO()):
+                po.main()
+        finally:
+            sys.argv = sys_argv
+        self.assertIn(sheet, asked_fresh)             # --fresh のときは、スタイルシートも取り直す
+
+    def test_pictures_and_stylesheets_are_fetched_several_at_a_time(self):
+        """1枚に3秒かかる回線では、1つずつ取ると16個で約50秒。数本ずつ同時に取って、1回の実行で取りきる。"""
+        import threading
+        import time as real_time
+        files = dict(FILES)
+        pics = [f"https://shop.example.jp/img/p{i}.png" for i in range(8)]
+        sheet = "https://shop.example.jp/wp-content/themes/swell/base.css"
+        page = (self.HEAD.replace('href="assets/aaaaaaaaaaaaaaaa.css"', f'href="{sheet}"')
+                + "<h2>見出し</h2>" + "".join(f'<img src="{u}" alt="{i}枚目">' for i, u in enumerate(pics)) + "</div></body></html>")
+        files[URL] = (page.encode(), "text/html")
+        files[sheet] = (b"img{max-width:100%}", "text/css")
+        for u in pics:
+            files[u] = (PNG, "image/png")
+        lock, state = threading.Lock(), {"now": 0, "peak": 0}
+
+        def fake(url, limit):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            real_time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            if url not in files:
+                raise po.Stop("HTTP 404")
+            return files[url]
+        real, shots = po.fetch, po.shots
+        po.fetch, po.shots = fake, lambda index, widths: []
+        self.addCleanup(lambda: (setattr(po, "fetch", real), setattr(po, "shots", shots), po.DEADLINE.__setitem__(0, None)))
+        buf, argv = io.StringIO(), sys.argv
+        sys.argv = ["preview_offline.py", "--url", URL, "--out", str(self.out)]
+        try:
+            with redirect_stdout(buf):
+                code = po.main()
+        finally:
+            sys.argv = argv
+        out = buf.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertGreaterEqual(state["peak"], 2, "画像を同時に取っていません")
+        self.assertLessEqual(state["peak"], po.PARALLEL)
+        self.assertNotIn("取れなかった素材", out)
+        self.assertGreaterEqual(len([f for f in (self.out / "assets").glob("*.png")]), 8)      # 本文の8枚は、1回の実行で全部そろう
+        self.assertNotIn("表示されません", out)
 
 
 if __name__ == "__main__":
