@@ -13,6 +13,13 @@
   ・取得に時間がかかるときは、約50秒で区切って保存する（--budget）。同じコマンドをもう一度実行すると、取れた画像はそのまま使い、続きから取る。
   ・保存したHTML・CSS・画像を、機械でも確かめる（静的確認。結果は display_static.json）。ブラウザのない実行環境では、これが表示の確認の代わりになる。
 
+作り直し（公開済みの記事の更新）は、WordPressに下書きがなく、表示確認のURLもない。公開中の同じ記事のページに、上書きする前の本文を入れて保存する：
+
+  python3 scripts/preview_offline.py --url '<公開中の記事のURL>' --body <作業票>/article_final.html --out <作業票>/preview
+
+  ・公開中の記事は書き換えない（読むだけ）。テーマの見た目（CSS）のまま、本文の枠（post_content・entry-content）の中身だけを入れ替えて保存する。
+  ・ふきだしなど、WordPressが表示のときに組み立てるブロックは、組み立て前の形で入る。公開の工程で上書きした直後に、公開URLで確かめる。
+
 Python 3.9+。標準ライブラリだけで動く。
 """
 import argparse
@@ -241,7 +248,30 @@ class Saver:
         return CSS_REF.sub(one, text)                # 1回で書き換える（書き換えた参照を、もう一度たどらない）
 
 
-def save_page(url, out, fresh=False):
+BODY_BOX = re.compile(r"<(div|article|section|main)\b[^>]*\bclass\s*=\s*(['\"])(?:(?!\2).)*?(?<![\w-])(?:post_content|entry-content|entry_content)(?![\w-])(?:(?!\2).)*\2[^>]*>", re.I | re.S)
+BUILT_LATER = re.compile(r"<!--\s*wp:loos/balloon\b|<!--\s*wp:[a-z0-9/-]+(?:\s+\{.*?\})?\s*/-->", re.I | re.S)   # WordPressが表示のときに組み立てるブロック（ふきだし・自己完結のブロック）
+
+
+def swap_body(page, new):
+    """ページの本文の枠（post_content・entry-content）の中身を、new に入れ替える。枠が見つからなければ None。
+
+    同じ名前の枠が複数あるとき（記事の上に置いた部品など）は、中身がいちばん長い枠を本文とする。
+    """
+    best = None
+    for m in BODY_BOX.finditer(page):
+        tag, depth = m.group(1).lower(), 1
+        for t in re.finditer(rf"<!--.*?-->|<(/?){tag}\b[^>]*>", page[m.end():], flags=re.I | re.S):
+            if t.group(0).startswith("<!--"):
+                continue                              # コメントの中のタグは数えない
+            depth += -1 if t.group(1) else 1
+            if depth == 0:
+                if best is None or t.start() > best[1] - best[0]:
+                    best = (m.end(), m.end() + t.start())
+                break
+    return None if best is None else page[:best[0]] + "\n" + new + "\n" + page[best[1]:]
+
+
+def save_page(url, out, fresh=False, body=None):
     out = Path(out).expanduser().resolve()
     (out / "assets").mkdir(parents=True, exist_ok=True)
     try:
@@ -257,6 +287,12 @@ def save_page(url, out, fresh=False):
     page = re.sub(r"<script\b.*?</script\s*>", "", page, flags=re.I | re.S)          # スクリプトは保存しない・動かさない
     page = re.sub(r"<(?:iframe|object|embed)\b.*?(?:</(?:iframe|object)\s*>|/?>)", "", page, flags=re.I | re.S)
     page = re.sub(r"<link\b(?=[^>]*\brel\s*=\s*['\"]?(?:preload|prefetch|preconnect|dns-prefetch|modulepreload|manifest)\b)[^>]*>", "", page, flags=re.I)
+    if body is not None:
+        body = re.sub(r"<script\b.*?</script\s*>", "", body, flags=re.I | re.S)
+        body = re.sub(r"<(?:iframe|object|embed)\b.*?(?:</(?:iframe|object)\s*>|/?>)", "", body, flags=re.I | re.S)
+        page = swap_body(page, body)
+        if page is None:
+            raise Stop("公開中のページに、本文の枠（post_content・entry-content）が見つかりません。--url に、同じ記事の公開ページのURLを渡しているか確かめてください")
     saver = Saver(out, fresh)
 
     def absolute(value):
@@ -382,11 +418,14 @@ class Tree(HTMLParser):
 
 
 def body_of(root):
-    """記事の本文が入っている要素。テーマの本文の枠（post_content・entry-content）、なければ article・main・body。"""
+    """記事の本文が入っている要素。テーマの本文の枠（post_content・entry-content）、なければ article・main・body。
+
+    同じ名前の枠が複数あるとき（記事の上に置いた部品など）は、文章がいちばん長い枠を本文とする。
+    """
     for want in ("post_content", "entry-content", "entry_content"):
-        for node in root.walk():
-            if want in node.classes():
-                return node
+        found = [node for node in root.walk() if want in node.classes()]
+        if found:
+            return max(found, key=lambda node: len(node.text()))
     for tag in ("article", "main", "body"):
         for node in root.walk():
             if node.tag == tag:
@@ -465,7 +504,7 @@ def table_width(table):
     return cols, sum(need)
 
 
-def static_check(out, made=()):
+def static_check(out, made=(), source="page"):
     """保存したページを、ブラウザなしで確かめる。見た目そのものは見られないので、崩れの原因になるものを数えて調べる。
 
     errors：そのままでは表示が崩れる・欠けるもの。warnings：崩れてはいないが、読んで判断するもの。
@@ -548,7 +587,11 @@ def static_check(out, made=()):
         need = len(re.findall(r"<img\b", text, flags=re.I))
         if need > len(images):
             warnings.append(f"本文の画像は{need}枚ですが、表示確認のページの本文には{len(images)}枚しか出ていません")
-    return {"method": "static", "final_sha256": final_sha, "shots": [Path(t).name for t in made],
+        later = len(BUILT_LATER.findall(text)) if source == "body" else 0
+        if later:
+            warnings.append(f"WordPressが表示のときに組み立てるブロック（ふきだしなど）が{later}個あります。この確認では組み立て前の形です。"
+                            "公開の工程で上書きした直後に、公開URLで見え方を確かめてください（崩れていたら live_before.html の本文へ戻す）")
+    return {"method": "static", "source": source, "final_sha256": final_sha, "shots": [Path(t).name for t in made],
             "counts": {"images": len(images), "tables": len(tables), "buttons": len(buttons), "balloons": len(balloons), "h2": h2, "stylesheets": len(sheets)},
             "errors": errors, "warnings": warnings}
 
@@ -557,14 +600,29 @@ def main():
     ap = argparse.ArgumentParser(description="表示確認のページを、HTML・CSS・画像ごと手元に保存する（通信なしで開ける）")
     ap.add_argument("--url", required=True, help="表示確認のURL（https）。画面にもファイルにも残さない")
     ap.add_argument("--out", required=True, help="保存先のフォルダー（例：<作業票>/preview）")
+    ap.add_argument("--body", default="", help="作り直し（公開済みの記事の更新）のときだけ。--url に公開中の同じ記事のURLを渡し、その本文の枠に、このファイル（作業票の article_final.html）を入れて保存する")
     ap.add_argument("--widths", default="390,1280", help="スクリーンショットを撮る幅（Playwright があるときだけ）。既定は 390,1280")
     ap.add_argument("--fresh", action="store_true", help="前の実行で保存した画像を使わず、すべて取り直す")
     ap.add_argument("--budget", type=int, default=BUDGET, help=f"取得に使う秒数の目安（既定 {BUDGET}）。超えたら残りは取らずに保存し、次の実行で続きから取る。0 は上限なし")
     a = ap.parse_args()
     DEADLINE[0] = time.monotonic() + a.budget if a.budget > 0 else None
+    body = None
+    if a.body:
+        final = Path(a.out).expanduser().resolve().parent / "article_final.html"
+        given = Path(a.body).expanduser().resolve()
+        if given != final:
+            print(f"--body には、作業票の article_final.html を指定してください（--out は、その作業票の preview フォルダー。いまの --out だと {final}）")
+            return 1
+        try:
+            body = given.read_bytes()[:MAX_HTML + 1].decode("utf-8", "replace")
+        except OSError:
+            body = ""
+        if len(re.sub(r"<[^>]+>|\s+", "", body)) < 50 or len(body) > MAX_HTML:
+            print(f"--body のファイルを読めないか、本文が入っていません：{given}")
+            return 1
     try:
         widths = [int(x) for x in a.widths.split(",") if x.strip()]
-        out, saver = save_page(a.url.strip(), a.out, a.fresh)
+        out, saver = save_page(a.url.strip(), a.out, a.fresh, body)
     except Stop as e:
         print(f"保存できませんでした：{e}")
         return 1
@@ -573,6 +631,8 @@ def main():
         return 1
     index = out / "index.html"
     saved = sum(1 for v in saver.assets.values() if v)
+    if body is not None:
+        print("公開中のページの本文の枠に、上書きする前の本文（article_final.html）を入れました。公開中の記事は書き換えていません。")
     print(f"保存しました：{index}（取得元 {host_of(a.url)}｜スタイルシートと画像 {saved}個・{saver.total // 1024}KB" + (f"｜うち前の実行の画像 {saver.reused}個" if saver.reused else "") + "）")
     if saver.failed:
         print(f"取れなかった素材：{len(saver.failed)}個（表示の確認では、その部分が出ません）")
@@ -589,7 +649,7 @@ def main():
         print(f"スクリーンショット：{target}")
     if not made:
         print("このファイルを、通信なしでブラウザで開けます。幅" + "と幅".join(str(w) for w in widths) + "で開いて、表示を確かめてください。")
-    report = static_check(out, made)
+    report = static_check(out, made, "body" if body is not None else "page")
     (out / "display_static.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     c = report["counts"]
     print(f"静的確認（保存したHTML・CSS・画像を機械で確かめた）：エラー{len(report['errors'])}件・注意{len(report['warnings'])}件"

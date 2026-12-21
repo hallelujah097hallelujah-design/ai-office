@@ -53,6 +53,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -2569,6 +2570,31 @@ def cmd_restore(a):
     return 0
 
 
+DISK_LOW, DISK_OUT = 500, 50   # 作業票の保存先の空き（MiB）。LOW：止まる前に知らせる　OUT：新しい記事を始めない
+
+
+def disk_free(base):
+    """作業票の保存先の空き（MiB）。分からなければ None。"""
+    try:
+        return shutil.disk_usage(base).free // (1024 * 1024)
+    except (OSError, ValueError):
+        return None
+
+
+def disk_note(base):
+    """空きが少ないときの知らせ。空きがなくなってから気づくと、作業票も提出も書けず、全部の記事が止まる。"""
+    free = disk_free(base)
+    if free is None or free >= DISK_LOW:
+        return ""
+    if free < DISK_OUT:
+        return (f"［容量］作業票の保存先の空きが、あと{free}MiBです。このままでは、成果物・作業票・提出の記録を保存できません。"
+                "新しい記事は始めず、進行中の記事の提出を先に終える。"
+                "すぐに、大きいフォルダの上位（名前・大きさ・中身の種類）と、消すと空く量を調べ、本人へのお願いを1回だけ出す（どれを消すと何MiB空くか・消さずに残すものを添える）。"
+                "取り直せる一時ファイル（依存パッケージ・キャッシュ）でも、本人の返事なしには消さない。")
+    return (f"［容量］作業票の保存先の空きが、{free}MiBに減っています（{DISK_LOW}MiBを切ると知らせます）。作業は続ける。"
+            "空きがなくなる前に、大きいフォルダの上位（名前・大きさ・中身の種類）を調べ、1日のまとめで本人へ知らせる（消してよい候補と、空く量を添える）。")
+
+
 def doctor_checks(base, floor):
     """導入チェック。運営Dotの申告ではなく、保存先・ノルマ表・接続の一覧・サイトの応答を、作業票が自分で確かめる。"""
     jobs = all_jobs(base)
@@ -2585,6 +2611,9 @@ def doctor_checks(base, floor):
         probe.write_text(now(), encoding="utf-8")
         probe.unlink()
         add("ok", "作業票の保存先に書ける", str(base))
+        free = disk_free(base)
+        if free is not None and free < DISK_LOW:
+            add("ng" if free < DISK_OUT else "note", "保存先の空き", f"あと{free}MiB。" + ("成果物や作業票を保存できなくなる。空きを作ってから始める" if free < DISK_OUT else "空きがなくなる前に、大きいフォルダを調べて本人へ知らせる"))
     except OSError as exc:
         add("ng", "作業票の保存先に書けない", f"{base}（{type(exc).__name__}）。書き込める場所を --jobs-dir に指定する")
     moved, bk = backup_gap(base)
@@ -3482,6 +3511,11 @@ def check_inspect(job, d, run_id):
             errors.append(f"静的確認にエラーが{len(static['errors'])}件あります（{text_of(static['errors'][0])[:60]}）。直してから、preview_offline.py をもう一度実行してください")
         elif not final.is_file() or static.get("final_sha256") != sha(final):
             errors.append("静的確認のあとで article_final.html が変わっています。preview_offline.py をもう一度実行してください（--out は作業票の preview フォルダー）")
+        elif job.get("redo_of") and static.get("source") != "body":
+            errors.append("作り直しの静的確認は、公開中のページに、上書きする前の本文を入れて行います（公開中の記事は、まだ前のまま）。"
+                          "preview_offline.py に --body（この作業票の article_final.html）を付けて、もう一度実行してください")
+        elif not job.get("redo_of") and static.get("source") == "body":
+            errors.append("新しい記事の静的確認は、WordPressに保存した下書きの表示（表示確認のURL）で行います。--body を付けずに、preview_offline.py をもう一度実行してください")
         else:
             files.append("preview/display_static.json")
             flags.append("表示は静的確認（ブラウザのない実行環境）で合格。公開後に、スマホで見え方を1回見てください")
@@ -4374,7 +4408,13 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
 保存するもの（{d}/）
   publish.json  投稿ID（前回と同じ）、状態（publish）、URL、読み直した日時、使った接続の名前（via。公開済みの更新に使う接続）"""
     elif job.get("redo_of") and stage == "inspect":
-        body += "\n\n作り直しの記事：WordPressの下書きはない。公開記事に上書きする前の article_final.html と画像を開いて確かめる（公開中の記事は、まだ前のまま）。"
+        live = text_of(json_file(d.parent / Path(job["redo_of"]).name / "publish.json", {}).get("url"))
+        body += ("\n\n作り直しの記事：WordPressの下書きはない。公開記事に上書きする前の article_final.html と画像を開いて確かめる（公開中の記事は、まだ前のまま）。"
+                 "\n  display の確かめ方（作り直し）：表示確認のURLも、ログインも要らない。公開中の同じ記事のページに、この本文を入れて保存する（公開中の記事は読むだけで、書き換えない）。"
+                 f"\n      python3 {Path(__file__).resolve().parent / 'preview_offline.py'} --url '{live if URL.match(live) else '<公開中の記事のURL>'}' --body {d}/article_final.html --out {d}/preview"
+                 "\n    テーマの見た目のまま、本文だけが入れ替わった index.html ができる。ブラウザがあれば幅390と幅1280で開き、なければ静的確認がエラー0件なら pass にしてよい（note に「静的確認」と数）。"
+                 "\n    ふきだしなど、WordPressが表示のときに組み立てるブロックは、組み立て前の形で入る。公開の工程で上書きした直後に、公開URLで確かめる（崩れていたら live_before.html へ戻す）。"
+                 "\n    「改稿した本文を表示できる接続がない」ことを理由に、保留にしない。")
     if stage in ("draft", "publish"):
         body = ("操作の前に作業票の担当を再確認し、投稿ID・スラッグで公開・予約・下書きとメディアを照合する。"
                 "再開後に保存済みと判明したら同じものを読み直す。照合をしないまま作成・更新・公開を再送しない。"
@@ -5818,6 +5858,9 @@ def cmd_today(a):
                     key=lambda x: (x[0], -STAGES.index(x[2]["stage"]), x[1]))  # 同じ状態なら、進んだ工程の記事を先に（終わりに近い記事から片づける）
     print(f"今日（{today[5:7]}/{today[8:]}）：{len(planned)}サイト｜1日の最低ライン 合計{sum(c['daily'] for c in planned)}記事｜完了{sum(c['done_today'] for c in planned)}"
           f"・進行中{len(active)}・着手予定{sum(c['room'] for c in planned)}｜サブエージェントの枠は{limit}つ（空いたらすぐ次を配る）｜時間帯を問わず、着手予定がある限り続ける")
+    low = disk_note(base)
+    if low:
+        print("\n" + low)
     open_troubles = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
     if open_troubles:
         print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")

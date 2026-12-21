@@ -384,6 +384,83 @@ class StaticCheckTests(unittest.TestCase):
         self.assertEqual((saved["errors"], saved["shots"]), ([], []))
         self.assertNotIn(TOKEN, out + (self.out / "display_static.json").read_text(encoding="utf-8"))
 
+    def test_a_remade_article_is_shown_inside_the_live_page_before_it_overwrites_it(self):
+        # 作り直し（公開済みの記事の更新）は、WordPressに下書きがなく、表示確認のURLもない。
+        # 公開中の同じ記事のページ（読むだけ）に、上書きする前の本文を入れて保存し、テーマの見た目で確かめる
+        import hashlib
+        live_url = "https://shop.example.jp/keio-ekiben/"
+        files = dict(FILES)
+        # 記事の上に、同じ名前の枠を持つ小さな部品（お知らせ）がある。本文は、中身がいちばん長い枠
+        head = self.HEAD.replace('<header>', '<header><div class="p-blogParts post_content"><p>お知らせ</p></div>')
+        self.assertIn("p-blogParts", head)
+        page = (head.replace('href="assets/aaaaaaaaaaaaaaaa.css"', 'href="https://shop.example.jp/wp-content/themes/swell/base.css"')
+                + '<h2>前の見出し</h2><p>公開中の、前の本文です。</p><div class="box"><!-- </div> --><div>入れ子</div></div><img src="https://shop.example.jp/img/bg.png" alt="前の絵">'
+                + '</div><aside class="related">関連記事</aside><script>track()</script></body></html>')
+        files[live_url] = (page.encode(), "text/html")
+        files["https://shop.example.jp/wp-content/themes/swell/base.css"] = (b"img{max-width:100%}", "text/css")
+        asked = []
+
+        def fake(url, limit):
+            asked.append(url)
+            if url not in files:
+                raise po.Stop("HTTP 404")
+            return files[url]
+        real, shots = po.fetch, po.shots
+        po.fetch, po.shots = fake, (lambda index, widths: [])
+        self.addCleanup(lambda: (setattr(po, "fetch", real), setattr(po, "shots", shots)))
+        final = ('<!-- wp:heading --><h2 class="wp-block-heading">京王の駅弁大会は1月7日から</h2><!-- /wp:heading -->'
+                 '<!-- wp:paragraph --><p>' + "上書きする前の、新しい本文です。" * 6 + '</p><!-- /wp:paragraph -->'
+                 '<!-- wp:image --><figure class="wp-block-image"><img src="https://shop.example.jp/img/pic.png" alt="新しい絵"></figure><!-- /wp:image -->'
+                 '<!-- wp:loos/balloon {"balloonAlign":"right"} --><p>会場は7階ですよ！</p><!-- /wp:loos/balloon -->'
+                 '<!-- wp:loos/post-link {"postId":34} /--><script>alert(1)</script>')
+        (self.job / "article_final.html").write_text(final, encoding="utf-8")
+
+        def main(*args):
+            buf, argv = io.StringIO(), sys.argv
+            sys.argv = ["preview_offline.py", "--out", str(self.out), *args]
+            try:
+                with redirect_stdout(buf):
+                    code = po.main()
+            finally:
+                sys.argv = argv
+            return code, buf.getvalue()
+        code, out = main("--url", live_url, "--body", str(self.job / "article_final.html"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("公開中のページの本文の枠に、上書きする前の本文（article_final.html）を入れました。公開中の記事は書き換えていません。", out)
+        saved = (self.out / "index.html").read_text(encoding="utf-8")
+        self.assertIn("京王の駅弁大会は1月7日から", saved)
+        for gone in ("前の見出し", "公開中の、前の本文です", "前の絵", "入れ子", "<script", "alert(1)"):
+            self.assertNotIn(gone, saved)
+        self.assertIn('<aside class="related">関連記事</aside>', saved)            # 本文の枠の外（テーマの部分）は、そのまま
+        self.assertIn('<div class="p-blogParts post_content"><p>お知らせ</p></div>', saved)
+        self.assertIn("メニュー", saved)
+        self.assertRegex(saved, r'<img src="assets/[0-9a-f]{16}\.png" alt="新しい絵">')   # 新しい本文の画像を取って保存する
+        self.assertNotIn("https://shop.example.jp/img/bg.png", asked)                # 前の本文の画像は、取りに行かない
+        report = json.loads((self.out / "display_static.json").read_text(encoding="utf-8"))
+        self.assertEqual((report["source"], report["errors"]), ("body", []), report)
+        self.assertEqual(report["final_sha256"], hashlib.sha256(final.encode()).hexdigest())
+        self.assertEqual((report["counts"]["h2"], report["counts"]["images"]), (1, 1))
+        self.assertTrue(any("WordPressが表示のときに組み立てるブロック（ふきだしなど）が2個あります" in w and "live_before.html" in w for w in report["warnings"]), report["warnings"])
+        self.assertIn("静的確認がエラー0件なので、検品の display を pass にできます", out)
+        # --body は、その作業票の article_final.html だけ（別の本文を入れて、合格を作れない）
+        other = self.job / "other.html"
+        other.write_text(final, encoding="utf-8")
+        code, out = main("--url", live_url, "--body", str(other))
+        self.assertEqual(code, 1)
+        self.assertIn("--body には、作業票の article_final.html を指定してください", out)
+        # 本文の枠がないページ（記事のページではない）には、入れない。合格の記録も作らない
+        (self.out / "display_static.json").unlink()
+        files[live_url] = (b"<html><body><main><p>top page</p></main></body></html>", "text/html")
+        code, out = main("--url", live_url, "--body", str(self.job / "article_final.html"))
+        self.assertEqual(code, 1)
+        self.assertIn("公開中のページに、本文の枠（post_content・entry-content）が見つかりません", out)
+        self.assertFalse((self.out / "display_static.json").exists())
+        # --body を付けなければ、これまでどおり、ページをそのまま確かめる
+        files[live_url] = (page.encode(), "text/html")
+        code, out = main("--url", live_url)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads((self.out / "display_static.json").read_text(encoding="utf-8"))["source"], "page")
+
     def test_a_slow_run_stops_at_the_time_budget_and_the_next_run_continues(self):
         real, clock = po.fetch, po.time.monotonic
         files = dict(FILES)

@@ -25,6 +25,9 @@ aj.fetch_public = lambda url: (None, "テストでは外へつなぎません")
 # 記事の厚み（字数・H3・本編の分量）は、DepthTests で、実際の基準に戻して確かめる。ほかのテストの小さな見本記事には求めない。
 REAL_DEPTH = (aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE)
 aj.LENGTH, aj.SECTION_MIN, aj.H3_SHARE = (0, 0), 0, 0
+# 保存先の空きは、テストを動かす機械の状態に左右されないようにする（空きが少ないときの知らせは、専用のテストで確かめる）。
+REAL_DISK_FREE = aj.disk_free
+aj.disk_free = lambda base: 100000
 
 ARTICLE = """<!-- wp:paragraph -->
 <p>ケノンは公式ショップで買うのが一番お得です。</p>
@@ -610,6 +613,36 @@ class ArticleJobTests(unittest.TestCase):
         k.through("finish")
         self.assertIn("公式素材：このサイトでは使わない設定", run(["next", "--job", str(k.dir)])[1])
 
+    def test_running_out_of_disk_space_is_said_before_the_work_stops(self):
+        # 空きがなくなってから気づくと、作業票も提出も書けず、全部の記事が止まる。減ってきた時点で知らせる
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs = tmp.name
+        run(["plan", "--jobs-dir", jobs, "--floor", "floor-1", "--site", "https://example.com", "--daily", "1", "--add", "A1"])
+        free = [100000]
+        real = aj.disk_free
+        aj.disk_free = lambda base: free[0]
+        self.addCleanup(lambda: setattr(aj, "disk_free", real))
+        self.assertNotIn("［容量］", run(["today", "--jobs-dir", jobs])[1])
+        free[0] = 300
+        out = run(["today", "--jobs-dir", jobs])[1]
+        self.assertIn("［容量］作業票の保存先の空きが、300MiBに減っています（500MiBを切ると知らせます）。作業は続ける。", out)
+        self.assertIn("1日のまとめで本人へ知らせる（消してよい候補と、空く量を添える）", out)
+        self.assertIn(" start --jobs-dir ", out)                    # 知らせるだけで、仕事は配る
+        free[0] = 3
+        out = run(["today", "--jobs-dir", jobs])[1]
+        self.assertIn("［容量］作業票の保存先の空きが、あと3MiBです。このままでは、成果物・作業票・提出の記録を保存できません。", out)
+        for word in ("新しい記事は始めず、進行中の記事の提出を先に終える", "本人へのお願いを1回だけ出す", "本人の返事なしには消さない"):
+            self.assertIn(word, out)
+        doctor = run(["doctor", "--jobs-dir", jobs, "--floor", "floor-1"])[1]
+        self.assertIn("× 保存先の空き：あと3MiB。成果物や作業票を保存できなくなる。空きを作ってから始める", doctor)
+        free[0] = 300
+        self.assertIn("△ 保存先の空き：あと300MiB。", run(["doctor", "--jobs-dir", jobs, "--floor", "floor-1"])[1])
+        free[0] = None                                               # 空きを調べられない実行環境では、何も言わない
+        self.assertNotIn("［容量］", run(["today", "--jobs-dir", jobs])[1])
+        self.assertGreaterEqual(REAL_DISK_FREE(jobs), 0)               # 本物は、保存先の空きをMiBで返す
+        self.assertIsNone(REAL_DISK_FREE(str(Path(jobs) / "no" / "such" / "folder")))
+
     def test_daily_plan_hands_out_work_across_sites_within_the_parallel_limit(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1067,7 +1100,18 @@ class ArticleJobTests(unittest.TestCase):
         code, out = r.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("作り直しの記事：WordPressの下書きはない。公開記事に上書きする前の article_final.html と画像を開いて確かめる", out)
-        r.do_inspect()
+        # 作り直しの本文を、テーマの見た目で確かめる方法がある（表示確認のURLもログインも要らない）。「表示できない」で止まらない
+        self.assertIn(f"python3 {ROOT / 'scripts' / 'preview_offline.py'} --url 'https://example.com/kenon-kuchikomi/' --body {r.dir}/article_final.html --out {r.dir}/preview", out)
+        for word in ("公開中の記事は読むだけで、書き換えない", "静的確認がエラー0件なら pass にしてよい", "「改稿した本文を表示できる接続がない」ことを理由に、保留にしない"):
+            self.assertIn(word, out)
+        checks = {k: {"result": "pass", "note": "実際に開いて確かめた"} for k in aj.INSPECTION_CHECKS}
+        checks["display"] = {"result": "pass", "note": "静的確認。画像2枚・表1つ・ボタン0個、エラー0件"}
+        r.do_inspect(checks=checks)
+        report = {"method": "static", "source": "page", "final_sha256": hashlib.sha256((r.dir / "article_final.html").read_bytes()).hexdigest(), "shots": [], "counts": {}, "errors": [], "warnings": []}
+        r.put("preview/display_static.json", report)
+        # 公開中のページをそのまま確かめても、前の本文を見ただけ。上書きする本文を入れて確かめたものだけを通す
+        self.assertIn("作り直しの静的確認は、公開中のページに、上書きする前の本文を入れて行います", r.submit("checker-1")[1])
+        r.put("preview/display_static.json", dict(report, source="body"))
         code, out = r.submit("checker-1")
         self.assertEqual(code, 0, out)
         for word in ("公開中の同じ投稿の本文を、検品に合格した article_final.html で上書きする。状態は公開のまま", "本文だけを書き換えられる接続でよい",
@@ -2372,6 +2416,10 @@ class SupervisorRoundsTests(unittest.TestCase):
         save()
         self.assertIn("静的確認のあとで article_final.html が変わっています", j.submit("checker-1")[1])
         report["final_sha256"] = final_sha
+        report["source"] = "body"          # 新しい記事は、WordPressに保存した下書きの表示で確かめる（本文を入れ替えたページでは通さない）
+        save()
+        self.assertIn("新しい記事の静的確認は、WordPressに保存した下書きの表示（表示確認のURL）で行います", j.submit("checker-1")[1])
+        report["source"] = "page"
         save()
         code, out = j.submit("checker-1")
         self.assertEqual(code, 0, out)
