@@ -2346,6 +2346,38 @@ class SupervisorRoundsTests(unittest.TestCase):
         self.assertNotIn("{d}", out)
         self.assertTrue((ROOT / "scripts" / "preview_offline.py").is_file())
 
+    def test_display_may_pass_by_the_static_check_when_the_run_has_no_browser(self):
+        j = Job(self)
+        j.through("inspect")
+        out = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn(f"静的確認（{j.dir}/preview/display_static.json）", out)
+        self.assertIn("ブラウザがないことを理由に止めない", out)
+        self.assertIn("表示確認のURLそのものが取れないとき", out)
+        checks = {k: {"result": "pass", "note": "実際に開いて確かめた"} for k in aj.INSPECTION_CHECKS}
+        checks["display"] = {"result": "pass", "note": "静的確認。画像6枚・表1つ・ボタン2個、エラー0件"}
+        j.do_inspect(checks=checks)
+        # 静的確認の結果がなければ、見たことにしない
+        self.assertIn("preview/display_static.json を作ってください", j.submit("checker-1")[1])
+        final_sha = hashlib.sha256((j.dir / "article_final.html").read_bytes()).hexdigest()
+        (j.dir / "preview").mkdir(exist_ok=True)
+        report = {"method": "static", "final_sha256": final_sha, "shots": [], "counts": {}, "errors": ["表（3列）が、スマホの幅からはみ出す見込みです"], "warnings": []}
+
+        def save():
+            (j.dir / "preview" / "display_static.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        save()
+        self.assertIn("静的確認にエラーが1件あります（表（3列）が、スマホの幅からはみ出す見込みです", j.submit("checker-1")[1])
+        report.update(errors=[], final_sha256="0" * 64)
+        save()
+        self.assertIn("静的確認のあとで article_final.html が変わっています", j.submit("checker-1")[1])
+        report["final_sha256"] = final_sha
+        save()
+        code, out = j.submit("checker-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["stage"], "publish")
+        done = [p for p in j.job["passes"] if p["stage"] == "inspect"][-1]
+        self.assertIn("preview/display_static.json", done["files"])
+        self.assertTrue(any("静的確認（ブラウザのない実行環境）で合格" in f for f in done["flags"]), done["flags"])
+
     def test_image_checks_stay_as_returns_because_no_later_stage_can_fix_an_image(self):
         j = Job(self, supervise="on")
         plan = aj.review_plan(j.job, j.dir, "images", {})[1]

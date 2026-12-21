@@ -68,7 +68,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-21d"
+BUILD = "2026-12-21e"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3455,6 +3455,22 @@ def check_inspect(job, d, run_id):
         c = checks.get(key) if isinstance(checks.get(key), dict) else {}
         if c.get("result") not in ("pass", "fixed") or len(text_of(c.get("note"))) < 8:
             errors.append(f"検品項目「{label}」（{key}）：result を pass か fixed にし、note に確かめた内容を書いてください。満たさない場合は verdict を return にします")
+    shown = checks.get("display") if isinstance(checks.get("display"), dict) else {}
+    if "静的確認" in text_of(shown.get("note")) and shown.get("result") in ("pass", "fixed"):
+        # ブラウザのない実行環境。preview_offline.py の静的確認の結果と照らし合わせる（見ていないものを見たことにしない）
+        try:
+            static = json.loads((d / "preview" / "display_static.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            static = None
+        if not isinstance(static, dict) or static.get("method") != "static" or not isinstance(static.get("errors"), list):
+            errors.append("display を静的確認で合格にするには、preview_offline.py を実行して preview/display_static.json を作ってください")
+        elif static["errors"]:
+            errors.append(f"静的確認にエラーが{len(static['errors'])}件あります（{text_of(static['errors'][0])[:60]}）。直してから、preview_offline.py をもう一度実行してください")
+        elif not final.is_file() or static.get("final_sha256") != sha(final):
+            errors.append("静的確認のあとで article_final.html が変わっています。preview_offline.py をもう一度実行してください（--out は作業票の preview フォルダー）")
+        else:
+            files.append("preview/display_static.json")
+            flags.append("表示は静的確認（ブラウザのない実行環境）で合格。公開後に、スマホで見え方を1回見てください")
     seen = {text_of(c.get("id")): c for c in rows(ins.get("carried"))}
     for c in open_carry(job):
         got = seen.get(c["id"], {})
@@ -4289,7 +4305,9 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
     合っていなければ、その場で合うカテゴリーへ直して fixed にする（サイトになければ、既存の付け方に合わせて足す。自前の中継なら set_post_fields の create_missing_categories を yes。
     足した名前とスラッグは wordpress.json の category_added に書く）。
     note に、どちらの方法で、どの幅で確かめたかを書く。URLそのものは、記事にも記録にも書かない。
-    どちらの方法も使えないときは pass にしない。trouble --kind access --floor <サイト名> --block inspect で残して、次の記事へ進む（本人へのお願いは、1日のまとめで1回だけ）。
+    この実行環境にブラウザがなく、スクリーンショットも作れないときは、preview_offline.py が最後に出す静的確認（{d}/preview/display_static.json）で確かめる。
+      エラーが0件なら pass にしてよい。note に「静的確認」と、確かめた数（画像・表・ボタン）を書く。注意は読んで、直すものがあれば直す。ブラウザがないことを理由に止めない。
+    表示確認のURLそのものが取れないとき（中継につながらない・取り直しても保存できない）だけ、pass にしない。trouble --kind access --floor <サイト名> --block inspect で残して、次の記事へ進む（本人へのお願いは、1日のまとめで1回だけ）。
   誤字・リンク切れ・altなど意味を変えない不備は、その場で直して result を fixed にする。
   内容の誤り・根拠不足・画像の作り直しは、verdict を return にし、戻す工程（return_to）と具体的な指摘を書く。
 

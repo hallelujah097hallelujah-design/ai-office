@@ -10,12 +10,15 @@
   ・表示確認のURL（自前の中継の preview_post が返すURLなど）は、期限つきの合言葉を含む。このスクリプトは、URLを画面にもファイルにも残さない。
   ・保存するのは、ページのHTML、スタイルシート（link の stylesheet と、その中の @import）、画像（img・picture・背景画像）。スクリプトは保存しない（動かさない）。
   ・Playwright が入っていれば、幅390と幅1280のスクリーンショット（shot-390.png・shot-1280.png）も撮る。入っていなければ、index.html を自分のブラウザで開く。
+  ・取得に時間がかかるときは、約50秒で区切って保存する（--budget）。同じコマンドをもう一度実行すると、取れた画像はそのまま使い、続きから取る。
+  ・保存したHTML・CSS・画像を、機械でも確かめる（静的確認。結果は display_static.json）。ブラウザのない実行環境では、これが表示の確認の代わりになる。
 
 Python 3.9+。標準ライブラリだけで動く。
 """
 import argparse
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -31,6 +34,8 @@ import urllib.request
 MAX_HTML, MAX_ASSET, MAX_TOTAL, MAX_ASSETS = 3 * 1024 * 1024, 8 * 1024 * 1024, 60 * 1024 * 1024, 120
 CURL_LATER = {5, 6, 7, 18, 28, 35, 52, 55, 56}   # curl の終了コードのうち、つながらない・時間切れ・途中で切れた
 WAITS = (2, 6)                                   # 取り直す前に待つ秒数（2回まで）
+BUDGET = 50                                      # 1回の実行で取得に使う秒数の目安。超えたら残りは次の実行に回す（実行環境の時間切れで、何も残らないのを防ぐ）
+DEADLINE = [None]                                # この実行の締切（time.monotonic の値）。None は締切なし
 UA = "ai-office-preview-offline/1.0"   # 道具の名前を名乗る。ブラウザに見せかけない
 IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "image/svg+xml": ".svg", "image/avif": ".avif", "image/x-icon": ".ico"}
 
@@ -41,6 +46,11 @@ class Stop(Exception):
 
 class Later(Stop):
     """時間切れ・接続の失敗。相手に断られたのではないので、少し待って取り直してよい。"""
+
+
+def time_left():
+    """この実行で、あと何秒取得に使えるか。締切がなければ None。"""
+    return None if DEADLINE[0] is None else DEADLINE[0] - time.monotonic()
 
 
 class HttpsOnly(urllib.request.HTTPRedirectHandler):
@@ -74,13 +84,18 @@ def fetch(url, limit):
         except Later as e:
             if n == len(WAITS):
                 raise Stop(f"{e}（{n + 1}回試した）")
+            left = time_left()
+            if left is not None and left < WAITS[n] + 5:
+                raise Stop(f"{e}（この実行の時間の上限。もう一度実行すると取り直す）")
             time.sleep(WAITS[n])
 
 
 def fetch_once(url, limit):
     curl = shutil.which("curl")
     if curl:
-        done = subprocess.run([curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", "40", "--max-filesize", str(limit),
+        left = time_left()
+        wait = 40 if left is None else max(8, min(40, int(left) + 8))
+        done = subprocess.run([curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https", "--max-time", str(wait), "--max-filesize", str(limit),
                                "-o", "-", "-w", "\n%{http_code} %{content_type}", "--", url], capture_output=True)
         body, _, tail = done.stdout.rpartition(b"\n")
         code, _, kind = tail.decode("utf-8", "replace").partition(" ")
@@ -113,7 +128,7 @@ def fetch_once(url, limit):
 
 class Saver:
     def __init__(self, out, fresh=False):
-        self.out, self.assets, self.total, self.failed, self.fresh, self.reused = out, {}, 0, [], fresh, 0
+        self.out, self.assets, self.total, self.failed, self.fresh, self.reused, self.late = out, {}, 0, [], fresh, 0, 0
 
     def keep(self, url, kind_hint):
         """素材を保存して、index.html からの相対パスを返す。取れないものは元のURLのまま残さず、空にする（通信させない）。"""
@@ -132,6 +147,12 @@ class Saver:
                 self.total += had.stat().st_size
                 self.reused += 1
                 return self.assets[url]
+        left = time_left()
+        if left is not None and left <= 0:
+            self.late += 1                           # 時間の上限。取りに行かない（次の実行で続きから取る）
+            self.failed.append((host_of(url) + "/…" + urllib.parse.urlsplit(url).path[-30:].lstrip("/"), "この実行の時間の上限"))
+            self.assets[url] = ""
+            return ""
         try:
             data, ctype = fetch(url, MAX_ASSET)
         except Stop as e:
@@ -243,13 +264,238 @@ def shots(index, widths):
     return made
 
 
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+PHONE = 360            # スマホ（幅390）で本文に使える横幅の目安（px）
+
+
+class Node:
+    __slots__ = ("tag", "attrs", "kids", "parent")
+
+    def __init__(self, tag, attrs, parent):
+        self.tag, self.attrs, self.kids, self.parent = tag, attrs, [], parent
+
+    def walk(self):
+        for k in self.kids:
+            if isinstance(k, Node):
+                yield k
+                yield from k.walk()
+
+    def text(self):
+        if self.tag in ("style", "script", "noscript"):
+            return ""
+        return "".join(k if isinstance(k, str) else k.text() for k in self.kids)
+
+    def classes(self):
+        return self.attrs.get("class", "").split()
+
+
+class Tree(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = Node("#root", {}, None)
+        self.at = self.root
+
+    def handle_starttag(self, tag, attrs):
+        node = Node(tag, {k: (v or "") for k, v in attrs}, self.at)
+        self.at.kids.append(node)
+        if tag not in VOID:
+            self.at = node
+
+    def handle_startendtag(self, tag, attrs):
+        self.at.kids.append(Node(tag, {k: (v or "") for k, v in attrs}, self.at))
+
+    def handle_endtag(self, tag):
+        node = self.at
+        while node is not None and node.tag != tag:
+            node = node.parent
+        if node is not None and node.parent is not None:
+            self.at = node.parent
+
+    def handle_data(self, data):
+        self.at.kids.append(data)
+
+
+def body_of(root):
+    """記事の本文が入っている要素。テーマの本文の枠（post_content・entry-content）、なければ article・main・body。"""
+    for want in ("post_content", "entry-content", "entry_content"):
+        for node in root.walk():
+            if want in node.classes():
+                return node
+    for tag in ("article", "main", "body"):
+        for node in root.walk():
+            if node.tag == tag:
+                return node
+    return root
+
+
+def image_size(path):
+    """画像の横・縦（px）。読めなければ None。SVG は (0, 0)。"""
+    try:
+        b = Path(path).read_bytes()
+    except OSError:
+        return None
+    if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 24:
+        return int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")
+    if b[:6] in (b"GIF87a", b"GIF89a") and len(b) >= 10:
+        return int.from_bytes(b[6:8], "little"), int.from_bytes(b[8:10], "little")
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP" and len(b) >= 30:
+        kind = b[12:16]
+        if kind == b"VP8X":
+            return 1 + int.from_bytes(b[24:27], "little"), 1 + int.from_bytes(b[27:30], "little")
+        if kind == b"VP8 ":
+            return int.from_bytes(b[26:28], "little") & 0x3FFF, int.from_bytes(b[28:30], "little") & 0x3FFF
+        if kind == b"VP8L":
+            v = int.from_bytes(b[21:25], "little")
+            return (v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1
+        return None
+    if b[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(b):
+            if b[i] != 0xFF:
+                i += 1
+                continue
+            m = b[i + 1]
+            if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                return int.from_bytes(b[i + 7:i + 9], "big"), int.from_bytes(b[i + 5:i + 7], "big")
+            if m in (0xD8, 0x01, 0xFF) or 0xD0 <= m <= 0xD7:
+                i += 2 if m != 0xFF else 1
+                continue
+            i += 2 + int.from_bytes(b[i + 2:i + 4], "big")
+        return None
+    if re.match(rb"\s*(<\?xml|<svg\b)", b[:200]):
+        return 0, 0
+    return None
+
+
+def can_scroll(node):
+    """その表が、横にスクロールできる枠に入っているか（表そのものと、4つ上の親まで）。"""
+    for _ in range(5):
+        if node is None:
+            return False
+        marks = " ".join(list(node.attrs) + [node.attrs.get("class", "")]).lower()
+        if "scroll" in marks or re.search(r"overflow(-x)?\s*:\s*(auto|scroll)", node.attrs.get("style", ""), flags=re.I):
+            return True
+        node = node.parent
+    return False
+
+
+def table_width(table):
+    """(列の数, スマホで要る最小の横幅の見積り px)。日本語は1文字ずつ折り返せるが、英数字の並び（URL・型番）は折り返せない。"""
+    cols, need = 0, []
+    for row in (n for n in table.walk() if n.tag == "tr"):
+        at = 0
+        for cell in (k for k in row.kids if isinstance(k, Node) and k.tag in ("td", "th")):
+            span = int(cell.attrs.get("colspan")) if cell.attrs.get("colspan", "").isdigit() else 1
+            text = re.sub(r"\s+", " ", cell.text()).strip()
+            run = max((len(x) for x in re.findall(r"[!-~]+", text)), default=0)
+            picture = any(n.tag == "img" for n in cell.walk())
+            width = max(run * 8, 34 if text else 0, 64 if picture else 0) + 18
+            if span == 1:
+                need += [0] * (at + 1 - len(need))
+                need[at] = max(need[at], width)
+            at += span
+        cols = max(cols, at)
+    need += [52] * (cols - len(need))
+    return cols, sum(need)
+
+
+def static_check(out, made=()):
+    """保存したページを、ブラウザなしで確かめる。見た目そのものは見られないので、崩れの原因になるものを数えて調べる。
+
+    errors：そのままでは表示が崩れる・欠けるもの。warnings：崩れてはいないが、読んで判断するもの。
+    """
+    out = Path(out)
+    page = (out / "index.html").read_text(encoding="utf-8", errors="replace")
+    tree = Tree()
+    tree.feed(page)
+    body = body_of(tree.root)
+    errors, warnings = [], []
+    words = re.sub(r"\s+", "", body.text())
+
+    sheets = [f for f in (out / "assets").glob("*.css") if f.stat().st_size > 0]
+    css = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in sheets) + "\n".join(re.findall(r"<style\b[^>]*>(.*?)</style\s*>", page, flags=re.I | re.S))
+    if not sheets and len(css) < 200:
+        errors.append("テーマのスタイルシートが1つも保存できていません。この状態では表示の確認になりません（少し待って、もう一度実行する）")
+    elif not re.search(r"max-width\s*:\s*100%", css):
+        warnings.append("保存したスタイルシートに、画像を画面の幅に収める指定（max-width:100%）が見当たりません。大きい画像がはみ出さないか、公開後に確かめてください")
+
+    images = [n for n in body.walk() if n.tag == "img"]
+    gone = [n for n in images if not n.attrs.get("src", "").strip()]
+    if gone:
+        errors.append(f"本文の画像が{len(gone)}枚、表示されません（保存できなかった・URLがない）：" + "、".join((n.attrs.get("alt") or "altなし")[:16] for n in gone[:4]))
+    for n in images:
+        src = n.attrs.get("src", "")
+        if not src.startswith("assets/"):
+            continue
+        size = image_size(out / src)
+        if size is None:
+            warnings.append(f"画像として読めないファイルがあります（alt：{(n.attrs.get('alt') or 'なし')[:16]}）")
+        elif 0 < size[0] < 300 and not re.search(r"icon|avatar|emoji|balloon|logo", " ".join(n.classes() + (n.parent.classes() if n.parent else [])), flags=re.I):
+            warnings.append(f"横幅が{size[0]}pxの小さい画像があります（alt：{(n.attrs.get('alt') or 'なし')[:16]}）。スマホで粗く見えないか確かめてください")
+        fixed = re.search(r"(?<![-\w])width\s*:\s*(\d{3,})px", n.attrs.get("style", ""))
+        if fixed and int(fixed.group(1)) > PHONE and "max-width" not in n.attrs.get("style", ""):
+            errors.append(f"画像に、スマホの幅を超える固定の横幅（{fixed.group(1)}px）が付いています（alt：{(n.attrs.get('alt') or 'なし')[:16]}）")
+
+    tables = [n for n in body.walk() if n.tag == "table"]
+    for t in tables:
+        cols, need = table_width(t)
+        if cols < 2 or can_scroll(t):
+            continue
+        if need > PHONE:
+            errors.append(f"表（{cols}列）が、スマホの幅からはみ出す見込みです（要る横幅の見積り {need}px＞{PHONE}px）。横にスクロールできる表にするか、列・英数字の長い並びを減らしてください")
+        elif cols >= 5:
+            warnings.append(f"{cols}列の表があります。スマホでは1列が細くなります（横スクロールの設定を勧めます）")
+
+    buttons = []
+    for a in (n for n in body.walk() if n.tag == "a"):
+        marks = " ".join(a.classes() + (a.parent.classes() if a.parent else []))
+        if re.search(r"btn|button", marks, flags=re.I):
+            buttons.append(a)
+            href = a.attrs.get("href", "").strip()
+            if not href or href == "#" or "AFF_LINK" in href:
+                errors.append(f"ボタン「{' '.join(a.text().split())[:20]}」に、リンク先が入っていません")
+
+    for mark, label in (("AFF_LINK", "仮の広告リンク（AFF_LINK）"), ("<!--wp:", "ブロックの目印（<!-- wp:…）"), ("[caption", "ショートコード（[caption…）")):
+        if mark in words:
+            errors.append(f"{label}が、本文に文字のまま出ています")
+    loose = " ".join(" ".join(n.text().split()) for n in body.walk() if n.tag in ("p", "li", "figcaption"))     # 表の外の文章
+    runs = sorted({x for x in re.findall(r"[!-~]{48,}", loose)}, key=len, reverse=True)
+    if runs and not re.search(r"overflow-wrap\s*:\s*(anywhere|break-word)|word-break\s*:\s*break-(all|word)|word-wrap\s*:\s*break-word", css):
+        warnings.append(f"折り返せない英数字の長い並び（{len(runs[0])}文字：{runs[0][:24]}…）があります。スマホで横にはみ出さないか確かめてください")
+
+    balloons = [n for n in body.walk() if any(c == "c-balloon" or c.startswith("c-balloon") and "__" not in c for c in n.classes())]
+    left = sum(1 for n in balloons if "-bln-left" in n.classes())
+    right = sum(1 for n in balloons if "-bln-right" in n.classes())
+    if len(balloons) >= 2 and (left == 0 or right == 0) and left + right:
+        warnings.append(f"会話の吹き出し{len(balloons)}個が、全部同じ側に出ています（読者役が左、案内役が右）")
+
+    final, final_sha = out.parent / "article_final.html", ""
+    h2 = len([n for n in body.walk() if n.tag == "h2"])
+    if final.is_file():
+        raw = final.read_bytes()
+        final_sha = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8", "replace")
+        want = [re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", x))) for x in re.findall(r"<h2\b[^>]*>(.*?)</h2>", text, flags=re.I | re.S)]
+        lost = [x for x in want if x and x not in words]
+        if lost:
+            errors.append(f"本文の見出し（H2）{len(lost)}本が、表示確認のページに出ていません（「{lost[0][:20]}」など）。保存した下書きが古いか、表示確認のURLが別の投稿のものです")
+        need = len(re.findall(r"<img\b", text, flags=re.I))
+        if need > len(images):
+            warnings.append(f"本文の画像は{need}枚ですが、表示確認のページの本文には{len(images)}枚しか出ていません")
+    return {"method": "static", "final_sha256": final_sha, "shots": [Path(t).name for t in made],
+            "counts": {"images": len(images), "tables": len(tables), "buttons": len(buttons), "balloons": len(balloons), "h2": h2, "stylesheets": len(sheets)},
+            "errors": errors, "warnings": warnings}
+
+
 def main():
     ap = argparse.ArgumentParser(description="表示確認のページを、HTML・CSS・画像ごと手元に保存する（通信なしで開ける）")
     ap.add_argument("--url", required=True, help="表示確認のURL（https）。画面にもファイルにも残さない")
     ap.add_argument("--out", required=True, help="保存先のフォルダー（例：<作業票>/preview）")
     ap.add_argument("--widths", default="390,1280", help="スクリーンショットを撮る幅（Playwright があるときだけ）。既定は 390,1280")
     ap.add_argument("--fresh", action="store_true", help="前の実行で保存した画像を使わず、すべて取り直す")
+    ap.add_argument("--budget", type=int, default=BUDGET, help=f"取得に使う秒数の目安（既定 {BUDGET}）。超えたら残りは取らずに保存し、次の実行で続きから取る。0 は上限なし")
     a = ap.parse_args()
+    DEADLINE[0] = time.monotonic() + a.budget if a.budget > 0 else None
     try:
         widths = [int(x) for x in a.widths.split(",") if x.strip()]
         out, saver = save_page(a.url.strip(), a.out, a.fresh)
@@ -266,13 +512,32 @@ def main():
         print(f"取れなかった素材：{len(saver.failed)}個（表示の確認では、その部分が出ません）")
         for where, why in saver.failed[:20]:
             print(f"  ・{where}：{why}")
-        if any("時間切れ" in why for _, why in saver.failed):
+        if saver.late:
+            print(f"時間の上限（{a.budget}秒）に達したので、{saver.late}個は取りに行っていません。同じコマンドをもう一度実行してください（表示確認のURLが期限内なら同じURLで）。"
+                  "取れた画像はそのまま使い、続きから取ります。全部取れるまで繰り返します。")
+        elif any("時間切れ" in why for _, why in saver.failed):
             print("時間切れの素材があります。少し待って、同じコマンドをもう一度実行してください（表示確認のURLが期限内なら同じURLで）。取れた画像はそのまま使い、取れなかったものだけ取り直します。")
     made = shots(index, widths)
     for target in made:
         print(f"スクリーンショット：{target}")
     if not made:
         print("このファイルを、通信なしでブラウザで開けます。幅" + "と幅".join(str(w) for w in widths) + "で開いて、表示を確かめてください。")
+    report = static_check(out, made)
+    (out / "display_static.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    c = report["counts"]
+    print(f"静的確認（保存したHTML・CSS・画像を機械で確かめた）：エラー{len(report['errors'])}件・注意{len(report['warnings'])}件"
+          f"｜本文の画像{c['images']}枚・表{c['tables']}つ・ボタン{c['buttons']}個・吹き出し{c['balloons']}個・H2 {c['h2']}本")
+    for line in report["errors"]:
+        print(f"  ✗ {line}")
+    for line in report["warnings"]:
+        print(f"  ・{line}")
+    if saver.late:
+        pass                                          # 取り終わっていない。上の案内どおり、もう一度実行する
+    elif report["errors"]:
+        print("エラーを直してから（本文の直しは、検品の return で制作の工程へ戻す）、もう一度実行してください。")
+    elif not made:
+        print("この実行環境でスクリーンショットが作れず、ほかにブラウザもないときは、静的確認がエラー0件なので、検品の display を pass にできます。"
+              "note に「静的確認」と、上の数（画像・表・ボタン）を書いてください（check が display_static.json と照らし合わせます）。")
     (out / "saved.json").write_text(json.dumps({"host": host_of(a.url), "assets": saved, "failed": len(saver.failed), "bytes": saver.total,
                                                 "shots": [t.name for t in made]}, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0

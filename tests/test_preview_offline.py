@@ -261,5 +261,146 @@ class PreviewOfflineTests(unittest.TestCase):
             self.assertEqual(int.from_bytes(data[16:20], "big"), w)      # PNGの横幅
 
 
+class StaticCheckTests(unittest.TestCase):
+    """ブラウザのない実行環境では、保存したHTML・CSS・画像を機械で確かめる（静的確認）。"""
+    HEAD = '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="assets/aaaaaaaaaaaaaaaa.css"></head><body><header><a class="btn" href="">メニュー</a></header><div class="post_content">'
+    TAIL = "</div><footer><table><tr><td>https://example.jp/a-very-long-address-in-the-footer-that-is-not-part-of-the-article</td><td>x</td></tr></table></footer></body></html>"
+    GOOD = ('<h2>スシローの予約のやり方</h2><p>本文です。</p><figure><img src="assets/bbbbbbbbbbbbbbbb.png" alt="予約の画面"></figure>'
+            '<figure class="wp-block-table" data-table-scrollable="sp"><table><tr><th>方法</th><th>URL</th><th>備考</th><th>締切</th><th>支払い</th></tr>'
+            '<tr><td>アプリ</td><td>https://www.example.jp/reserve/very/long/path/index.html</td><td>会員登録</td><td>前日</td><td>店頭</td></tr></table></figure>'
+            '<table><tr><th>受付</th><th>時間</th></tr><tr><td>アプリ</td><td>24時間</td></tr></table>'
+            '<div class="swell-block-button"><a href="https://www.example.jp/">公式サイトで予約する</a></div>'
+            '<div class="swell-block-balloon"><div class="c-balloon -bln-left"><div class="c-balloon__text">予約できる？</div></div></div>'
+            '<div class="swell-block-balloon"><div class="c-balloon -bln-right"><div class="c-balloon__text">できますよ！</div></div></div>'
+            '<h2>スシローの予約の変更</h2><p>変更の手順です。</p>')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.job = Path(self.tmp.name)
+        self.out = self.job / "preview"
+        (self.out / "assets").mkdir(parents=True)
+        (self.out / "assets" / "aaaaaaaaaaaaaaaa.css").write_text("img{max-width:100%;height:auto}", encoding="utf-8")
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1200).to_bytes(4, "big") + (630).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+        (self.out / "assets" / "bbbbbbbbbbbbbbbb.png").write_bytes(png)
+
+    def check(self, body, final=None):
+        (self.out / "index.html").write_text(self.HEAD + body + self.TAIL, encoding="utf-8")
+        if final is not None:
+            (self.job / "article_final.html").write_text(final, encoding="utf-8")
+        return po.static_check(self.out)
+
+    def test_a_sound_page_passes_and_only_the_article_body_is_judged(self):
+        final = "<h2>スシローの予約のやり方</h2><p>本文です。</p><img src='x'><h2>スシローの予約の変更</h2>"
+        r = self.check(self.GOOD, final)
+        self.assertEqual(r["errors"], [], r)
+        self.assertEqual(r["warnings"], [], r)
+        # 本文の外（ヘッダーのボタン・フッターの表）は数えない
+        self.assertEqual(r["counts"], {"images": 1, "tables": 2, "buttons": 1, "balloons": 2, "h2": 2, "stylesheets": 1})
+        self.assertEqual(r["method"], "static")
+        import hashlib
+        self.assertEqual(r["final_sha256"], hashlib.sha256(final.encode()).hexdigest())
+        self.assertEqual(po.image_size(self.out / "assets" / "bbbbbbbbbbbbbbbb.png"), (1200, 630))
+
+    def test_what_breaks_on_a_phone_is_reported_as_an_error(self):
+        bad = ('<h2>スシローの予約のやり方</h2><p>仮のリンク AFF_LINK が残っています。</p><img src="" alt="保存できなかった画像">'
+               '<table><tr><th>方法</th><th>URL</th><th>備考</th></tr><tr><td>アプリ</td><td>https://www.example.jp/reserve/very/long/path/index.html</td><td>会員登録が必要</td></tr></table>'
+               '<div class="swell-block-button"><a href="#">予約する</a></div>'
+               '<div class="c-balloon -bln-left"><div class="c-balloon__text">質問</div></div><div class="c-balloon -bln-left"><div class="c-balloon__text">答え</div></div>'
+               '<table><tr><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></table>')
+        r = self.check(bad, "<h2>スシローの予約のやり方</h2><h2>公開していない見出し</h2><img src='a'><img src='b'>")
+        text = "\n".join(r["errors"])
+        self.assertIn("本文の画像が1枚、表示されません", text)
+        self.assertIn("表（3列）が、スマホの幅からはみ出す見込みです", text)
+        self.assertIn("ボタン「予約する」に、リンク先が入っていません", text)
+        self.assertIn("仮の広告リンク（AFF_LINK）が、本文に文字のまま出ています", text)
+        self.assertIn("本文の見出し（H2）1本が、表示確認のページに出ていません（「公開していない見出し」など）", text)
+        self.assertEqual(len(r["errors"]), 5, r["errors"])
+        notes = "\n".join(r["warnings"])
+        self.assertIn("会話の吹き出し2個が、全部同じ側に出ています", notes)
+        self.assertIn("5列の表があります", notes)
+        self.assertIn("本文の画像は2枚ですが、表示確認のページの本文には1枚しか出ていません", notes)
+
+    def test_no_stylesheet_means_the_look_was_not_checked(self):
+        (self.out / "assets" / "aaaaaaaaaaaaaaaa.css").unlink()
+        r = self.check(self.GOOD)
+        self.assertIn("テーマのスタイルシートが1つも保存できていません", r["errors"][0])
+        self.assertEqual(r["final_sha256"], "")
+
+    def test_main_writes_the_result_and_says_what_to_do_without_a_browser(self):
+        real = po.fetch
+        files = dict(FILES)
+        page = (self.HEAD.replace('href="assets/aaaaaaaaaaaaaaaa.css"', 'href="https://shop.example.jp/wp-content/themes/swell/base.css"')
+                + '<h2>見出し</h2><p>本文</p><img src="https://shop.example.jp/img/pic.png" alt="絵">' + "</div></body></html>")
+        files[URL] = (page.encode(), "text/html")
+        files["https://shop.example.jp/wp-content/themes/swell/base.css"] = (b"img{max-width:100%}", "text/css")
+
+        def fake(url, limit):
+            if url not in files:
+                raise po.Stop("HTTP 404")
+            return files[url]
+        po.fetch = fake
+        shots = po.shots
+        po.shots = lambda index, widths: []          # ブラウザのない実行環境
+        self.addCleanup(lambda: (setattr(po, "fetch", real), setattr(po, "shots", shots)))
+        (self.job / "article_final.html").write_text("<h2>見出し</h2><p>本文</p><img src='x'>", encoding="utf-8")
+        buf, argv = io.StringIO(), sys.argv
+        sys.argv = ["preview_offline.py", "--url", URL, "--out", str(self.out)]
+        try:
+            with redirect_stdout(buf):
+                code = po.main()
+        finally:
+            sys.argv = argv
+        out = buf.getvalue()
+        self.assertEqual(code, 0, out)
+        self.assertIn("静的確認（保存したHTML・CSS・画像を機械で確かめた）：エラー0件・注意0件｜本文の画像1枚・表0つ・ボタン0個・吹き出し0個・H2 1本", out)
+        self.assertIn("静的確認がエラー0件なので、検品の display を pass にできます", out)
+        saved = json.loads((self.out / "display_static.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["errors"], saved["shots"]), ([], []))
+        self.assertNotIn(TOKEN, out + (self.out / "display_static.json").read_text(encoding="utf-8"))
+
+    def test_a_slow_run_stops_at_the_time_budget_and_the_next_run_continues(self):
+        real, clock = po.fetch, po.time.monotonic
+        files = dict(FILES)
+        page = (self.HEAD.replace('href="assets/aaaaaaaaaaaaaaaa.css"', 'href="https://shop.example.jp/wp-content/themes/swell/base.css"')
+                + '<h2>見出し</h2><img src="https://shop.example.jp/img/pic.png" alt="1枚目"><img src="https://shop.example.jp/img/bg.png" alt="2枚目">' + "</div></body></html>")
+        files[URL] = (page.encode(), "text/html")
+        files["https://shop.example.jp/wp-content/themes/swell/base.css"] = (b"img{max-width:100%}", "text/css")
+        now, asked = [1000.0], []
+
+        def fake(url, limit):
+            asked.append(url)
+            now[0] += 30                              # 1つ取るのに30秒かかる実行環境
+            return files[url]
+        po.fetch, po.time.monotonic = fake, lambda: now[0]
+        self.addCleanup(lambda: (setattr(po, "fetch", real), setattr(po.time, "monotonic", clock), po.DEADLINE.__setitem__(0, None)))
+        shots = po.shots
+        po.shots = lambda index, widths: []
+        self.addCleanup(lambda: setattr(po, "shots", shots))
+
+        def go():
+            buf, argv = io.StringIO(), sys.argv
+            sys.argv = ["preview_offline.py", "--url", URL, "--out", str(self.out)]
+            try:
+                with redirect_stdout(buf):
+                    code = po.main()
+            finally:
+                sys.argv = argv
+            return code, buf.getvalue()
+        code, out = go()                              # ページ・スタイルシートで60秒。画像は取りに行かない
+        self.assertEqual(code, 0, out)
+        self.assertIn("時間の上限（50秒）に達したので、2個は取りに行っていません。同じコマンドをもう一度実行してください", out)
+        self.assertTrue((self.out / "index.html").is_file(), "途中でも index.html を残す")
+        self.assertIn("本文の画像が2枚、表示されません", out)
+        self.assertNotIn("display を pass にできます", out)
+        self.assertEqual(len(asked), 2)
+        del asked[:]
+        po.fetch = lambda url, limit: (asked.append(url), files[url])[1]          # 次の実行は速い
+        code, out = go()
+        self.assertEqual(code, 0, out)
+        self.assertIn("エラー0件", out)
+        self.assertIn("display を pass にできます", out)
+
+
 if __name__ == "__main__":
     unittest.main()
