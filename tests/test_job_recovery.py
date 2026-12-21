@@ -141,8 +141,34 @@ class JobRecoveryTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as stop:
             self.invoke("next", *self.arg, "--run-id", "w2", "--takeover-from", "w", "--prev-ended", "担当の実行環境が読み取り専用で、保存できずに終了した")
         self.assertIn("前の実行は、受け取ったあとに成果物を保存しています", str(stop.exception))
+        self.assertIn(f"保存が{aj.EARLY_QUIET}分以上止まってから、同じコマンドで引き継いでください", str(stop.exception))
         self.assertEqual(aj.current_take(self.job())["run_id"], "w")
         self.assertIn("--prev-ended", aj.HANDOFF_NOTE)
+
+    def test_a_worker_that_returned_before_submitting_is_replaced_once_its_saving_has_stopped(self):
+        """担当が数分で返ってきて提出まで進まないと、時間の目安（40〜60分）を過ぎるまで、その票をだれも続けられなかった。"""
+        self.invoke("next", *self.arg, "--run-id", "w")
+        job = self.job()
+        job["events"][-1]["at"] = (datetime.now(timezone.utc) - timedelta(minutes=12)).isoformat(timespec="seconds")
+        aj.write_json(self.d / "job.json", job)
+        (self.d / "research.json").write_text("{}", encoding="utf-8")   # 途中まで保存して、提出の前に終わった
+        quiet = (datetime.now(timezone.utc) - timedelta(minutes=aj.EARLY_QUIET + 1)).timestamp()
+        for f in self.d.rglob("*"):
+            if f.is_file() and f.name != "job.json":
+                os.utime(f, (quiet, quiet))
+        args = ["next", *self.arg, "--run-id", "w2", "--takeover-from", "w"]
+        with self.assertRaises(SystemExit) as stop:                      # 終了を確かめた理由がなければ、これまでどおり時間を待つ
+            self.invoke(*args)
+        self.assertIn("提出の前に担当が返ってきた・保存できない環境だった", str(stop.exception))
+        self.invoke(*args, "--prev-ended", "担当が素材の確認だけで返ってきた。提出していない")
+        job = self.job()
+        self.assertEqual(aj.current_take(job)["run_id"], "w2")
+        self.assertEqual(job["events"][-1]["replaces"], "w")
+        self.assertTrue((self.d / "research.json").is_file())           # 保存したファイルは残り、続きから進める
+        with self.assertRaises(SystemExit):                              # 古い担当は、もう提出できない
+            self.invoke("submit", *self.arg, "--run-id", "w")
+        self.assertIn("担当が提出（submit）の前に終了したと分かったとき", aj.HANDOFF_NOTE)
+        self.assertIn("同じ担当に続けさせるか、新しい担当に", aj.HANDOFF_NOTE)
 
     def test_owner_and_draft_only_hold_remain_protected(self):
         self.invoke("plan", "--jobs-dir", str(self.base), "--floor", "A", "--publish-mode", "auto")

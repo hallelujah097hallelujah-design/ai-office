@@ -3773,6 +3773,7 @@ class PoolTests(unittest.TestCase):
         j.through("write")
         code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--model", "GPT-6.3 Astra・Extra High"])
         self.assertEqual(code, 0)
+        self.assertIn("ページの拡大を250〜300%にして、画面をそのまま撮る（表示の幅＝ウィンドウ幅÷拡大率。画像はウィンドウ幅のまま）", out)   # 倍率を指定できないブラウザでの撮り方
         for word in ("スクリーンショット（撮る係）", "書く係の執筆と同時に進める仕事。本文は書かない・読まない", "https://example.com/official", "アイキャッチに使う1枚",
                      "情報を渡さない側を選ぶ", "ロボット確認（CAPTCHA）が出たページは、回避しない", "1ページに10分以上かけない", f"shots --job {j.dir} --run-id cam-1 --submit"):
             self.assertIn(word, out)
@@ -3906,6 +3907,17 @@ class PoolTests(unittest.TestCase):
                      "確かめる係（担当とは別の、新しいサブエージェント）を立てて実行させる"):
             self.assertIn(word, out)
         self.assertNotIn("運営Dot本体が、新規チャットで行う（サブエージェントの枠は使わない）", out)
+        for word in ("担当に渡す仕事は、この工程の submit が合格するまで（時間の目安40分）", "「素材の確認まで」「保存まで」と区切って渡さない",
+                     "提出の前に担当が返ってきたら、時間を待たずに続きをさせる", "--prev-ended <返ってきた理由>",
+                     "【担当へ】この仕事は、下の submit が合格するまでが1つ（時間の目安40分）。途中で区切って返さない",
+                     "つまずいたら、その場で決めて進む（ここで終えない・候補のまま返さない）", "まだ違えば、本物のロゴを貼る（pasted）か、その見出しを型1（公式の画像そのまま）にして提出する",
+                     "参照にない人物・キャラクターが入った → その見出しは生成をやめて、型1にする", "公式の画像が400KBを超える → 不採用にしない。寸法はそのまま、WebPかJPEGで保存し直して使う",
+                     "ページの拡大（Ctrl と +）を250〜300%にして、画面をそのまま撮る", "css_width には、ウィンドウ幅÷拡大率を書く。撮った画像を、あとから引き伸ばさない"):
+            self.assertIn(word, out)
+        r = Job(self, supervise="on")                                   # ほかの工程でも、担当の仕事は提出の合格まで
+        out = run(["next", "--job", str(r.dir)])[1]
+        self.assertIn("担当に渡す仕事は、この工程の submit が合格するまで（時間の目安60分）", out)
+        self.assertIn("【担当へ】この仕事は、下の submit が合格するまでが1つ", out)
         k = Job(self, supervise="on")
         k.through("draft")
         out = run(["next", "--job", str(k.dir)])[1]
