@@ -68,7 +68,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-21c"
+BUILD = "2026-12-21d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -1858,6 +1858,8 @@ def upkeep_due(base, jobs):
 
 def fetch_public(url):
     """ログインしていない状態で、公開URLを開く。(HTTPの状態, 本文) を返す。この実行環境から外へつなげないときは (None, 理由)。"""
+    if OFFLINE[0] or os.environ.get("AIO_OFFLINE") == "1":
+        return None, "offline"
     import urllib.error
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; AIOfficeArticleJob/1.0)", "Accept": "text/html,application/xhtml+xml", "Cache-Control": "no-cache"})
@@ -2105,6 +2107,7 @@ def all_jobs(base):
 
 
 UNREACHED = [0]   # 続けて届かなかった回数。外へつなげない実行環境で、サイトの数だけ待たないようにする
+OFFLINE = [False]  # today --offline（または環境変数 AIO_OFFLINE=1）：サイトへ接続しない。外への接続を実行環境が拒否して、コマンドごと中断されるときに使う
 
 
 def fetch_json(url):
@@ -4451,6 +4454,7 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
         body += f"""
 
 画像の作り方（型は3つ。見出しごとに、内容がいちばん伝わる型を選ぶ）
+  ・見出しの内容が、公式の画像でそのまま伝わるなら、型1にする（生成しないので、早く進む）。生成するのは、アイキャッチと、公式の画像では伝わらない見出し（数字のまとめ・比較・手順の流れ）。
   ・型1 公式の画像をそのまま載せる（made を official）：公式サイト・プレスリリース（PR TIMESなど、その会社が出した発表）・公式アプリのストアページ（App Store・Google Play）にある、
     写真・キービジュアル・商品写真・アプリや手続きの画面を、記事の内容に合わせて選ぶ。寸法はそろえない（横{OFFICIAL_MIN_W}px以上）。file・source_url・kind（photo／visual／screen／table）・alt を書く。
     キャラクター・実在の人物が写った公式の画像も、加工せず、そのまま載せてよい（本人が許可済み）。その画像には people を true と書き、画像生成の素材には渡さない（AIが別の絵に描き直すため）。
@@ -5744,6 +5748,9 @@ def shell_text(value):
 
 def cmd_today(a):
     base = Path(a.jobs_dir).expanduser().resolve()
+    OFFLINE[0] = bool(getattr(a, "offline", False))
+    if OFFLINE[0]:
+        print("（--offline：サイトへ接続せずに、仕事を配ります。公開済みの記事との突き合わせと、カテゴリーの確認は、接続できる起動で行います）")
     plan = load_plan(base)
     me, limit = f"python3 {shlex.quote(str(Path(__file__).resolve()))}", max(1, a.parallel or plan["parallel"])
     today, counts, jobs = day_counts(base, plan)
@@ -6019,6 +6026,7 @@ def cmd_audit(a):
 
 def main(argv=None):
     UNREACHED[0] = 0
+    OFFLINE[0] = False
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
@@ -6092,6 +6100,7 @@ def main(argv=None):
     s = sub.add_parser("today")
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--parallel", type=int, default=0)
+    s.add_argument("--offline", action="store_true", help="サイトへ接続しない。実行環境が外への接続を拒否して today が中断されるときに付ける（仕事の配り方は同じ）")
     s.set_defaults(fn=cmd_today)
     s = sub.add_parser("board")
     s.add_argument("--jobs-dir", required=True)

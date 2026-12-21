@@ -265,6 +265,36 @@ class DispatchTests(unittest.TestCase):
             aj.main(["next", "--job", str(alive), "--run-id", "fresh-2"])
         self.assertIn("受け取り済みです（実行 busy-1）", str(stop.exception))
 
+    def test_today_can_hand_out_work_without_touching_the_network(self):
+        """実行環境が外への接続を拒否して today がコマンドごと中断されるときは、--offline で、接続せずに配る。"""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("article_job_real", Path(aj.__file__))   # ほかのテストが差し替えていない、本物の接続の関数で確かめる
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        self.site("A")
+        self.job("A", "a")
+        aj.write_json(self.root / "plan.json", {"sites": self.sites, "parallel": 5})
+        aj.write_json(self.root / "connections.json", {"floors": self.routes})
+        calls = []
+
+        def today(*extra):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(real.main(["today", "--jobs-dir", str(self.root), *extra]), 0)
+            return buf.getvalue()
+
+        with patch("urllib.request.urlopen", side_effect=lambda *x, **k: calls.append(x) or (_ for _ in ()).throw(OSError("denied"))):
+            today()                                       # 付けなければ、いつもどおり接続を試す（つながらなくても止まらない）
+            self.assertTrue(calls)
+            for memo in self.root.glob("*.json"):         # 接続を試した記録を消して、まっさらな状態に戻す
+                if memo.name not in ("plan.json", "connections.json"):
+                    memo.unlink()
+            calls.clear()
+            out = today("--offline")
+            self.assertEqual(calls, [])
+            self.assertIn("（--offline：サイトへ接続せずに、仕事を配ります", out)
+            self.assertEqual(out.count(" next --job "), 1)
+
     def test_a_camera_take_that_went_quiet_is_handed_to_a_new_camera(self):
         self.site("A")
         long_ago = (datetime.now(timezone.utc) - timedelta(minutes=aj.TIME_LIMIT["shots"] + 40)).isoformat()
