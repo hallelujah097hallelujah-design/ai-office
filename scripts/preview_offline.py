@@ -35,7 +35,9 @@ from concurrent.futures import ThreadPoolExecutor
 MAX_HTML, MAX_ASSET, MAX_TOTAL, MAX_ASSETS = 3 * 1024 * 1024, 8 * 1024 * 1024, 60 * 1024 * 1024, 120
 CURL_LATER = {5, 6, 7, 18, 28, 35, 52, 55, 56}   # curl の終了コードのうち、つながらない・時間切れ・途中で切れた
 WAITS = (2, 6)                                   # 取り直す前に待つ秒数（2回まで）
-PARALLEL = 5                                     # ページの画像とスタイルシートを、同時に取る本数。1つずつ取ると、遅い回線（1枚3秒など）では時間の上限までに終わらない
+PARALLEL = 3                                     # ページの画像とスタイルシートを、同時に取る本数。1つずつ取ると、遅い回線（1枚3秒など）では時間の上限までに終わらない。
+                                                 # 増やしすぎると、同時に確かめている記事と合わせて、サイトが混雑の応答（HTTP 503）を返す
+BUSY = {"429", "502", "503", "504"}              # 混雑・一時的に応じられないという応答。断られたのではないので、少し待って取り直してよい（名乗りは変えない）
 BUDGET = 50                                      # 1回の実行で取得に使う秒数の目安。超えたら残りは次の実行に回す（実行環境の時間切れで、何も残らないのを防ぐ）
 DEADLINE = [None]                                # この実行の締切（time.monotonic の値）。None は締切なし
 UA = "ai-office-preview-offline/1.0"   # 道具の名前を名乗る。ブラウザに見せかけない
@@ -106,6 +108,8 @@ def fetch_once(url, limit):
         if done.returncode in CURL_LATER:
             raise Later("時間切れ・接続の失敗")
         if done.returncode == 0 and code.isdigit():
+            if code in BUSY:
+                raise Later(f"HTTP {code}（サイトが混雑）")
             if code != "200":
                 raise Stop(f"HTTP {code}")
             if len(body) > limit:
@@ -118,6 +122,8 @@ def fetch_once(url, limit):
             data = res.read(limit + 1)
             kind = res.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
+        if str(e.code) in BUSY:
+            raise Later(f"HTTP {e.code}（サイトが混雑）")
         raise Stop(f"HTTP {e.code}")
     except (urllib.error.URLError, TimeoutError, ConnectionError):
         raise Later("時間切れ・接続の失敗")
@@ -575,8 +581,9 @@ def main():
         if saver.late:
             print(f"時間の上限（{a.budget}秒）に達したので、{saver.late}個は取りに行っていません。同じコマンドをもう一度実行してください（表示確認のURLが期限内なら同じURLで）。"
                   "取れた画像はそのまま使い、続きから取ります。全部取れるまで繰り返します。")
-        elif any("時間切れ" in why for _, why in saver.failed):
-            print("時間切れの素材があります。少し待って、同じコマンドをもう一度実行してください（表示確認のURLが期限内なら同じURLで）。取れた画像はそのまま使い、取れなかったものだけ取り直します。")
+        elif any("時間切れ" in why or "混雑" in why for _, why in saver.failed):
+            print("時間切れの素材があります。少し待って、同じコマンドをもう一度実行してください（表示確認のURLが期限内なら同じURLで）。取れた画像はそのまま使い、取れなかったものだけ取り直します。"
+                  "サイトが混雑の応答（HTTP 503 など）を返したものも、断られたのではないので、同じように取り直します。")
     made = shots(index, widths)
     for target in made:
         print(f"スクリーンショット：{target}")

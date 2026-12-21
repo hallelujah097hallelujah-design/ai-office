@@ -219,6 +219,31 @@ class PreviewOfflineTests(unittest.TestCase):
             po.fetch("https://shop.example.jp/a.css", 1000)
         self.assertEqual(str(stop.exception), "時間切れ・接続の失敗（3回試した）")
         self.assertEqual(len(calls), 3)
+        # サイトが混雑の応答（HTTP 503）を返したときも、断られたのではない。少し待って取り直す（403 は、これまでどおりそこで止まる）
+        calls.clear(); waits.clear()
+
+        def busy_then_ok(cmd, capture_output=True):
+            calls.append(cmd)
+            class Done:
+                returncode = 0
+                stdout = b"Service Unavailable\n503 text/html" if len(calls) < 2 else b"PNGDATA\n200 image/png"
+            return Done()
+        po.subprocess.run = busy_then_ok
+        self.assertEqual(po.fetch("https://shop.example.jp/img/a.png", 1000), (b"PNGDATA", "image/png"))
+        self.assertEqual((len(calls), waits), (2, [2]))
+        calls.clear(); waits.clear()
+
+        def always_busy(cmd, capture_output=True):
+            calls.append(cmd)
+            class Done:
+                returncode = 0
+                stdout = b"Service Unavailable\n503 text/html"
+            return Done()
+        po.subprocess.run = always_busy
+        with self.assertRaises(po.Stop) as stop:
+            po.fetch("https://shop.example.jp/img/a.png", 1000)
+        self.assertEqual(str(stop.exception), "HTTP 503（サイトが混雑）（3回試した）")
+        self.assertFalse(any("-A" in c for c in calls))                  # 名乗りは変えない
         # 2回目の実行：取れた画像は取り直さない。取れなかった画像だけ取りに行く。スタイルシートは毎回取る
         po.subprocess.run, po.shutil.which, po.time.sleep = real_run, real_which, real_sleep
         missing = dict(FILES)
