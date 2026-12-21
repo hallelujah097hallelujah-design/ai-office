@@ -61,8 +61,10 @@ class DispatchTests(unittest.TestCase):
             self.job("A", f"old{n}")
         self.job("B", "B0", state="held", hold_kind="retry", held_at=aj.now())
         out = self.invoke("today")
-        self.assertCountEqual(self.starts(out), ["B", "C", "D", "D", "D"])
-        self.assertEqual(out.count("［枠なし］画像の係"), 1)
+        share = aj.image_share(5)
+        self.assertEqual(out.count("［枠］画像の係（新しいサブエージェント）が実行する"), share)   # たまった画像は、枠を使って同時に進める
+        self.assertEqual(out.count(f"［順番待ち］同じサイトの画像は同時に{share}件まで"), 25 - share)
+        self.assertEqual(self.starts(out), ["B", "C"])    # 画像がたまったサイトは、枠を使い切らない。残りの枠で、ほかのサイトの新しい記事が始まる
         self.assertIn("A 25/2", out)
 
     def test_distribution_rotates_across_sites_before_second_work_item(self):
@@ -178,11 +180,56 @@ class DispatchTests(unittest.TestCase):
     def ago(self, minutes):
         return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
 
+    def receive(self, folder, run_id):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(aj.main(["next", "--job", str(folder), "--run-id", run_id]), 0)
+
+    def test_pictures_of_one_site_are_made_side_by_side_by_sub_agents(self):
+        """画像の工程に何本もたまったサイトで、1本ずつしか進まず、何日も待つ票が出た。画像も枠の仕事として、同時に配る。"""
+        self.site("A")
+        self.site("B")
+        for key in ("a1", "a2", "a3", "a4"):
+            self.job("A", key, created_at=self.ago(600))
+        self.job("B", "b1")
+        out = self.invoke("today")
+        share = aj.image_share(5)
+        self.assertEqual(share, 3)
+        self.assertEqual(out.count("［枠］画像の係（新しいサブエージェント）が実行する"), share + 1)   # Aは上限まで、Bも待たせない
+        self.assertEqual(out.count(f"［順番待ち］同じサイトの画像は同時に{share}件まで（ほかのサイトの枠を空けておく）"), 1)
+        self.assertNotIn("運営Dot本体が、新規チャットで生成する", out)
+        self.assertNotIn("［順番待ち］同じサイトの同じ作業は1件ずつ", out)
+        self.assertIn(f"画像も［枠］の仕事で、同じサイトの記事でも同時に進める（1サイト{share}件まで）", out)
+
+    def test_pictures_in_hand_use_slots_and_count_toward_the_share_of_their_site(self):
+        self.site("A")
+        self.site("B")
+        folders = [self.job("A", key) for key in ("a1", "a2", "a3", "a4", "a5")]
+        self.job("B", "b1", "research")
+        self.receive(folders[0], "painter-1")
+        self.receive(folders[1], "painter-2")
+        out = self.invoke("today")
+        self.assertEqual(out.count("［受取済］再配布しない"), 2)
+        self.assertEqual(out.count("［枠］画像の係（新しいサブエージェント）が実行する"), 1)     # 受け取り済み2件と合わせて、上限の3件
+        self.assertEqual(out.count("［順番待ち］同じサイトの画像は同時に3件まで"), 2)
+        self.assertIn("［枠］調べる係（新しいサブエージェント）が実行する", out)                  # ほかのサイトの仕事は、残りの枠で進む
+        out = self.invoke("today", "--parallel", "2")                                           # 枠が2つなら、1サイトの画像は1件まで。受け取り済みで枠は埋まっている
+        self.assertNotIn(" next --job ", out)
+        self.assertEqual(aj.image_share(2), 1)
+        self.assertEqual(aj.image_share(8), 4)
+
+    def test_a_picture_job_nobody_takes_is_handed_out_again_and_does_not_block_its_site(self):
+        self.site("A")
+        self.job("A", "old", created_at=self.ago(60 * 24 * 6))        # 6日前に画像の工程に入り、だれも受け取っていない票
+        self.job("A", "new")
+        out = self.invoke("today")
+        self.assertEqual(out.count("［枠］画像の係（新しいサブエージェント）が実行する"), 2)
+        self.assertIn("渡したつもりで届いていない。担当を立てて、上のコマンドを実行させる", out)
+
     def test_a_job_nobody_takes_does_not_hold_back_the_rest_of_its_site(self):
         self.site("A")
-        self.job("A", "a-stuck", created_at=self.ago(aj.LANE_IDLE + 300))
+        self.job("A", "a-stuck", "draft", created_at=self.ago(aj.LANE_IDLE + 300))
         for key in ("b", "c", "d"):
-            self.job("A", key)
+            self.job("A", key, "draft")
         out = self.invoke("today")
         self.assertEqual(out.count(" next --job "), 2)                 # 進まない先頭と、その次の1本
         self.assertEqual(out.count("［進んでいない］"), 1)
@@ -193,7 +240,7 @@ class DispatchTests(unittest.TestCase):
     def test_only_a_few_idle_jobs_are_passed_over_and_a_job_in_hand_still_keeps_the_site_serial(self):
         self.site("A")
         for key in ("a", "b", "c", "d", "e"):
-            self.job("A", key, created_at=self.ago(aj.LANE_IDLE + 60))
+            self.job("A", key, "draft", created_at=self.ago(aj.LANE_IDLE + 60))
         out = self.invoke("today")
         self.assertEqual(out.count(" next --job "), aj.LANE_YIELD + 1)  # 飛ばすのは上限まで。その次の票が先頭になる
         self.assertEqual(out.count("［進んでいない］"), aj.LANE_YIELD)

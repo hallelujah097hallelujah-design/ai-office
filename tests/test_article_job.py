@@ -679,8 +679,10 @@ class ArticleJobTests(unittest.TestCase):
         for cmd in (["today", "--jobs-dir", jobs], ["status", "--open", "--jobs-dir", jobs]):
             out = run(cmd)[1]
             for word in ("サブエージェントの枠は5つ。役割は工程で分けるが、サブエージェントを役割に固定しない", "仕事1つごとに新しいサブエージェントを立て、終わったら枠を空ける",
-                         "調べる係＝リサーチと分析（工程1）｜書く係＝執筆と装飾（工程2・3）｜撮る係＝公式画面のスクリーンショット（執筆と同時に進める）｜確かめる係＝工程ごとの上司の確認と、検品（工程6）",
-                         "画像（工程4）は、運営Dot本体が新規チャットで1枚ずつ生成する", "下書き保存と公開（工程5・7）は、WordPressの接続を使える新規チャットで行う", "どちらもサブエージェントの枠を使わない",
+                         "調べる係＝リサーチと分析（工程1）｜書く係＝執筆と装飾（工程2・3）｜撮る係＝公式画面のスクリーンショット（執筆と同時に進める）｜画像の係＝画像の制作（工程4）｜確かめる係＝工程ごとの上司の確認と、検品（工程6）",
+                         "画像（工程4）も、枠を使って、画像の係（新しいサブエージェント）に配る", "同じサイトの記事でも、枠が空いていれば同時に進める", "運営Dot本体は、画像を抱えない",
+                         "サブエージェントが画像を生成できない環境だけ、運営Dot本体が新規チャットで生成して、ファイルを作業票に保存する（止めない）",
+                         "下書き保存と公開（工程5・7）は、WordPressの接続を使える新規チャットで行う（サブエージェントの枠を使わない。同じサイトでは1件ずつ）",
                          "運営Dot本体は、配るだけにする", "資料や本文を読まない・成果物を作らない・確認もしない", "枠が1つ空いたら、ほかの担当の完了を待たずに today を実行して", "仕事ごとに時間の目安がある",
                          "サブエージェントは「GPT-6.3 Astra・推論レベル Extra High」で起動する", "指定にいちばん近い、使える組み合わせで進め", "指定より上の推論レベルへ、勝手に上げない",
                          "同じ投稿の編集と公開は、1人ずつ", '--model "<使ったモデル・推論レベル>"'):
@@ -3710,8 +3712,9 @@ class PoolTests(unittest.TestCase):
         k.through("images")
         k.put("images/shot-01.png", noisy_png(640, 360))
         out = run(["status", "--open", "--jobs-dir", k.tmp.name])[1]
-        self.assertIn("［枠なし］画像の係＝運営Dot本体が、新規チャットで生成する", out)
-        self.assertIn("--run-id <運営Dot本体の実行ID>", out)
+        self.assertIn("［枠］画像の係（新しいサブエージェント）が実行する（受け取りの記録になる）", out)
+        self.assertIn("--run-id <担当の実行ID>", out)
+        self.assertNotIn("運営Dot本体の実行ID", out)
         n = Job(self, assets="no_official")  # 公式素材を使わないサイトでは、撮る仕事を出さない
         n.through("write")
         self.assertNotIn("撮る係", run(["status", "--open", "--jobs-dir", n.tmp.name])[1].split("担当の立て方")[0])
@@ -3802,7 +3805,7 @@ class PoolTests(unittest.TestCase):
         images = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))   # 画像の工程のひな形に、撮ったものが入っている
         self.assertEqual((images["screenshots"][0]["file"], images["screenshots"][0]["source_url"], images["hero"]["inputs"]),
                          ("images/shot-01.png", "https://example.com/official", ["images/shot-01.png"]))
-        self.assertIn("［枠なし］画像の係＝運営Dot本体が、新規チャットで生成する", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
+        self.assertIn("［枠］画像の係（新しいサブエージェント）が実行する", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
 
     def test_a_camera_without_a_browser_hands_in_the_official_pictures_it_saved(self):
         """ブラウザを起動できない実行環境でも、curl で保存した公式の画像の原本を、撮ったものとして提出できる（0枚で終わらせない）。"""
@@ -3892,13 +3895,17 @@ class PoolTests(unittest.TestCase):
         out = run(["status", "--open", "--jobs-dir", j.tmp.name])[1]
         self.assertIn("受け取りから70分。目安の60分を超えています：実行がまだ動いているかを確かめ、停止と保存物・投稿の状態を確認できた場合だけ、前担当を指定して引き継ぐ", out)
 
-    def test_pictures_and_wordpress_are_done_in_new_chats_outside_the_slots(self):
+    def test_pictures_go_to_a_sub_agent_and_wordpress_is_done_in_a_new_chat_outside_the_slots(self):
         j = Job(self, supervise="on")
         j.through("images")
         out = run(["next", "--job", str(j.dir)])[1]
-        for word in ("【運営Dot本体がすること】この工程は、運営Dot本体が、新規チャットで行う（サブエージェントの枠は使わない）", "画像1枚ごとに新規チャットを開き", "1記事分をまとめて投げ、待つあいだにほかの仕事を配る",
-                     "文字・数字・ロゴが崩れていないかを確かめてから返させる", "新規チャットを使えない環境では、空いた枠のサブエージェントに", "確かめる係（担当とは別の、新しいサブエージェント）を立てて実行させる"):
+        for word in ("【運営Dot本体がすること】この工程は、画像の係（新しいサブエージェント）に任せる", "作業票の場所と実行IDを渡し、担当自身に next を実行させる（受け取りの記録になる）",
+                     "運営Dot本体は、画像を作らない・抱えない", "渡したら待たずに、ほかの仕事を配る", "同じサイトの記事でも、枠が空いていれば、画像を同時に進めてよい",
+                     "【画像の係がすること】画像1枚ごとに", "1回の指示で1枚まるごと生成し、ファイルを保存する", "文字・数字・ロゴが崩れていないかを確かめてから、自分で submit する",
+                     "サブエージェントが画像を生成できない環境だけ、運営Dot本体が新規チャットで生成し、ファイルをこの作業票に保存する（待たない・止めない）",
+                     "確かめる係（担当とは別の、新しいサブエージェント）を立てて実行させる"):
             self.assertIn(word, out)
+        self.assertNotIn("運営Dot本体が、新規チャットで行う（サブエージェントの枠は使わない）", out)
         k = Job(self, supervise="on")
         k.through("draft")
         out = run(["next", "--job", str(k.dir)])[1]

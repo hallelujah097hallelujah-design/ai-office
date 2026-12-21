@@ -1254,8 +1254,9 @@ def load_plan(base):
 
 
 AGENT_DEFAULT = ("GPT-6.3 Astra", "Extra High")
-# サブエージェントの枠を使う工程。画像・下書き保存・公開は新規チャットで行うので、枠に数えない
-SLOT_STAGES = ("research", "write", "finish", "inspect")
+# サブエージェントの枠を使う工程。画像も、画像の係（新しいサブエージェント）に配る。運営Dot本体が抱えると、受け取られないまま何日も待つ票が出た。
+# 下書き保存・公開は、WordPressの接続を使える実行で行うので、枠に数えない
+SLOT_STAGES = ("research", "write", "finish", "images", "inspect")
 # 仕事1つの時間の目安（分。受け取ってから）。超えたら、実行が動いているかを確かめ、止まっていれば新しい担当で立て直す
 TIME_LIMIT = {"research": 60, "write": 40, "finish": 25, "images": 40, "draft": 20, "inspect": 25, "publish": 15, "review": 20, "shots": 25}
 
@@ -1271,8 +1272,10 @@ def agent_note(plan, limit=None):
     n = max(1, limit or plan.get("parallel") or 5)
     return (f"\n担当の立て方（標準）：サブエージェントの枠は{n}つ。役割は工程で分けるが、サブエージェントを役割に固定しない。"
             "仕事1つごとに新しいサブエージェントを立て、終わったら枠を空ける。受け渡しは、作業票のフォルダのファイルで行う。"
-            "\n  調べる係＝リサーチと分析（工程1）｜書く係＝執筆と装飾（工程2・3）｜撮る係＝公式画面のスクリーンショット（執筆と同時に進める）｜確かめる係＝工程ごとの上司の確認と、検品（工程6）"
-            "\n  画像（工程4）は、運営Dot本体が新規チャットで1枚ずつ生成する。下書き保存と公開（工程5・7）は、WordPressの接続を使える新規チャットで行う。どちらもサブエージェントの枠を使わない。"
+            "\n  調べる係＝リサーチと分析（工程1）｜書く係＝執筆と装飾（工程2・3）｜撮る係＝公式画面のスクリーンショット（執筆と同時に進める）｜画像の係＝画像の制作（工程4）｜確かめる係＝工程ごとの上司の確認と、検品（工程6）"
+            "\n  画像（工程4）も、枠を使って、画像の係（新しいサブエージェント）に配る。同じサイトの記事でも、枠が空いていれば同時に進める。運営Dot本体は、画像を抱えない。"
+            "サブエージェントが画像を生成できない環境だけ、運営Dot本体が新規チャットで生成して、ファイルを作業票に保存する（止めない）。"
+            "\n  下書き保存と公開（工程5・7）は、WordPressの接続を使える新規チャットで行う（サブエージェントの枠を使わない。同じサイトでは1件ずつ）。"
             "新規チャットを使えない環境では、空いた枠のサブエージェントに任せる（止めない）。"
             f"\nサブエージェントは「{model}・推論レベル {effort}」で起動する。その指定ができないときは、指定にいちばん近い、使える組み合わせで進め、next の --model に実際の組み合わせを書く（待たない・止まらない）。指定より上の推論レベルへ、勝手に上げない。"
             "\n運営Dot本体は、配るだけにする（today・start・受け渡し・本人への報告）。資料や本文を読まない・成果物を作らない・確認もしない。"
@@ -4147,13 +4150,15 @@ def brief(job, d):
     if supervised(job) and stage in PRODUCTION:
         who = {"research": "調べる係（新しいサブエージェント）に任せる", "write": "書く係（新しいサブエージェント）に任せる",
                "finish": "書く係に任せる（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係を立てる）",
-               "images": "運営Dot本体が、新規チャットで行う（サブエージェントの枠は使わない）",
+               "images": "画像の係（新しいサブエージェント）に任せる",
                "draft": "WordPressの接続を使える新規チャットに任せる（サブエージェントの枠は使わない）"}[stage]
         head += f"\n【運営Dot本体がすること】この工程は、{who}。"
         if stage == "images":
-            head += ("画像1枚ごとに新規チャットを開き、依頼文と素材（スクリーンショット・商品写真・ロゴ・デザイン見本）を渡して1枚まるごと生成させ、受け取ったファイルを保存する。"
-                     "1記事分をまとめて投げ、待つあいだにほかの仕事を配る。新規チャットには、できた画像を開いて、文字・数字・ロゴが崩れていないかを確かめてから返させる。"
-                     "\n  新規チャットを使えない環境では、空いた枠のサブエージェントに、作業票の場所と実行IDを渡して任せる。")
+            head += ("作業票の場所と実行IDを渡し、担当自身に next を実行させる（受け取りの記録になる）。運営Dot本体は、画像を作らない・抱えない。"
+                     "渡したら待たずに、ほかの仕事を配る。同じサイトの記事でも、枠が空いていれば、画像を同時に進めてよい。"
+                     "\n  【画像の係がすること】画像1枚ごとに、依頼文と素材（スクリーンショット・商品写真・ロゴ・デザイン見本）を渡して、1回の指示で1枚まるごと生成し、ファイルを保存する。"
+                     "できた画像を開いて、文字・数字・ロゴが崩れていないかを確かめてから、自分で submit する。"
+                     "\n  サブエージェントが画像を生成できない環境だけ、運営Dot本体が新規チャットで生成し、ファイルをこの作業票に保存する（待たない・止めない）。")
         elif stage == "draft":
             head += ("作業票の場所を渡し、下の指示のとおりに保存させる。同じサイトでは1件ずつ行う（同じ投稿を2人が同時に触らない）。"
                      "\n  下書き保存は、画像ファイルを渡せる実行で行う。新規チャットに画像を渡せない・接続を使えないときは、待たずに、接続を持つ1人（運営Dot本体か、空いた枠のサブエージェント）がすぐ行う。"
@@ -4579,7 +4584,7 @@ def task_of(job, d, me):
     line = {"research": f"調べる係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
             "write": f"書く係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
             "finish": f"書く係が実行する（執筆を担当したサブエージェントに続けさせる。続けられなければ、新しい書く係。受け取りの記録になる）：{take('担当')}",
-            "images": f"画像の係＝運営Dot本体が、新規チャットで生成する（受け取りの記録になる）：{take('運営Dot本体')}",
+            "images": f"画像の係（新しいサブエージェント）が実行する（受け取りの記録になる）：{take('担当')}",
             "draft": f"WordPressの係＝新規チャットで下書き保存する（同じサイトでは1件ずつ。新規チャットに画像を渡せないときは、待たずに運営Dot本体が行う。受け取りの記録になる）：{take('担当')}",
             "inspect": f"確かめる係（検品。担当とも上司とも別の、新しいサブエージェント）が実行する（受け取りの記録になる）：{take('検品担当')}",
             "publish": f"WordPressの係＝新規チャットで公開する（1記事ずつ）：{me} next --job {d} --run-id <実行ID>"}[stage]
@@ -5619,9 +5624,14 @@ def redo_wait(job, d, kind, reason, routes):
 
 OUTSIDE_MAX = 5      # 接続や障害の解決を待つ記事を、サイトごとにためてよい本数。これを超えたら、そのサイトの新しい記事は始めない
 QUIET_MINUTES = 20   # 受け取った仕事で、保存が止まっていると見なすまでの時間
-LANE_IDLE = 60       # 同じサイトで1件ずつ進める仕事（画像・WordPress）で、先頭の票がこの分数進まなければ、後ろの票も配る
+LANE_IDLE = 60       # 同じサイトで1件ずつ進める仕事（WordPress）で、先頭の票がこの分数進まなければ、後ろの票も配る
 LANE_YIELD = 2       # 進まない票を飛ばして配る数の上限（同じサイトの同じ作業で）
 AUTO_TAKEOVER = 120  # 受け取りからこの分数を超え、保存も止まっている仕事は、前の担当を指定しなくても、次に受け取った実行が引き継ぐ
+
+
+def image_share(limit):
+    """1つのサイトが、画像の制作に同時に使える枠の数（全体の半分。端数は切り上げ）。画像がたまったサイトが、ほかのサイトの枠まで使い切らないようにする。"""
+    return max(1, (limit + 1) // 2)
 
 
 def waits_outside(job, d, blocked, routes):
@@ -5670,7 +5680,7 @@ def route_problem(job, routes, kind, base=None):
 
 def dispatch_work(active, me, limit, blocks, conns, suspect):
     """既に受け取った仕事は枠に含めて再配布しない。画面撮影にも別に枠を確保する。"""
-    jobs, lanes, taken = [], set(), 0
+    jobs, lanes, taken, painting, share = [], set(), 0, {}, image_share(limit)
     for _, _, j, d in fair_order(active):
         t, lines = task_lines(j, d, me)
         floor, kind = j["floor_id"], t["kind"]
@@ -5683,6 +5693,8 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
         else:
             camera, shooter = bool(shooter), None
         taken += int(t["slot"] and bool(busy) and not stale) + int(camera)
+        if kind == "images" and busy and not stale:
+            painting[floor] = painting.get(floor, 0) + 1
         if lane and busy and not stale:
             lanes.add(lane)
         jobs.append((j, d, t, lines, lane, busy, camera, stale, shooter))
@@ -5714,6 +5726,8 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
             print(f"    ［待機］{reason}")
         elif lane and lane in lanes:
             print("    ［順番待ち］同じサイトの同じ作業は1件ずつ")
+        elif kind == "images" and painting.get(floor, 0) >= share:
+            print(f"    ［順番待ち］同じサイトの画像は同時に{share}件まで（ほかのサイトの枠を空けておく）")
         elif t["slot"] and not slots:
             print("    ［順番待ち］サブエージェントの空き待ち")
         else:
@@ -5725,6 +5739,8 @@ def dispatch_work(active, me, limit, blocks, conns, suspect):
                 print("\n".join(lines[:2]))
             assigned += 1
             slots -= int(t["slot"])
+            if kind == "images":
+                painting[floor] = painting.get(floor, 0) + 1
             waited = (minutes_since(busy.get("at")) if stale else minutes_since(handoff(j)["opened_at"])) if lane else 0
             if lane and waited >= LANE_IDLE and passed.get(lane, 0) < LANE_YIELD:
                 # 先頭の票が進まないまま、同じサイトの後ろの票を何時間も待たせない（一案件の停止を、ほかの案件へ連鎖させない）
@@ -5884,7 +5900,7 @@ def cmd_today(a):
     slots, assigned = limit, 0
     if active:
         print(f"\n1. 途中の作業票を先に進める（{len(active)}件。サイトを一巡しながら、各サイトで差し戻し・確認・終わりに近い工程を優先）"
-              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。同じサイトの画像生成とWordPress操作はそれぞれ1件ずつ（先頭の票が{LANE_IDLE}分進まなければ、次の票も配る）。")
+              f"\n   ［枠］の仕事は、空いている枠の数だけ、上から同時に配る（枠は{limit}つ。順番に1本ずつ進めない）。画像も［枠］の仕事で、同じサイトの記事でも同時に進める（1サイト{image_share(limit)}件まで）。同じサイトのWordPress操作は1件ずつ（先頭の票が{LANE_IDLE}分進まなければ、次の票も配る）。")
         slots, assigned = dispatch_work(active, me, limit, blocks, conns, suspect)
         print(HANDOFF_NOTE)
     picks, blocked_new, waiting_outside = [], [], []
