@@ -973,6 +973,38 @@ class ArticleJobTests(unittest.TestCase):
                 # 次の組を試すために、画像の工程へ戻す
                 self.assertEqual(run(["back", "--job", str(j.dir), "--to", "images", "--reason", "スクリーンショットの大きさの確認をやり直すため", "--run-id", "maker-1"])[0], 0)
 
+    def test_when_twice_the_size_cannot_be_taken_the_phone_view_header_is_used_and_work_goes_on(self):
+        """本人：公式サイトのヘッダーをスクショで撮って載せたり、スマホ表示に切り替えて撮ったりして、応用して進める。画像を理由に止めない。"""
+        j = Job(self)
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        for words in ("7. 公式の商品写真が手に入らない・保存した画像が合っていない・2倍で撮れないときは、公式サイトのヘッダー",
+                      "スマホ表示（横390px前後）を等倍のまま撮り、css_width に画像の横幅と同じ数を書く", "撮れないことを理由に保留にしない",
+                      "公式の商品写真・素材が見つからない／取得が時間切れになる／保存してあった画像が別の商品だった", "ヘッダー（最初に見える範囲。ロゴ・商品名・キービジュアルが写る所）を撮って、そのまま載せる",
+                      "「転載できる公式素材がない」で止めない"):
+            self.assertIn(words, brief)
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        # スマホ表示を等倍で撮った画面（横390px）：css_width に同じ数を書けば通る。まとめには、等倍で撮ったことが出る
+        for kind in ("screen", "visual"):
+            j.put("images/shot-01.png", noisy_png(390, 560))
+            j.put("images.json", dict(data, screenshots=[dict(SHOTS[0], kind=kind, css_width=390)]))
+            code, out = j.submit()
+            self.assertEqual(code, 0, (kind, out))
+            self.assertIn("スマホ表示を等倍で撮った画像が1枚（2倍で撮れない実行環境", out)
+            self.assertEqual(run(["back", "--job", str(j.dir), "--to", "images", "--reason", "スクリーンショットの大きさの確認をやり直すため", "--run-id", "maker-1"])[0], 0)
+        # 等倍と書いていない小さい画像・1行だけの切り抜き・小さすぎる画像は、これまでどおり通さない
+        for kind, css, size, shown in (("visual", None, (390, 560), "横600px以上で取得してください"), ("screen", 390, (350, 700), "いまの画像：350×700"),
+                                       ("screen", 300, (390, 560), "いまの画像：390×560"), ("visual", 390, (390, 400), "小さすぎます（390×400）")):
+            j.put("images/shot-01.png", noisy_png(*size))
+            shot = {k: v for k, v in SHOTS[0].items() if k != "css_width"}
+            j.put("images.json", dict(data, screenshots=[dict(shot, kind=kind, **({} if css is None else {"css_width": css}))]))
+            code, out = j.submit()
+            self.assertEqual(code, 1, (kind, css, size))
+            self.assertIn(shown, out)
+            if "小さすぎます" not in shown:                       # 大きさの不合格には、等倍で撮る進め方を添える
+                self.assertIn("スマホ表示（横390px前後）を等倍のまま撮り、css_width に画像の横幅と同じ数を書けば通ります", out)
+
     def test_screenshot_size_is_not_asked_of_jobs_that_already_passed_images(self):
         j = Job(self)
         j.through("draft")

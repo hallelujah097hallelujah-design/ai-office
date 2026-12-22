@@ -113,12 +113,24 @@ OWNER_FIRST = """【オーナー最優先ルール】ほかの決まり・原本
   4. 本文にそのまま載せる公式の絵は2枚以上。文章の切り抜きは数えない（文章で伝わる内容は、本文に書く）。
   5. 記事は5,000〜8,000字が標準。H2とH3の両方を使う。本編のH2は、結論→理由→具体例→結論の順で、1つ300字以上。
      足すのは、同じ人が次に調べる疑問・状況別の答え・具体例。言い換えや一般論で水増ししない。
-  6. 手順は番号つきリストと画面、比較は表。実際につまずく点・失敗例を2つ以上、本編に入れる。"""
+  6. 手順は番号つきリストと画面、比較は表。実際につまずく点・失敗例を2つ以上、本編に入れる。
+  7. 公式の商品写真が手に入らない・保存した画像が合っていない・2倍で撮れないときは、公式サイトのヘッダー（最初に見える範囲。PC表示でも、スマホ表示に切り替えてでも）を
+     撮って載せ、応用して先へ進める。画像を理由に止めない・保留にしない。"""
 AS_IS_CSS = (280, 560)   # 本文にそのまま載せるスクリーンショット：切り出した範囲の、撮ったときの画面上の横幅（px）。これより広いと、スマホで文字が読めない
 AS_IS_MIN_W = 640        # 同じく、画像そのものの横幅の下限（2倍で撮って、にじませない）
+ONE_X = (360, 639)      # 2倍でも拡大でも撮れない実行環境で、スマホ表示を等倍で撮った画像の横幅（px）。本人の指示：撮れないことで止めず、スマホ表示のヘッダーを撮って進める
+ONE_X_HOW = "2倍でも拡大でも撮れない実行環境では、スマホ表示（横390px前後）を等倍のまま撮り、css_width に画像の横幅と同じ数を書けば通ります（横360〜639px。縦は520px以上が目安）"
+
+
+def one_x_mobile(item, w):
+    """スマホ表示を等倍で撮った、と書いてある画像か（css_width が、画像の横幅と同じ）。"""
+    css = item.get("css_width") if isinstance(item, dict) else None
+    return isinstance(css, (int, float)) and not isinstance(css, bool) and ONE_X[0] <= w <= ONE_X[1] and abs(w - css) <= 2
+
+
 AS_IS_SIZE = ("スクリーンショット {rel}：本文にそのまま載せる画像は、スマホで文字が読める形で撮ってください。公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮るのが基本です"
               "（PCの幅で撮った横長の画面は、スマホでは半分以下に縮んで、文字が読めません）。スマホ表示のないページは、切り出す範囲の横幅を、撮ったときの画面上で560px以内にします。"
-              "images.json のその画像の css_width に、切り出した範囲の画面上の横幅（px。スマホ幅で撮ったなら390）を書きます（280〜560）。画像そのものの横幅は640px以上にします（いまの画像：{w}×{h}、css_width：{css}）")
+              "images.json のその画像の css_width に、切り出した範囲の画面上の横幅（px。スマホ幅で撮ったなら390）を書きます（280〜560）。画像そのものの横幅は640px以上にします（いまの画像：{w}×{h}、css_width：{css}）。" + ONE_X_HOW)
 SHOT_AREA = 200_000  # スクリーンショットの最小の広さ（横×縦）。1行だけの切り抜きを通さない
 # リサーチにだけ使い、本文には引用もリンクもしないページ
 REVIEW_LINK = re.compile(r"review\.rakuten\.co\.jp|amazon\.co\.jp/[^\"'\s>]*(?:product-reviews|customer-reviews)|shopping\.yahoo\.co\.jp/[^\"'\s>]*(?:store_rating|review)"
@@ -3345,6 +3357,7 @@ def check_images(job, d, run_id=None):
     # すでに画像の工程に合格している作業票には、あとから足した基準を、さかのぼって求めない
     passed_before = any(p.get("stage") == "images" and not p.get("superseded") for p in job.get("passes", []))
     seen, long_prompts, shown, crops = {}, [], [], []   # shown：本文にそのまま載せる公式の絵。crops：文章の切り抜き
+    one_x = []                                          # スマホ表示を等倍で撮った画像（2倍で撮れない実行環境）
 
     def official_one(item, label):
         """公式の画像を、そのまま見出しの画像にする（写真・キービジュアル・商品写真・画面）。寸法はそろえない。"""
@@ -3359,14 +3372,15 @@ def check_images(job, d, run_id=None):
         elif kind not in SHOW_KINDS or kind == "text":
             errors.append(f"{label}：kind に、何の絵かを書いてください（photo＝写真／visual＝キービジュアル・バナー／screen＝アプリや手続きの画面／table＝料金表・日程表）。"
                           "文章の切り抜きは、見出しの画像にしません（文章は本文に書く）")
-        elif got[0] < OFFICIAL_MIN_W or got[0] * got[1] < SHOT_AREA:
-            errors.append(f"{label}：画像が小さすぎます（{got[0]}×{got[1]}）。横{OFFICIAL_MIN_W}px以上の、絵がはっきり見える大きさで取得してください")
+        elif (got[0] < OFFICIAL_MIN_W and not one_x_mobile(item, got[0])) or got[0] * got[1] < SHOT_AREA:
+            errors.append(f"{label}：画像が小さすぎます（{got[0]}×{got[1]}）。横{OFFICIAL_MIN_W}px以上の、絵がはっきり見える大きさで取得してください。{ONE_X_HOW}")
         elif len(text_of(item.get("alt"))) < 10:
             errors.append(f"{label}：alt に「どの公式の、何の画像か」と、その見出しの答えを書いてください")
         elif got[3] and (d / got[2]).stat().st_size > IMAGE_MAX_BYTES:
             errors.append(f"{label}：ファイルが{(d / got[2]).stat().st_size // 1024}KBあります。記事に置く画像は1枚{IMAGE_MAX_BYTES // 1024}KBまでにします。寸法はそのままで、WebPかJPEGで保存し直してください")
         else:
             shown.append(got[2])
+            one_x.extend([got[2]] if got[0] < OFFICIAL_MIN_W else [])
 
     def one(item, label, expected, hero=False):
         if not isinstance(item, dict):
@@ -3459,16 +3473,18 @@ def check_images(job, d, run_id=None):
                 errors.append(f"スクリーンショット {rel}：本文にそのまま載せる画像は、kind に、何の絵かを書いてください（photo＝写真／visual＝キービジュアル・バナー／screen＝アプリや手続きの画面／"
                               "table＝料金表・日程表／text＝文章の切り抜き）。文章の切り抜きは、公式の絵の枚数に数えません")
             elif kind in ("photo", "visual"):
-                if w < OFFICIAL_MIN_W:
-                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せる写真・キービジュアルは、横{OFFICIAL_MIN_W}px以上で取得してください（いま{w}×{h}）")
+                if w < OFFICIAL_MIN_W and not one_x_mobile(shot, w):
+                    errors.append(f"スクリーンショット {rel}：本文にそのまま載せる写真・キービジュアルは、横{OFFICIAL_MIN_W}px以上で取得してください（いま{w}×{h}）。{ONE_X_HOW}")
                 else:
                     as_is.append(rel)
                     shown.append(rel)
+                    one_x += [rel] if w < OFFICIAL_MIN_W else []
             else:
                 css = shot.get("css_width")
-                if isinstance(css, (int, float)) and not isinstance(css, bool) and AS_IS_CSS[0] <= css <= AS_IS_CSS[1] and AS_IS_MIN_W <= w <= css * 3.2 + 1:
+                if one_x_mobile(shot, w) or (isinstance(css, (int, float)) and not isinstance(css, bool) and AS_IS_CSS[0] <= css <= AS_IS_CSS[1] and AS_IS_MIN_W <= w <= css * 3.2 + 1):
                     as_is.append(rel)
                     (crops if kind == "text" else shown).append(rel)
+                    one_x += [rel] if one_x_mobile(shot, w) else []
                 else:
                     errors.append(AS_IS_SIZE.format(rel=rel, w=w, h=h, css=css if css not in (None, "") else "未記入"))
         owner = next((b for b in body if strip_tags(text_of(b.get("h2"))) == strip_tags(text_of(shot.get("h2")))), None) if text_of(shot.get("h2")) else None
@@ -3476,6 +3492,8 @@ def check_images(job, d, run_id=None):
         if local and owner is not None and text_of(owner.get("made")) == "ai_one_shot" and rel not in passed_in(owner) and text_of(shot.get("show")) != "as_is":
             errors.append(f"スクリーンショット {rel} を置く見出し「{text_of(shot.get('h2'))[:18]}」の画像の inputs に、このファイルがありません。"
                           "スクリーンショットは、素材として画像生成に渡して、1枚の画像の中に作らせてください（本文にそのまま載せるなら、show を as_is にします）")
+    if one_x:
+        flags.append(f"スマホ表示を等倍で撮った画像が{len(set(one_x))}枚（2倍で撮れない実行環境。PCでは小さく見える）")
     mat_errors, mat_files = check_materials(job, d, data)
     errors += mat_errors
     files += [x for x in mat_files if x not in files]
@@ -4716,6 +4734,10 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・参照にない人物・キャラクターが入った → その見出しは生成をやめて、型1にする。
   ・公式の画像が400KBを超える → 不採用にしない。寸法はそのまま、WebPかJPEGで保存し直して使う。
   ・公式ページを表示倍率2倍で撮れない → ページの拡大（Ctrl と +）を250〜300%にして、画面をそのまま撮る（下の「拡大して撮る」）。それでも撮れなければ、公式の画像の原本を保存して進める。
+    拡大もできない実行環境 → スマホ表示（横390px前後）を等倍のまま撮り、css_width に画像の横幅と同じ数を書く（横360〜639px。縦は520px以上が目安）。撮れないことを理由に保留にしない。
+  ・公式の商品写真・素材が見つからない／取得が時間切れになる／保存してあった画像が別の商品だった → 公式サイトの商品ページ（なければトップページ）を開き、
+    ヘッダー（最初に見える範囲。ロゴ・商品名・キービジュアルが写る所）を撮って、そのまま載せる（kind は visual。source_url はそのページ）。PCの表示で撮ってよく（横600px以上）、
+    スマホ表示に切り替えて撮ってもよい。同じページのヘッダーを、画像生成の素材（ロゴ・商品の見た目）にも使える。「転載できる公式素材がない」で止めない（本人の指示）。
 
 画像の作り方（型は3つ。見出しごとに、内容がいちばん伝わる型を選ぶ）
   ・見出しの内容が、公式の画像でそのまま伝わるなら、型1にする（生成しないので、早く進む）。生成するのは、アイキャッチと、公式の画像では伝わらない見出し（数字のまとめ・比較・手順の流れ）。
@@ -5530,6 +5552,8 @@ def cmd_shots(a):
     本文にそのまま載せる分は、公式ページをスマホの幅（横390px前後）・表示倍率2倍で開いて撮る（PCの幅で撮った横長の画面は、スマホで半分以下に縮んで、文字が読めない）。
     スマホ表示のないページは、切り出す範囲の横幅を画面上で560px以内にする。画像の横幅は640px以上。撮ったあとの画像に、文字・図・別の画像を重ねない（赤枠が要るなら、撮る前にページの上で付ける）。
     ウィンドウの幅も表示倍率も指定できないブラウザでは、ページの拡大を250〜300%にして、画面をそのまま撮る（表示の幅＝ウィンドウ幅÷拡大率。画像はウィンドウ幅のまま）。撮った画像を、あとから引き伸ばさない。
+    2倍でも拡大でも撮れない実行環境では、スマホ表示（横390px前後）を等倍のまま撮り、css_width に画像の横幅と同じ数を書く（横360〜639px。縦は520px以上が目安）。「2倍で撮れない」で止めない。
+  ・商品写真が見つからない・取得できないページでは、公式サイトのヘッダー（最初に見える範囲。ロゴ・商品名・キービジュアルが写る所）を、PC表示とスマホ表示の両方で撮る（本人の指示。画像を理由に止めない）。
   ・商品写真・パッケージ・ロゴも撮る：公式サイト（メーカー・ブランド・提供元）のページで、商品やロゴが大きく写る範囲を撮る（画像の工程で、アイキャッチや表に使う）。
   ・楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページは撮らない（そのサイト自体がテーマの記事は別）。
   ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
