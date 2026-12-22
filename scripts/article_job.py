@@ -2433,6 +2433,98 @@ def backup_gap(base):
     return len(moved), bk
 
 
+APPROVAL_NOTE = ("本人がいない実行で、WordPressの操作にツールの承認（Allow … to use WordPress のような確認）が出たら、接続を使えないのと同じに扱う。承認を待たない。"
+                 "承認が出ない経路（このサイトに中継の接続が登録されていればそれ。なければ、定期実行を動かしている運営Dot本体）で行う。"
+                 "どの経路でも承認が要るなら、この作業票だけ hold --kind owner で保留にし（理由に、どの操作に承認が要るかを書く）、ほかの作業票を先へ進める。"
+                 "承認が期限切れになった操作は、結果を確かめる前にやり直さない（投稿・メディアの一覧で、できているかを先に見る。二重登録を防ぐ）。")
+BACKUP_PART = 75 * 1024 * 1024    # 写しの1ファイルの上限。保管先（クラウドストレージの接続）は、1ファイル100MiBを超えると受け取らない
+BACKUP_NAME = re.compile(r"^(aio-jobs-(?:changed-)?\d{8}-\d{6}(?:-[0-9a-f]{8})?)\.(?:zip(?:\.\d{3})?|manifest\.json)$")
+
+
+def sha_file(path):
+    """大きいファイルの検証値（読み込みは少しずつ）。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def split_backup(target, info):
+    """写しを、保管先が受け取れる大きさに分け、目録（全体と各ファイルの検証値）を書く。目録のパスと、置くファイルの名前を返す。"""
+    whole, size = sha_file(target), target.stat().st_size
+    parts = []
+    if size > BACKUP_PART:
+        with open(target, "rb") as src:
+            for n in range(1, 1000):
+                block = src.read(BACKUP_PART)
+                if not block:
+                    break
+                part = target.with_name(f"{target.name}.{n:03d}")
+                part.write_bytes(block)
+                parts.append({"name": part.name, "size": len(block), "sha256": hashlib.sha256(block).hexdigest()})
+        if sum(x["size"] for x in parts) != size:
+            sys.exit("写しを分けられませんでした（大きすぎます）。直前の写しを残します")
+        target.unlink()                       # 分けた写しと全体の両方を置くと、作業ディスクを2倍使う
+    else:
+        parts.append({"name": target.name, "size": size, "sha256": whole})
+    manifest = target.with_name(target.stem + ".manifest.json")
+    write_json(manifest, {"kind": "aio-backup-manifest", "file": target.name, "size": size, "sha256": whole, "parts": parts,
+                          **{k: info[k] for k in ("made_at", "latest_event", "jobs", "build")},
+                          **({"changed_since": info["base"]} if info.get("base") else {})})
+    return manifest, [x["name"] for x in parts]
+
+
+def tidy_backups(out, keep):
+    """作業ディスクの古い写しを片づける。残すのは keep の世代（いま作った写し・保管先に置いた最後の写し・差分の元になる完全な写し）。"""
+    gone, freed = set(), 0
+    for path in sorted(Path(out).iterdir()):
+        m = BACKUP_NAME.match(path.name)
+        if not m or m.group(1) in keep or not path.is_file() or path.is_symlink():
+            continue
+        try:
+            size = path.stat().st_size
+            path.unlink()
+        except OSError:
+            continue                          # 消せない実行環境では、そのまま残す（写しの作成は止めない）
+        gone.add(m.group(1))
+        freed += size
+    return len(gone), freed
+
+
+def backup_stem(value):
+    """写しの記録（ZIPか目録のパス）から、世代の名前。"""
+    m = BACKUP_NAME.match(Path(str(value or "")).name)
+    return m.group(1) if m else ""
+
+
+def assemble_backup(manifest, temp):
+    """目録から、分けた写しを1つのZIPに戻す。大きさと検証値が合わなければ使わない。"""
+    try:
+        doc = json.loads(Path(manifest).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sys.exit(f"目録を読めません：{manifest}")
+    if not isinstance(doc, dict) or doc.get("kind") != "aio-backup-manifest" or not isinstance(doc.get("parts"), list) or not doc["parts"]:
+        sys.exit("このファイルは、backup が書いた目録（manifest.json）ではありません")
+    joined = Path(temp) / "assembled.zip"
+    h = hashlib.sha256()
+    with open(joined, "wb") as out:
+        for part in doc["parts"]:
+            name = text_of(part.get("name")) if isinstance(part, dict) else ""
+            src = Path(manifest).parent / name
+            if not BACKUP_NAME.match(name) or not src.is_file() or src.is_symlink():
+                sys.exit(f"分けた写しが足りません：{name or '（名前なし）'}。目録と同じフォルダーに、分けたファイルを全部置いてください")
+            if src.stat().st_size != part.get("size") or sha_file(src) != part.get("sha256"):
+                sys.exit(f"分けた写しの大きさか検証値が、目録と合いません：{name}。保管先から取り直してください")
+            with open(src, "rb") as f:
+                for block in iter(lambda: f.read(1024 * 1024), b""):
+                    out.write(block)
+                    h.update(block)
+    if joined.stat().st_size != doc.get("size") or h.hexdigest() != doc.get("sha256"):
+        sys.exit("つなぎ直した写しの検証値が、目録と合いません。この写しは使いません")
+    return joined
+
+
 def cmd_backup(a):
     base = Path(a.jobs_dir).expanduser().resolve()
     record = base / "backup.json"
@@ -2441,8 +2533,11 @@ def cmd_backup(a):
         if not text_of(bk.get("file")):
             sys.exit("まだ写しがありません。先に backup --jobs-dir <保存先> で写しを作ってください")
         bk.update(stored=text_of(a.stored).strip()[:300], stored_at=now())
+        if isinstance(bk.get("full"), dict) and backup_stem(bk["full"].get("file")) == backup_stem(bk["file"]):
+            bk["full"]["stored"] = bk["stored"]
         write_json(record, bk)
         print(f"写しを置いた場所を記録しました：{bk['stored']}（{Path(bk['file']).name}）")
+        print("作業ディスクの古い写しは、次に backup を実行したときに片づけます（残すのは、新しい写しと、保管先に置いた最後の写し）。")
         return 0
     jobs = all_jobs(base)
     out = Path(a.out).expanduser().resolve() if a.out else base.parent / "aio-backup"
@@ -2450,11 +2545,21 @@ def cmd_backup(a):
         sys.exit("写しの出力先は、作業票の保存先の外にしてください")
     out.mkdir(parents=True, exist_ok=True)
     done = {d.name for job, d in jobs if job["stage"] == "done" and job["state"] == "done"}
-    target, count, skipped = out / f"aio-jobs-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip", 0, 0
-    if target.exists():
+    full = bk.get("full") if isinstance(bk.get("full"), dict) else ({"file": bk["file"], "made_at": bk.get("made_at"), "latest_event": bk.get("latest_event"),
+                                                                     "job_hashes": bk["job_hashes"], "stored": text_of(bk.get("stored"))}
+                                                                    if text_of(bk.get("file")) and isinstance(bk.get("job_hashes"), dict) and bk.get("kind") != "changed" else None)
+    changed = bool(getattr(a, "changed", False))
+    if changed and not full:
+        print("完全な写しがまだないので、今回は完全な写しを作ります（変わった分だけの写しは、完全な写しが元になります）。")
+        changed = False
+    hashes = {d.name: sha(d / "job.json") for _, d in jobs}
+    only = {name for name, digest in hashes.items() if full["job_hashes"].get(name) != digest} if changed else None
+    target, count, skipped = out / f"aio-jobs-{'changed-' if changed else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip", 0, 0
+    if target.exists() or target.with_name(target.stem + ".manifest.json").exists():
         target = target.with_name(f"{target.stem}-{os.urandom(4).hex()}.zip")
-    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD,
-            "job_hashes": {d.name: sha(d / "job.json") for _, d in jobs}}
+    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD, "job_hashes": hashes}
+    if changed:
+        info.update(kind="changed", base={"file": Path(full["file"]).name, "made_at": full.get("made_at"), "latest_event": full.get("latest_event")})
     mtimes = {}
     with tempfile.TemporaryDirectory(dir=out) as temp:
         incoming = Path(temp) / target.name
@@ -2467,6 +2572,8 @@ def cmd_backup(a):
                 if rel.parts[0] in done and path.suffix.lower() in IMAGE_EXT:
                     skipped += 1
                     continue
+                if only is not None and len(rel.parts) > 1 and rel.parts[0] in hashes and rel.parts[0] not in only:
+                    continue                  # 完全な写しのあと動いていない作業票は、入れない
                 before = path.stat()
                 z.write(path, rel.as_posix())
                 after = path.stat()
@@ -2479,15 +2586,60 @@ def cmd_backup(a):
             if z.testzip():
                 sys.exit("バックアップの検証に失敗しました。直前の写しを残します")
         os.replace(incoming, target)
-    write_json(record, dict(info, file=str(target)))
-    print(f"写しを作りました：{target}（{target.stat().st_size // 1024}KB・作業票{len(jobs)}件・ファイル{count}個" + (f"・公開済みの記事の画像{skipped}枚は除外" if skipped else "") + "）")
-    print("この写しを、再接続や再起動のあとも消えない場所（運営Dotのライブラリや、接続しているクラウドストレージ）へ置きます。")
+    size = target.stat().st_size
+    manifest, names = split_backup(target, info)
+    if not changed:
+        full = {"file": str(target), "made_at": info["made_at"], "latest_event": info["latest_event"], "job_hashes": hashes, "stored": ""}
+    last = ({"file": bk["file"], "stored": bk["stored"]} if text_of(bk.get("stored")) and text_of(bk.get("file"))
+            else bk.get("last_stored") if isinstance(bk.get("last_stored"), dict) else None)     # 保管先に置いた、最後の写し
+    write_json(record, dict(info, file=str(target), manifest=str(manifest), parts=names, full=full, **({"last_stored": last} if last else {})))
+    what = f"変わった分だけの写し（作業票{len(only)}件。元の完全な写し：{Path(full['file']).name}）" if changed else "写し"
+    print(f"{what}を作りました：{target}（{size // 1024}KB・作業票{len(jobs)}件・ファイル{count}個" + (f"・公開済みの記事の画像{skipped}枚は除外" if skipped else "") + "）")
+    if len(names) > 1:
+        print(f"保管先は1ファイル100MiBを超えると受け取らないため、{len(names)}個に分けました（1個{BACKUP_PART // (1024 * 1024)}MiBまで）：{names[0]} 〜 {names[-1]}")
+    print(f"目録（全体と各ファイルの大きさ・検証値）：{manifest}")
+    print("この写し" + (f"（分けた{len(names)}個）" if len(names) > 1 else "") + "と目録を、再接続や再起動のあとも消えない場所（接続しているクラウドストレージの保管庫）へ置きます。")
     print(f"置いたら、場所を記録します：{Path(sys.argv[0])} backup --jobs-dir {base} --stored \"<置いた場所とファイル名>\"")
+    print("保管先への保存に承認が要る・失敗したときは、写しを作業ディスクに置いたまま、記事の作業を先へ進めます（保存待ちで止めない）。次に保存できるときに置きます。")
+    if changed:
+        print(f"戻すとき：{Path(sys.argv[0])} restore --jobs-dir <保存先> --from <完全な写しのZIPか目録> --then <この写しのZIPか目録>")
+    else:
+        print(f"次からは、変わった分だけの写しで足ります（小さい）：{Path(sys.argv[0])} backup --jobs-dir {base} --changed　完全な写しは1日1回。")
+    print(f"起動のたびに、保管庫のいちばん新しい目録の latest_event を today に渡すと、作業領域が古い状態に戻っていないかを確かめます：today --jobs-dir {base} --vault-latest \"{info['latest_event']}\"")
+    if not getattr(a, "keep_old", False):
+        keep = {backup_stem(target), backup_stem((last or {}).get("file")), "" if text_of(full.get("stored")) else backup_stem(full.get("file"))}
+        gone, freed = tidy_backups(out, keep - {""})
+        if gone:
+            print(f"作業ディスクの古い写し{gone}世代（{freed // (1024 * 1024)}MiB）を片づけました。残したのは、いま作った写し・保管先に置いた最後の写し・まだ保管先に置いていない完全な写しです（残したいときは --keep-old）。")
     return 0
 
 
-def stage_restore(src, staged):
-    """壊れた写しで稼働中の票を途中まで書き換えない。別の場所で全件照合する。"""
+def stage_restore(src, staged, then=None):
+    """壊れた写しで稼働中の票を途中まで書き換えない。別の場所で全件照合する。then は、変わった分だけの写し（完全な写しの上に重ねる）。"""
+    info = unpack_backup(src, staged)
+    if info.get("kind") == "changed":
+        sys.exit("この写しは、変わった分だけの写しです。--from に完全な写しを、--then にこの写しを指定してください")
+    if then:
+        with zipfile.ZipFile(then) as z:
+            try:
+                over = json.loads(z.read("aio-backup.json").decode("utf-8"))
+            except (KeyError, ValueError):
+                sys.exit("--then のZIPは、backup で作った写しではありません（aio-backup.json がありません）")
+            tops = {n.split("/")[0] for n in z.namelist() if "/" in n}
+        base_of = over.get("base") if isinstance(over.get("base"), dict) else {}
+        if over.get("kind") != "changed" or base_of.get("latest_event") != info.get("latest_event") or base_of.get("made_at") != info.get("made_at"):
+            sys.exit("--then の写しは、この完全な写しを元にしたものではありません（元の写しの時刻が合いません）。組み合わせを確かめてください")
+        keep = set(over.get("job_hashes", {}))
+        for d in [p.parent for p in staged.glob("*/job.json")]:
+            if d.name in tops or d.name not in keep:
+                shutil.rmtree(d)                  # 変わった作業票は丸ごと入れ替える。完全な写しのあとに取り消した作業票は残さない
+        info = unpack_backup(then, staged)
+    verify_restore(staged, info)
+    return info
+
+
+def unpack_backup(src, staged):
+    """写しのZIPを、検査しながら staged へ展開する。"""
     with zipfile.ZipFile(src) as z:
         try:
             info = json.loads(z.read("aio-backup.json").decode("utf-8"))
@@ -2517,6 +2669,11 @@ def stage_restore(src, staged):
             # 旧版のZIPは秒単位。展開時刻で「作業中」と誤判定しない。
             t = mtimes.get(n, int(datetime(*member.date_time, tzinfo=source_zone).timestamp()) * 1_000_000_000)
             os.utime(path, ns=(t, t))
+    return info
+
+
+def verify_restore(staged, info):
+    """展開した作業票が、写しの記録（件数・検証値・合格済みのファイル・最新の日時）と合うか。"""
     dirs = [p.parent for p in staged.glob("*/job.json")]
     if len(dirs) != info["jobs"]:
         sys.exit("写しの作業票数が一致しません")
@@ -2537,20 +2694,27 @@ def stage_restore(src, staged):
     if latest_event(staged) != info["latest_event"]:
         sys.exit("作業票の最新日時と写しの記録が一致しません")
     board_data(staged)
-    return info
 
 
 def cmd_restore(a):
     base = Path(a.jobs_dir).expanduser().resolve()
     src = Path(a.source).expanduser().resolve()
-    if not src.is_file() or not zipfile.is_zipfile(src):
-        sys.exit(f"写しのZIPを読めません：{src}")
-    if src.is_relative_to(base) or base == base.parent:
-        sys.exit("写しは保存先の外へ置き、専用の作業票フォルダを指定してください")
-    with tempfile.TemporaryDirectory(dir=base.parent, prefix=".aio-restore-") as name:
+    then = Path(a.then).expanduser().resolve() if getattr(a, "then", "") else None
+    for given in filter(None, (src, then)):
+        if not given.is_file() or not (given.name.endswith(".manifest.json") or zipfile.is_zipfile(given)):
+            sys.exit(f"写しのZIP（または目録 manifest.json）を読めません：{given}")
+        if given.is_relative_to(base) or base == base.parent:
+            sys.exit("写しは保存先の外へ置き、専用の作業票フォルダを指定してください")
+    named = src
+    with tempfile.TemporaryDirectory(dir=base.parent, prefix=".aio-restore-") as name, \
+            tempfile.TemporaryDirectory(dir=base.parent, prefix=".aio-join-") as join_a, tempfile.TemporaryDirectory(dir=base.parent, prefix=".aio-join-") as join_b:
         staged = Path(name)
+        if src.name.endswith(".manifest.json"):
+            src = assemble_backup(src, join_a)
+        if then and then.name.endswith(".manifest.json"):
+            then = assemble_backup(then, join_b)
         try:
-            info = stage_restore(src, staged)
+            info = stage_restore(src, staged, then)
         except (OSError, ValueError, RuntimeError, OverflowError, KeyError, AttributeError, TypeError, zipfile.BadZipFile) as exc:
             sys.exit(f"写しの検証に失敗しました。元の保存先は変更しません：{exc}")
         have = latest_event(base) if base.is_dir() else ""
@@ -2564,7 +2728,7 @@ def cmd_restore(a):
                 events = old.get("events", [])
                 if old["updated_at"] > new["updated_at"] or events != new.get("events", [])[:len(events)]:
                     sys.exit(f"作業履歴に分岐があるため戻しません：{path.parent.name}")
-        write_json(staged / "backup.json", dict(info, file=str(src), restored_at=now()))
+        write_json(staged / "backup.json", dict(info, file=str(named), restored_at=now()))
         # 同じファイルシステム内で切り替える。切替失敗時は旧台帳を戻す。旧台帳は混ぜずに残す。
         previous = base.with_name(f".{base.name}.before-restore-{os.urandom(8).hex()}")
         if base.exists():
@@ -4436,6 +4600,8 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
                 "見つかればそのIDを使う。0件なら届いていないと決めて、送り直す（転送の途中経過までは調べない。照合が0件なのに「結果を確定できない」と止めない。"
                 "画像が重複しても記事の二重投稿にはならず、余った画像は後で消せる）。"
                 "作り直しでは公開中の投稿を下書きに戻さず、公開したまま同じ投稿の本文を更新する。\n" + body)
+    if stage in ("draft", "publish"):
+        body += "\n\n承認の確認が出たとき：" + APPROVAL_NOTE
     if stage == "draft" and not job.get("redo_of") and URL.match(text_of(job.get("site_url"))) and job_slug(d):
         ok, post = published_with_slug(job["site_url"], job_slug(d))
         if post:
@@ -5875,6 +6041,21 @@ def cmd_today(a):
     low = disk_note(base)
     if low:
         print("\n" + low)
+    seen = text_of(getattr(a, "vault_latest", "")).strip()
+    if seen:
+        try:
+            newest, here = datetime.fromisoformat(seen.replace("Z", "+00:00")), latest_event(base)
+            behind = newest.tzinfo is not None and (not here or datetime.fromisoformat(here) < newest)
+        except ValueError:
+            behind = None
+        if behind:
+            print(f"\n止まってください：この作業領域は、保管庫のいちばん新しい写し（{stamp(seen)}）より古い状態です（ここでいちばん新しい記録は {stamp(here) if here else 'なし'}）。"
+                  "\n  再接続などで、作業領域が前の状態に戻っています。このまま進めると、公開済みの記事をもう一度投稿したり、新しい記録を古い内容で上書きしたりします。"
+                  f"\n  何も配らず、保管庫から写しを取り寄せて戻してから、もう一度 today を実行します：{me} restore --jobs-dir {base} --from <完全な写しのZIPか目録> [--then <変わった分だけの写し>]"
+                  f"\n  戻したあとは、写しより後に公開した記事がないかを突き合わせます：{me} reconcile --jobs-dir {base}")
+            return 1
+        if behind is None:
+            print(f"\n注意：--vault-latest の値を日時として読めませんでした（{seen[:40]}）。保管庫の目録の latest_event を、そのまま渡してください。")
     open_troubles = [e for e in load_office_log(base) if e.get("type") == "trouble" and not e.get("resolved_at")]
     if open_troubles:
         print(f"\n作業票の外の詰まり（未解決 {len(open_troubles)}件。解決したら trouble --resolve <番号>）")
@@ -5942,8 +6123,8 @@ def cmd_today(a):
     passed = json_file(base / "setup.json", {}).get("passed")
     moved, bk = backup_gap(base)
     if moved and (text_of(bk.get("file")) or moved >= 2):
-        print(f"\n注意：保存先の写し（バックアップ）より後に動いた作業票が{moved}件あります。保存先が消えても戻せるように、{me} backup --jobs-dir {base} で写しを作り、"
-              "消えない場所（運営Dotのライブラリや、接続しているクラウドストレージ）へ置いて、--stored で場所を記録します。")
+        print(f"\n注意：保存先の写し（バックアップ）より後に動いた作業票が{moved}件あります。保存先が消えても戻せるように、{me} backup --jobs-dir {base} --changed で、変わった分だけの写しを作り（完全な写しは1日1回）、"
+              "消えない場所（接続しているクラウドストレージの保管庫）へ置いて、--stored で場所を記録します。保管先に置けないときも、記事の作業は止めません。")
     elif text_of(bk.get("file")) and not text_of(bk.get("stored")):
         print(f"\n注意：最後の写しを、消えない場所へ置いた記録がありません。置いたら {me} backup --jobs-dir {base} --stored \"<置いた場所>\" で記録します。")
     unchecked = [c["floor"] for c in planned if not isinstance(passed, dict) or c["floor"] not in passed]
@@ -6217,6 +6398,7 @@ def main(argv=None):
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--parallel", type=int, default=0)
     s.add_argument("--offline", action="store_true", help="サイトへ接続しない。実行環境が外への接続を拒否して today が中断されるときに付ける（仕事の配り方は同じ）")
+    s.add_argument("--vault-latest", default="", help="保管庫のいちばん新しい写しの目録にある latest_event。作業領域がそれより古い状態なら、何も配らずに止まる")
     s.set_defaults(fn=cmd_today)
     s = sub.add_parser("board")
     s.add_argument("--jobs-dir", required=True)
@@ -6250,10 +6432,13 @@ def main(argv=None):
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--out", default="", help="写しのZIPを書き出すフォルダ（標準は、保存先の隣の aio-backup）")
     s.add_argument("--stored", default="", help="最後の写しを置いた、消えない場所（例：Google Drive / AIオフィスの写し / ファイル名）")
+    s.add_argument("--changed", action="store_true", help="最後の完全な写しのあと動いた作業票だけを入れる（小さい。戻すときは、完全な写しと組み合わせる）")
+    s.add_argument("--keep-old", action="store_true", help="作業ディスクの古い写しを片づけない")
     s.set_defaults(fn=cmd_backup)
     s = sub.add_parser("restore")
     s.add_argument("--jobs-dir", required=True)
-    s.add_argument("--from", dest="source", required=True, help="backup で作った写しのZIP")
+    s.add_argument("--from", dest="source", required=True, help="backup で作った写しのZIP、または目録（manifest.json。分けたファイルを同じフォルダーに置く）")
+    s.add_argument("--then", default="", help="変わった分だけの写し（backup --changed）のZIPか目録。--from の完全な写しの上に重ねる")
     s.add_argument("--force", action="store_true", help="いまの保存先のほうが新しくても、写しの内容で上書きする")
     s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("shots")

@@ -3312,6 +3312,152 @@ class BackupTests(unittest.TestCase):
         self.assertEqual((job["stage"], [p["stage"] for p in job["passes"]]), ("write", ["research"]))
         self.assertTrue((j.dir / "research.json").is_file())
 
+    def test_a_large_backup_is_split_for_the_vault_and_comes_back_from_its_manifest(self):
+        # 保管先（クラウドストレージの接続）は、1ファイル100MiBを超えると受け取らない。写し自身が分けて、検証値つきの目録を出す
+        j = Job(self)
+        base = Path(j.tmp.name)
+        j.through("write")
+        j.put("big.bin", os.urandom(9000))                     # 圧縮で縮まない中身
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        real = aj.BACKUP_PART
+        aj.BACKUP_PART = 4000
+        self.addCleanup(lambda: setattr(aj, "BACKUP_PART", real))
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out)])
+        self.assertEqual(code, 0, msg)
+        parts = sorted(p.name for p in out.glob("aio-jobs-*.zip.*"))
+        self.assertGreaterEqual(len(parts), 3)
+        self.assertEqual(list(out.glob("aio-jobs-*.zip")), [])   # 全体のZIPは残さない（作業ディスクを2倍使わない）
+        manifest = next(out.glob("aio-jobs-*.manifest.json"))
+        doc = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(([x["name"] for x in doc["parts"]], doc["jobs"]), (parts, 1))
+        self.assertTrue(all(x["size"] <= 4000 and len(x["sha256"]) == 64 for x in doc["parts"]))
+        self.assertEqual(doc["size"], sum(x["size"] for x in doc["parts"]))
+        self.assertIn(f"{len(parts)}個に分けました", msg)
+        self.assertIn(f"目録（全体と各ファイルの大きさ・検証値）：{manifest}", msg)
+        self.assertIn("保存待ちで止めない", msg)
+        shutil.rmtree(j.dir)
+        # 分けたファイルが1つ欠けている・中身が違う写しでは、戻さない（保存先は変えない）
+        first = out / parts[0]
+        kept = first.read_bytes()
+        first.write_bytes(kept[:-1] + bytes([kept[-1] ^ 1]))
+        with self.assertRaises(SystemExit) as stop:
+            run(["restore", "--jobs-dir", str(base), "--from", str(manifest)])
+        self.assertIn("分けた写しの大きさか検証値が、目録と合いません", str(stop.exception))
+        first.unlink()
+        with self.assertRaises(SystemExit) as stop:
+            run(["restore", "--jobs-dir", str(base), "--from", str(manifest)])
+        self.assertIn("分けた写しが足りません", str(stop.exception))
+        self.assertEqual(aj.all_jobs(base), [])
+        first.write_bytes(kept)
+        code, msg = run(["restore", "--jobs-dir", str(base), "--from", str(manifest)])
+        self.assertEqual(code, 0, msg)
+        self.assertIn("写しから戻しました：作業票1件", msg)
+        self.assertEqual((j.dir / "big.bin").stat().st_size, 9000)
+        self.assertEqual(json.loads((j.dir / "job.json").read_text(encoding="utf-8"))["stage"], "write")
+
+    def test_between_full_backups_only_the_tickets_that_moved_are_saved(self):
+        # 毎時の完全な写し（100MiB超）を保管庫へ積み続けない。完全な写しは1日1回、その間は、動いた作業票だけ
+        j = Job(self)
+        base = Path(j.tmp.name)
+        j.through("write")
+        run(["start", "--jobs-dir", str(base), "--floor", "floor-1", "--keyword", "ケノン 解約", "--site", "https://example.com", "--supervise", "off"])
+        other = next(p for p in base.iterdir() if p.is_dir() and p != j.dir)
+        (base / "note.txt").write_text("作業票の外に置いた、小さな記録", encoding="utf-8")
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed"])
+        self.assertIn("完全な写しがまだないので、今回は完全な写しを作ります", msg)
+        full = next(out.glob("aio-jobs-2*.zip"))
+        self.assertIn("backup --jobs-dir " + str(base) + " --changed", msg)
+        run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / dot｜成果物・バックアップ保管庫 / " + full.name])
+        import time
+        time.sleep(1.1)
+        j.do_write()
+        self.assertEqual(j.submit()[0], 0)
+        self.assertIn("backup --jobs-dir " + str(base) + " --changed で、変わった分だけの写しを作り", run(["today", "--jobs-dir", str(base)])[1])
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed"])
+        self.assertEqual(code, 0, msg)
+        self.assertIn(f"変わった分だけの写し（作業票1件。元の完全な写し：{full.name}）を作りました", msg)
+        delta = next(out.glob("aio-jobs-changed-*.zip"))
+        import zipfile
+        names = zipfile.ZipFile(delta).namelist()
+        self.assertTrue(any(n.startswith(j.dir.name + "/") for n in names))
+        self.assertFalse(any(n.startswith(other.name + "/") for n in names), names)     # 動いていない作業票は入れない
+        self.assertIn("note.txt", names)                                                # 作業票の外の小さな記録は、毎回入れる
+        self.assertEqual(json.loads(next(out.glob("aio-jobs-changed-*.manifest.json")).read_text(encoding="utf-8"))["changed_since"]["file"], full.name)
+        self.assertNotIn("より後に動いた作業票", run(["today", "--jobs-dir", str(base)])[1])
+        self.assertTrue(full.is_file())                                                 # 元になる完全な写しは、片づけない
+        # 変わった分だけの写しは、単独では戻せない。元の完全な写しと組み合わせる
+        shutil.rmtree(j.dir)
+        shutil.rmtree(other)
+        with self.assertRaises(SystemExit) as stop:
+            run(["restore", "--jobs-dir", str(base), "--from", str(delta)])
+        self.assertIn("--from に完全な写しを、--then にこの写しを指定してください", str(stop.exception))
+        code, msg = run(["restore", "--jobs-dir", str(base), "--from", str(full), "--then", str(delta)])
+        self.assertEqual(code, 0, msg)
+        self.assertIn("写しから戻しました：作業票2件", msg)
+        job = json.loads((j.dir / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual((job["stage"], [p["stage"] for p in job["passes"]]), ("finish", ["research", "write"]))
+        self.assertTrue((other / "job.json").is_file())
+        # 別の完全な写しを元にした差分は、重ねない
+        time.sleep(1.1)
+        run(["backup", "--jobs-dir", str(base), "--out", str(out), "--keep-old"])
+        newer = max(out.glob("aio-jobs-2*.zip"))
+        self.assertNotEqual(newer, full)
+        shutil.rmtree(j.dir)
+        with self.assertRaises(SystemExit) as stop:
+            run(["restore", "--jobs-dir", str(base), "--from", str(newer), "--then", str(delta), "--force"])
+        self.assertIn("この完全な写しを元にしたものではありません", str(stop.exception))
+
+    def test_old_local_backups_are_tidied_once_a_newer_one_exists(self):
+        # 写しは保管庫に置くもの。作業ディスクに毎時の写しを積み上げない（容量切れで全部の記事が止まった）
+        j = Job(self)
+        base = Path(j.tmp.name)
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        import time
+
+        def make(*extra):
+            time.sleep(1.1)
+            code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), *extra])
+            self.assertEqual(code, 0, msg)
+            return max(out.glob("aio-jobs-*.zip"), key=lambda p: p.stat().st_mtime_ns), msg
+        (out / "my-notes.zip").parent.mkdir(parents=True, exist_ok=True)
+        (out / "my-notes.zip").write_bytes(b"not ours")
+        first, _ = make()
+        second, msg = make()
+        self.assertFalse(first.exists())                         # 新しい完全な写しができたら、置き場所の記録がない古い写しは残さない
+        self.assertIn("作業ディスクの古い写し1世代", msg)
+        run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / 保管庫 / " + second.name])
+        third, _ = make()
+        self.assertTrue(second.exists() and third.exists())      # 保管先に置いた最後の写しと、いま作った写しは残す
+        fourth, _ = make()
+        self.assertTrue(second.exists() and fourth.exists())
+        self.assertFalse(third.exists())
+        self.assertFalse(list(out.glob(third.stem + "*")))        # 目録も一緒に片づける
+        fifth, msg = make("--keep-old")
+        self.assertTrue(fourth.exists() and fifth.exists())
+        self.assertEqual((out / "my-notes.zip").read_bytes(), b"not ours")   # backup が作ったファイル以外には触れない
+
+    def test_a_workspace_that_went_back_in_time_hands_out_nothing(self):
+        # 再接続のあと、作業領域が何日も前の状態に戻っていた。そのまま進めると、公開済みの記事をもう一度投稿する
+        j = Job(self)
+        base = Path(j.tmp.name)
+        here = aj.latest_event(base)
+        code, out = run(["today", "--jobs-dir", str(base), "--vault-latest", here])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("止まってください：この作業領域は", out)
+        code, out = run(["today", "--jobs-dir", str(base), "--vault-latest", "2099-01-01T00:00:00+00:00"])
+        self.assertEqual(code, 1)
+        self.assertIn("止まってください：この作業領域は、保管庫のいちばん新しい写し", out)
+        for word in ("公開済みの記事をもう一度投稿", "何も配らず", f"restore --jobs-dir {base} --from", f"reconcile --jobs-dir {base}"):
+            self.assertIn(word, out)
+        self.assertNotIn(" next --job ", out)                      # 仕事を配らない
+        code, out = run(["today", "--jobs-dir", str(base), "--vault-latest", "きのう"])
+        self.assertEqual(code, 0)
+        self.assertIn("--vault-latest の値を日時として読めませんでした", out)
+
     def test_published_images_are_left_out_and_a_foreign_zip_is_refused(self):
         j = Job(self)
         base = Path(j.tmp.name)
@@ -4238,6 +4384,10 @@ class OwnerFeedbackTests(unittest.TestCase):
         out = run(["next", "--job", str(j.dir)])[1]
         self.assertIn("下書き保存は、画像ファイルを渡せる実行で行う。新規チャットに画像を渡せない・接続を使えないときは、待たずに", out)
         self.assertIn("「画像つきで入稿できる接続を待つ」という理由で止めない", out)
+        # 本人がいない実行で、サブエージェントのWordPress操作に承認の確認が出て、期限切れまで待っていた。待たずに、通る経路へ切り替える
+        for word in ("承認の確認が出たとき：本人がいない実行で、WordPressの操作にツールの承認", "承認を待たない", "中継の接続が登録されていればそれ",
+                     "この作業票だけ hold --kind owner で保留にし", "結果を確かめる前にやり直さない"):
+            self.assertIn(word, out)
         self.assertIn("新規チャットに画像を渡せないときは、待たずに運営Dot本体が行う", run(["status", "--open", "--jobs-dir", j.tmp.name])[1])
 
     def test_listed_voices_and_search_results_must_actually_be_opened_even_when_the_target_is_missed(self):
