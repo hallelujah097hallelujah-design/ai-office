@@ -613,6 +613,20 @@ class ArticleJobTests(unittest.TestCase):
         k.through("finish")
         self.assertIn("公式素材：このサイトでは使わない設定", run(["next", "--job", str(k.dir)])[1])
 
+    def test_since_counts_the_day_in_japan_not_in_utc(self):
+        # 記録の時刻はUTC。日本時間の0時〜9時に動いた作業票を、前の日に数えない
+        self.assertEqual(aj.day_of("2026-12-21T20:00:00+00:00"), "2026-12-22")
+        self.assertEqual(aj.day_of("2026-12-21T14:59:59Z"), "2026-12-21")
+        self.assertEqual(aj.day_of("2026-12-22"), "2026-12-22")
+        self.assertEqual(aj.day_of(None), "")
+        j = Job(self)
+        job = json.loads((j.dir / "job.json").read_text(encoding="utf-8"))
+        real = aj.load_job
+        aj.load_job = lambda d: dict(real(d), updated_at="2026-12-21T20:00:00+00:00")     # 日本時間では 12/22 05:00
+        self.addCleanup(lambda: setattr(aj, "load_job", real))
+        self.assertIn(job["keyword"], run(["status", "--jobs-dir", j.tmp.name, "--since", "2026-12-22"])[1])
+        self.assertIn("作業票はありません", run(["status", "--jobs-dir", j.tmp.name, "--since", "2026-12-23"])[1])
+
     def test_running_out_of_disk_space_is_said_before_the_work_stops(self):
         # 空きがなくなってから気づくと、作業票も提出も書けず、全部の記事が止まる。減ってきた時点で知らせる
         tmp = tempfile.TemporaryDirectory()
@@ -3346,6 +3360,13 @@ class LayoutTests(unittest.TestCase):
         self.assertTrue(aj.layout_check(lead.replace("<p>本文です。", caption + "<p>本文です。")))
         # 記事の一番最後にまとめてあれば通る
         self.assertEqual(aj.layout_check(lead + credit + "<p class=\"has-small-font-size\">出典：山崎実業公式ストア「折り畳み シリコーン アイロンマット タワー」</p>"), [])
+        # 文の途中から書いても、出典は出典（公開した記事に「バス区間の出典は…です。」が本文の途中に残った）
+        note = "<p>バス区間の出典は岡崎市観光協会の公式ページです。</p>"
+        for mid in (note, "<p>名鉄バスで約20分です（出典：岡崎市観光協会）。</p>", "<p>この時刻の引用元は名鉄バスの時刻表です。</p>"):
+            errors = aj.layout_check(lead.replace("<p>本文です。", mid + "<p>本文です。"))
+            self.assertTrue(any("出典や画像の説明が、本文の途中に1か所あります" in e for e in errors), (mid, errors))
+        self.assertEqual(aj.layout_check(lead + note), [])
+        self.assertEqual(aj.layout_check(lead.replace("<p>本文です。", "<p>申し込みの前に、公式の出典を確かめておくと安心です。</p><p>本文です。")), [])   # 出典という言葉が出るだけの文は、出典の表記ではない
 
     def test_faq_sits_under_its_own_h2_before_the_summary_and_needs_no_picture(self):
         top = "<p>ケノンの解約は次回お届けの10日前までです。</p><h2>解約は10日前まで</h2><p>本文です。</p>"

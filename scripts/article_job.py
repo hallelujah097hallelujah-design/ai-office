@@ -387,6 +387,12 @@ def depth_check(html, meta=None):
 
 
 CREDIT_LEAD = re.compile(r"(アイキャッチ|出典|画像の出典|写真の出典|図解の根拠|編集図解)")
+CREDIT_NOTE = re.compile(r"出典(?:は|：|:|元)|引用元(?:は|：|:)")   # 文の途中から書いた出典（「バス区間の出典は…です」「…（出典：…）」）
+
+
+def is_credit(text):
+    """出典・画像の説明の段落か。"""
+    return bool(CREDIT_LEAD.match(text) or CREDIT_NOTE.search(text))
 
 
 def squash(value):
@@ -424,8 +430,8 @@ def layout_check(html):
     errors = []
     body = TALK_BLOCK.sub("", html)
     blocks = [(m.start(), m.group(1).lower(), strip_tags(m.group(2)).strip()) for m in re.finditer(r"<(p|figcaption)\b[^>]*>(.*?)</\1>", body, flags=re.S | re.I)]
-    prose = [pos for pos, tag, text in blocks if tag == "p" and len(text) >= 20 and not CREDIT_LEAD.match(text)]
-    early = [text for pos, tag, text in blocks if CREDIT_LEAD.match(text) and prose and pos < prose[-1]]
+    prose = [pos for pos, tag, text in blocks if tag == "p" and len(text) >= 20 and not is_credit(text)]
+    early = [text for pos, tag, text in blocks if is_credit(text) and prose and pos < prose[-1]]
     if early:
         errors.append(f"出典や画像の説明が、本文の途中に{len(early)}か所あります（{early[0][:24]}…）。出典は、記事の一番最後にまとめて書いてください。"
                       "アイキャッチのすぐ下、画像のすぐ下、見出しの下には置きません。読者が知りたいのは答えで、出典ではありません")
@@ -1297,6 +1303,14 @@ def agent_note(plan, limit=None):
 
 def jst_day(value):
     return datetime.fromisoformat(value).astimezone(JST).strftime("%Y-%m-%d")
+
+
+def day_of(value):
+    """記録の時刻（UTCで保存している）を、日本時間の日付にする。読めない値は、先頭10文字。"""
+    try:
+        return jst_day(text_of(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return text_of(value)[:10]
 
 
 def keyword_key(value):
@@ -5117,7 +5131,7 @@ def cmd_status(a):
     else:
         pairs = [(load_job(p.parent), p.parent) for p in sorted(Path(a.jobs_dir).expanduser().glob("*/job.json"))]
         if a.since:
-            pairs = [x for x in pairs if x[0]["updated_at"][:10] >= a.since]
+            pairs = [x for x in pairs if day_of(x[0]["updated_at"]) >= a.since]   # 日付は日本時間（0時〜9時に動いた作業票を、前の日に数えない）
     jobs = [j for j, _ in pairs]
     if a.json:
         print(json.dumps([{"job_id": j["job_id"], "floor_id": j["floor_id"], "keyword": j["keyword"], "stage": j["stage"], "state": j["state"],
@@ -6094,7 +6108,7 @@ def audit_rows(base, jobs, floor="", since=""):
     replaced = {Path(text_of(j.get("redo_of"))).name for j, _ in jobs if j.get("redo_of")}
     out = []
     for job, d in jobs:
-        if job.get("stage") != "done" or d.name in replaced or (floor and job.get("floor_id") != floor) or (since and text_of(job.get("updated_at"))[:10] < since):
+        if job.get("stage") != "done" or d.name in replaced or (floor and job.get("floor_id") != floor) or (since and day_of(job.get("updated_at")) < since):
             continue
         lacks, again = audit_job(job, d)
         if lacks:
