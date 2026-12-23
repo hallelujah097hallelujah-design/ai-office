@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-23c"
+BUILD = "2026-12-23d"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3064,14 +3064,13 @@ def check_research(job, d, run_id=None):
             errors.append(f"{key}.deep は、実際に深く読んだものだけを書いてください（url、{hint}、findings＝分かったこと。なければ空の一覧）")
         counts[key] = (len(listed), len(deep))
         floor_deep = min(3, len(listed))
-        # 一覧の動画をすべて開いても、読める中身のある動画が足りないときは、止めない（ないものは読めない）
-        all_opened = bool(empty) and set(listed) <= set(deep) | set(empty)
-        if len(deep) < floor_deep and all_opened:
-            flags.append(f"{label}：一覧{len(listed)}件をすべて開き、読める中身があったのは{len(deep)}件（{len(empty)}件は、概要欄・字幕・コメントのどれもなし）")
+        # 開いたが読める中身がなかった動画も、「開いた」に数える（ないものは読めない。ログインを求められて見られない実行環境もある）
+        if len(deep) < floor_deep <= len(deep) + len(empty):
+            flags.append(f"{label}：開いた{len(deep) + len(empty)}件のうち、読める中身があったのは{len(deep)}件（{len(empty)}件は、概要欄・字幕・コメントのどれも読めなかった）")
         elif len(deep) < floor_deep:
             errors.append(f"{label}：一覧が{len(listed)}件あるのに、深く読んだものが{len(deep)}件です。目標に届かないときでも、一覧にあるものは少なくとも{floor_deep}件、中身を開いて読んでください"
                           "（読んでも記事に使える内容がなければ、findings を空にして記録します）"
-                          + ("。概要欄・字幕・コメントのどれも読めない動画は、deep に url・opened を true・note（何がなかったか）を書きます。一覧の動画をすべて開いても足りないときは、それで進めます" if key == "youtube" else ""))
+                          + (f"。概要欄・字幕・コメントのどれも読めない動画（ログインを求められて見られない場合も）は、deep に url・opened を true・note（何が読めなかったか）を書きます。開いた動画が{floor_deep}件あれば、それで進めます" if key == "youtube" else ""))
         if len(listed) < MIN["listed"] or len(deep) < MIN["deep"]:
             gap = search_gap(sec.get("shortfall"), names, len(listed), label) if len(listed) < MIN["listed"] else None
             if shortfall_ok(sec.get("shortfall"), not listed) and not gap:
@@ -3410,19 +3409,40 @@ def header_cmd(d):
 def header_tries(d):
     """header_shot.py が残した記録。担当の「撮れなかった」という申告ではなく、保存を試した結果そのものを見る。
 
-    (記録の数, 保存できて、いまもフォルダにある画像) を返す。
+    (試した公式ページの数, 保存できて、いまもフォルダにある画像) を返す。
     """
-    folder, count, saved = Path(d) / "images", 0, []
+    folder, pages, saved = Path(d) / "images", [], []
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         rec = json_file(path, {})
         if rec.get("kind") != "aio-header-shot" or not is_url(rec.get("url")):
             continue
-        count += 1
+        page = text_of(rec["url"]).split("#")[0].rstrip("/")
+        if page not in pages:
+            pages.append(page)
         for s in rows(rec.get("shots")):
             target = folder / Path(text_of(s.get("file")) or "-").name
-            if target.is_file() and sha(target) == text_of(s.get("sha256")):
+            if target.is_file() and sha(target) == text_of(s.get("sha256")) and f"images/{target.name}" not in saved:
                 saved.append(f"images/{target.name}")
-    return count, saved
+    return len(pages), saved
+
+
+RIGHTS_WORD = re.compile(r"権利|許諾|転載|規約|著作|無断|商標|ポリシー|利用条件|使用許可")
+HEADER_PAGES = 2     # 公式の絵が0枚のまま進めるときに、ヘッダーの保存を試す公式ページの数（トップページと、記事の内容に合うページ）
+UNUSED_WHY = 15      # 保存できたヘッダーを載せない理由の、最小の字数
+
+
+def unused_headers(skip, unused):
+    """保存できたのに載せないヘッダーの扱い。(理由が足りないファイル, 権利・規約を理由にしたファイル)。
+
+    保存できたことと、記事に載せるのに合うことは別（無関係な広告や別の商品が大きく写ることがある）。
+    載せないものは、as_is_skip.unused に file と why（何が写っていて、なぜこの記事に合わないか）を書けば進める。
+    """
+    why = {}
+    for item in rows(skip.get("unused") if isinstance(skip, dict) else None):
+        why["images/" + Path(text_of(item.get("file")) or "-").name] = text_of(item.get("why"))
+    missing = [f for f in unused if len(why.get(f, "")) < UNUSED_WHY]
+    rights = [f for f in unused if f not in missing and RIGHTS_WORD.search(why[f])]
+    return missing, rights
 
 
 def tried_enough(s, reason=15, tried=3):
@@ -3629,17 +3649,28 @@ def check_images(job, d, run_id=None):
             # 「撮れなかった」は、担当の申告だけで通さない。ブラウザなしでヘッダーを保存する道具（header_shot.py）の記録で確かめる
             tries, saved = header_tries(d)
             unused = [f for f in saved if f not in shown]
+            missing, rights = unused_headers(data["as_is_skip"], unused)
             if not tries:
                 errors.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚です。as_is_skip で進める前に、公式サイトのヘッダーを保存してください。スクリーンショットを撮る道具（ブラウザ）がない実行環境でも、次のコマンドで保存できます。"
                               f"\n      {header_cmd(d)}"
                               "\n    PC表示とスマホ表示の2枚ができます。保存できた画像を screenshots に書いて、本文にそのまま載せます（書き方は、実行すると表示されます）。"
                               "どの公式ページでも保存できなかったときだけ、as_is_skip で進めます（コマンドの記録が、試した証拠になります）")
-            elif unused:
-                errors.append(f"公式サイトのヘッダーを保存できています（{'、'.join(unused[:4])}）。本文にそのまま載せてください：screenshots に file・source_url（撮ったページ）・show を as_is・kind を visual・"
-                              "h2（載せる見出しの文）・alt を書きます。スマホ表示の画像は、css_width に画像の横幅と同じ数を書きます。"
-                              "公式ページの画面を載せることは、本人が判断を済ませています（rules/image-production.md）。担当が、サイトの規約を調べて載せるかどうかを決め直しません")
+            elif missing:
+                errors.append(f"公式サイトのヘッダーを保存できています（{'、'.join(missing[:4])}）。開いて見て、記事の内容に合うものは本文にそのまま載せてください：screenshots に file・source_url（撮ったページ）・"
+                              "show を as_is・kind を visual・h2（載せる見出しの文）・alt を書きます。スマホ表示の画像は、css_width に画像の横幅と同じ数を書きます。"
+                              f"\n    記事に合わない画像（無関係な広告・別の商品・人物が大きく写り、記事の説明にならない）は、as_is_skip の unused に file と why（何が写っていて、なぜ合わないか。{UNUSED_WHY}字以上）を書けば、載せずに進めます。"
+                              "そのときは、記事の内容に合う公式ページ（商品ページ・解約や手続きのページ・料金表・よくある質問）を、--out の名前を変えて撮り直します"
+                              f"\n      {header_cmd(d)}-2")
+            elif rights:
+                errors.append(f"保存できたヘッダー（{'、'.join(rights[:4])}）を載せない理由に、権利・規約は使えません。公式ページの画面を載せることは、本人が判断を済ませています（rules/image-production.md）。"
+                              "担当が、サイトの規約を調べて載せるかどうかを決め直しません。何が写っていて、なぜこの記事に合わないかを why に書くか、本文に載せてください")
+            elif not shown and tries < HEADER_PAGES:
+                errors.append(f"公式の絵が0枚のまま進める前に、別の公式ページのヘッダーも保存してください（試したのは{tries}ページ）。トップページが記事に合わないときは、"
+                              "記事の内容に合う公式ページ（商品ページ・解約や手続きのページ・料金表・よくある質問）を撮ります。--out の名前を変えます"
+                              f"\n      {header_cmd(d)}-2")
             else:
-                flags.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚（理由：{text_of(data['as_is_skip'].get('reason'))[:40]}。ヘッダーの保存も試した）")
+                flags.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚（理由：{text_of(data['as_is_skip'].get('reason'))[:40]}。ヘッダーは{tries}ページで保存を試した"
+                             + (f"。保存できた{len(unused)}枚は、記事に合わず載せていない" if unused else "") + "）")
         else:
             errors.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚です。{OFFICIAL_SHOWN}枚以上にしてください（写真・キービジュアル・商品写真・アプリや手続きの画面・表。文章の切り抜きは数えません）。"
                           "見出しの画像を公式の画像そのまま（made を official）にするか、screenshots の画像に show を as_is・kind・h2・alt を書きます。"

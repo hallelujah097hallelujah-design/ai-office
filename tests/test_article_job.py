@@ -224,7 +224,8 @@ class Job:
         self.put("images/h2-01.png", png(1200, 630, 2))
         self.put("images/h2-02.png", png(1200, 630, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
-        self.put("images/shot-header.json", HEADER_FAILED)   # ヘッダーの保存を試して、できなかった記録（header_shot.py が残す）
+        self.put("images/shot-header.json", HEADER_FAILED)   # ヘッダーの保存を2ページで試して、できなかった記録（header_shot.py が残す）
+        self.put("images/shot-header-2.json", dict(HEADER_FAILED, url="https://example.com/official/product"))
         self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "as_is_skip": ONE_SHOWN, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
                                  "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="ケノンの価格まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
 
@@ -988,33 +989,68 @@ class ArticleJobTests(unittest.TestCase):
         inside_only = [{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]
         skip = {"reason": "Chromiumがなく、公式サイトのスクリーンショットを撮れなかった", "tried": ["公式サイトのヘッダーの撮影", "プレスリリース", "公式アプリのストアページ"]}
         # 記録がなければ、「撮れなかった」という申告だけでは進めない
-        (j.dir / "images" / "shot-header.json").unlink()
+        for name in ("shot-header.json", "shot-header-2.json"):
+            (j.dir / "images" / name).unlink()
         j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=skip))
         code, out = j.submit()
         self.assertEqual(code, 1)
         self.assertIn("as_is_skip で進める前に、公式サイトのヘッダーを保存してください", out)
         self.assertIn(f"header_shot.py --url '<公式ページのURL>' --out {j.dir}/images/shot-header", out)
-        # 保存できているのに載せていなければ、進めない
+        # 保存できているのに、載せても・載せない理由を書いてもいなければ、進めない
         shot = noisy_png(640, 360)
         j.put("images/shot-header-pc.png", shot)
         j.put("images/shot-header.json", {"kind": "aio-header-shot", "url": "https://example.com/official", "failed": [{"view": "sp", "why": "時間内に画像ができませんでした（作成中のまま）"}],
                                           "shots": [{"view": "pc", "file": "shot-header-pc.png", "width": 640, "height": 360, "bytes": len(shot), "sha256": hashlib.sha256(shot).hexdigest()}]})
         code, out = j.submit()
         self.assertEqual(code, 1)
-        self.assertIn("公式サイトのヘッダーを保存できています（images/shot-header-pc.png）。本文にそのまま載せてください", out)
+        self.assertIn("公式サイトのヘッダーを保存できています（images/shot-header-pc.png）。開いて見て、記事の内容に合うものは本文にそのまま載せてください", out)
+        self.assertIn("as_is_skip の unused に file と why（何が写っていて、なぜ合わないか。15字以上）を書けば、載せずに進めます", out)
+        self.assertIn(f"--out {j.dir}/images/shot-header-2", out)
+        # 保存できたことと、記事に合うことは別。ただし、権利・規約は載せない理由にできない（本人が判断を済ませている）
+        def unused(why):
+            return dict(skip, unused=[{"file": "images/shot-header-pc.png", "why": why}])
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=unused("公式サイトの規約で、画像の無断転載が禁止されているため")))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("保存できたヘッダー（images/shot-header-pc.png）を載せない理由に、権利・規約は使えません", out)
         self.assertIn("本人が判断を済ませています（rules/image-production.md）", out)
-        # 載せれば進める（もう1枚は保存できなかった記録がある）
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=unused("合わない")))
+        self.assertIn("公式サイトのヘッダーを保存できています（images/shot-header-pc.png）", j.submit()[1])
+        # 公式の絵が0枚のまま進めるなら、記事に合う別の公式ページも試す
+        ads = unused("別の商品のキャンペーン広告と人物が大きく写り、解約の説明にならない")
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=ads))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("公式の絵が0枚のまま進める前に、別の公式ページのヘッダーも保存してください（試したのは1ページ）", out)
+        j.put("images/shot-header-2.json", dict(HEADER_FAILED, url="https://example.com/official/cancel"))
+        self.assertEqual(aj.header_tries(j.dir), (2, ["images/shot-header-pc.png"]))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("本文にそのまま載せる公式の絵が0枚（理由：Chromiumがなく", out)
+        self.assertIn("ヘッダーは2ページで保存を試した。保存できた1枚は、記事に合わず載せていない", out)
+
+    def test_a_saved_header_that_is_shown_lets_the_work_go_on_with_one_official_picture(self):
+        j = Job(self)
+        j.through("images")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        inside_only = [{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]
+        skip = {"reason": "公式の商品写真は、商品ページの1枚しか見つからなかった", "tried": ["公式サイトのヘッダーの撮影", "プレスリリース", "公式アプリのストアページ"]}
+        shot = noisy_png(640, 360)
+        j.put("images/shot-header-pc.png", shot)
+        j.put("images/shot-header.json", {"kind": "aio-header-shot", "url": "https://example.com/official", "failed": [{"view": "sp", "why": "画像を作る仕組みが混んでいます（HTTP 429）"}],
+                                          "shots": [{"view": "pc", "file": "shot-header-pc.png", "width": 640, "height": 360, "bytes": len(shot), "sha256": hashlib.sha256(shot).hexdigest()}]})
         header = {"file": "images/shot-header-pc.png", "source_url": "https://example.com/official", "show": "as_is", "kind": "visual",
                   "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式サイトのトップページ（最初に見える範囲）"}
         j.put("images.json", dict(data, screenshots=inside_only + [header], as_is_skip=skip))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
-        self.assertIn("本文にそのまま載せる公式の絵が1枚（理由：Chromiumがなく", out)
-        self.assertIn("ヘッダーの保存も試した", out)
+        self.assertIn("本文にそのまま載せる公式の絵が1枚（理由：公式の商品写真は、商品ページの1枚しか", out)
+        self.assertIn("ヘッダーは2ページで保存を試した）", out)
         # 中身を差し替えた画像は、保存できた画像に数えない（記録のSHA-256と合わない）
-        self.assertEqual(aj.header_tries(j.dir), (1, ["images/shot-header-pc.png"]))
+        self.assertEqual(aj.header_tries(j.dir), (2, ["images/shot-header-pc.png"]))
         j.put("images/shot-header-pc.png", noisy_png(640, 360))
-        self.assertEqual(aj.header_tries(j.dir), (1, []))
+        self.assertEqual(aj.header_tries(j.dir), (2, []))
 
     def test_when_twice_the_size_cannot_be_taken_the_phone_view_header_is_used_and_work_goes_on(self):
         """本人：公式サイトのヘッダーをスクショで撮って載せたり、スマホ表示に切り替えて撮ったりして、応用して進める。画像を理由に止めない。"""
@@ -1093,7 +1129,12 @@ class ArticleJobTests(unittest.TestCase):
         for skip in ("短い", why, {"reason": why, "tried": ["公式サイト", "プレスリリース"]}):   # 理由だけ・試した方法が2つでは進めない
             j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=skip))
             self.assertEqual(j.submit()[0], 1, skip)
+        (j.dir / "images" / "shot-header-2.json").unlink()
         j.put("images.json", dict(data, screenshots=inside_only, as_is_skip={"reason": why, "tried": ["公式サイトのヘッダー", "プレスリリース", "公式アプリのストアページ"]}))
+        code, out = j.submit()
+        self.assertEqual(code, 1)   # 0枚のまま進めるなら、ヘッダーの保存を2ページで試す
+        self.assertIn("別の公式ページのヘッダーも保存してください（試したのは1ページ）", out)
+        j.put("images/shot-header-2.json", dict(HEADER_FAILED, url="https://example.com/official/faq"))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("本文にそのまま載せる公式の絵が0枚（理由：公式ページは文章だけで", out)
@@ -4477,25 +4518,38 @@ class OwnerFeedbackTests(unittest.TestCase):
         code, out = j.submit()
         self.assertEqual(code, 1)
         self.assertIn("一覧が8件あるのに、深く読んだものが0件です。目標に届かないときでも、一覧にあるものは少なくとも3件、中身を開いて読んでください", out)
-        self.assertIn("概要欄・字幕・コメントのどれも読めない動画は、deep に url・opened を true・note（何がなかったか）を書きます", out)
-        # 動画が4本しかなく、うち2本は概要欄・字幕・コメントのどれも読めなかった。全部開いたなら、止めない（ないものは読めない）
+        self.assertIn("概要欄・字幕・コメントのどれも読めない動画（ログインを求められて見られない場合も）は、deep に url・opened を true・note（何が読めなかったか）を書きます", out)
+        self.assertIn("開いた動画が3件あれば、それで進めます", out)
+        # 動画が4本あり、読める中身があったのは2本だけ。開いたが読めなかった動画も「開いた」に数える（ないものは読めない）
         four = research(youtube=4, chiebukuro=42)
         four["youtube"]["shortfall"] = dict(data["youtube"]["shortfall"], searches=[{"query": "ケノン", "found": 4}, {"query": "ケノン 口コミ", "found": 2}, {"query": "ケノン レビュー", "found": 1}])
         listed = four["youtube"]["listed"]
+        read = four["youtube"]["deep"][:2]
         nothing = [{"url": y["url"], "opened": True, "transcript": False, "comments": 0, "note": "概要欄・字幕なし。コメントは取得できなかった"} for y in listed[2:]]
-        four["youtube"]["deep"] = four["youtube"]["deep"][:2] + nothing[:1]   # 1本は開いていない
+        four["youtube"]["deep"] = read
         j.put("research.json", four)
         code, out = j.submit()
         self.assertEqual(code, 1)
         self.assertIn("一覧が4件あるのに、深く読んだものが2件です", out)
-        four["youtube"]["deep"] = four["youtube"]["deep"][:2] + [dict(nothing[0], note="なし")] + nothing[1:]   # 何がなかったかを書いていない
+        four["youtube"]["deep"] = read + [dict(nothing[0], note="なし")]   # 何が読めなかったかを書いていない
         j.put("research.json", four)
         self.assertIn("youtube.deep は、実際に深く読んだものだけを書いてください", j.submit()[1])
-        four["youtube"]["deep"] = four["youtube"]["deep"][:2] + nothing
+        four["youtube"]["deep"] = read + nothing[:1]
         j.put("research.json", four)
         code, out = j.submit()
         self.assertEqual(code, 0, out)
-        self.assertIn("YouTube：一覧4件をすべて開き、読める中身があったのは2件（2件は、概要欄・字幕・コメントのどれもなし）", out)
+        self.assertIn("YouTube：開いた3件のうち、読める中身があったのは2件（1件は、概要欄・字幕・コメントのどれも読めなかった）", out)
+        # 実行環境がYouTubeにログインを求められて、どの動画も見られないときも、開いた3件の記録で進める
+        j = Job(self)
+        wall = research(youtube=8, chiebukuro=42)
+        wall["youtube"]["shortfall"] = data["youtube"]["shortfall"]
+        wall["youtube"]["deep"] = [{"url": y["url"], "opened": True, "note": "ログインを求められ、動画も概要欄も見られなかった"} for y in wall["youtube"]["listed"][:3]]
+        j.put("research.json", wall)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("YouTube：開いた3件のうち、読める中身があったのは0件（3件は、概要欄・字幕・コメントのどれも読めなかった）", out)
         j = Job(self)
         data = research()
         data["competitors_read"] = []
