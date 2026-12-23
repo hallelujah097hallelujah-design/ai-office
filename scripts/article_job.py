@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-23b"
+BUILD = "2026-12-23c"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3043,7 +3043,7 @@ def check_research(job, d, run_id=None):
         sec = r.get(key) if isinstance(r.get(key), dict) else {}
         listed = urls_of(sec.get("listed"), f"{key}.listed", pattern, f"{label}のURL")
         deep_rows = rows(sec.get("deep"))
-        deep = []
+        deep, empty = [], []   # empty：開いたが、読める中身（概要欄・字幕・コメント）が1つもなかった動画
         for item in deep_rows:
             u = text_of(item.get("url"))
             m = pattern.match(u)
@@ -3053,18 +3053,25 @@ def check_research(job, d, run_id=None):
                 read = item.get("transcript") is True or (isinstance(item.get("comments"), int) and item["comments"] > 0) or item.get("description") is True
             else:
                 read = item.get("question") is True and isinstance(item.get("answers"), int) and item["answers"] >= 0
+            ident = m.group(6) if key == "youtube" else u.split("#")[0].rstrip("/")
             if read and isinstance(item.get("findings"), list):
-                ident = m.group(6) if key == "youtube" else u.split("#")[0].rstrip("/")
                 if ident not in deep:
                     deep.append(ident)
-        if len(deep) != len(deep_rows):
+            elif key == "youtube" and item.get("opened") is True and len(text_of(item.get("note"))) >= 8 and ident not in deep + empty:
+                empty.append(ident)
+        if len(deep) + len(empty) != len(deep_rows):
             hint = "transcript（文字起こしを読んだ）か comments（読んだコメント数）" if key == "youtube" else "question（質問を読んだ）と answers（読んだ回答数）"
             errors.append(f"{key}.deep は、実際に深く読んだものだけを書いてください（url、{hint}、findings＝分かったこと。なければ空の一覧）")
         counts[key] = (len(listed), len(deep))
         floor_deep = min(3, len(listed))
-        if len(deep) < floor_deep:
+        # 一覧の動画をすべて開いても、読める中身のある動画が足りないときは、止めない（ないものは読めない）
+        all_opened = bool(empty) and set(listed) <= set(deep) | set(empty)
+        if len(deep) < floor_deep and all_opened:
+            flags.append(f"{label}：一覧{len(listed)}件をすべて開き、読める中身があったのは{len(deep)}件（{len(empty)}件は、概要欄・字幕・コメントのどれもなし）")
+        elif len(deep) < floor_deep:
             errors.append(f"{label}：一覧が{len(listed)}件あるのに、深く読んだものが{len(deep)}件です。目標に届かないときでも、一覧にあるものは少なくとも{floor_deep}件、中身を開いて読んでください"
-                          "（読んでも記事に使える内容がなければ、findings を空にして記録します）")
+                          "（読んでも記事に使える内容がなければ、findings を空にして記録します）"
+                          + ("。概要欄・字幕・コメントのどれも読めない動画は、deep に url・opened を true・note（何がなかったか）を書きます。一覧の動画をすべて開いても足りないときは、それで進めます" if key == "youtube" else ""))
         if len(listed) < MIN["listed"] or len(deep) < MIN["deep"]:
             gap = search_gap(sec.get("shortfall"), names, len(listed), label) if len(listed) < MIN["listed"] else None
             if shortfall_ok(sec.get("shortfall"), not listed) and not gap:

@@ -4477,6 +4477,26 @@ class OwnerFeedbackTests(unittest.TestCase):
         code, out = j.submit()
         self.assertEqual(code, 1)
         self.assertIn("一覧が8件あるのに、深く読んだものが0件です。目標に届かないときでも、一覧にあるものは少なくとも3件、中身を開いて読んでください", out)
+        self.assertIn("概要欄・字幕・コメントのどれも読めない動画は、deep に url・opened を true・note（何がなかったか）を書きます", out)
+        # 動画が4本しかなく、うち2本は概要欄・字幕・コメントのどれも読めなかった。全部開いたなら、止めない（ないものは読めない）
+        four = research(youtube=4, chiebukuro=42)
+        four["youtube"]["shortfall"] = dict(data["youtube"]["shortfall"], searches=[{"query": "ケノン", "found": 4}, {"query": "ケノン 口コミ", "found": 2}, {"query": "ケノン レビュー", "found": 1}])
+        listed = four["youtube"]["listed"]
+        nothing = [{"url": y["url"], "opened": True, "transcript": False, "comments": 0, "note": "概要欄・字幕なし。コメントは取得できなかった"} for y in listed[2:]]
+        four["youtube"]["deep"] = four["youtube"]["deep"][:2] + nothing[:1]   # 1本は開いていない
+        j.put("research.json", four)
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("一覧が4件あるのに、深く読んだものが2件です", out)
+        four["youtube"]["deep"] = four["youtube"]["deep"][:2] + [dict(nothing[0], note="なし")] + nothing[1:]   # 何がなかったかを書いていない
+        j.put("research.json", four)
+        self.assertIn("youtube.deep は、実際に深く読んだものだけを書いてください", j.submit()[1])
+        four["youtube"]["deep"] = four["youtube"]["deep"][:2] + nothing
+        j.put("research.json", four)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("YouTube：一覧4件をすべて開き、読める中身があったのは2件（2件は、概要欄・字幕・コメントのどれもなし）", out)
+        j = Job(self)
         data = research()
         data["competitors_read"] = []
         data["competitors_shortfall"] = {"reason": "競合記事を開く時間がなかった", "tried": ["検索結果を確認", "タイトルを確認"]}
