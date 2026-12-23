@@ -139,7 +139,7 @@ SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/offic
           "show": "as_is", "kind": "screen", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円", "css_width": 390}]   # 1枚は、本文にもそのまま載せる
 AI_MADE = {"made": "ai_one_shot", "inputs": ["images/shot-01.png"], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 公式の素材を渡して、AIに1枚まるごと作らせた画像の記録
 NO_MATERIAL = {"reason": "公式ページが画像の保存を拒否し、公式の素材が1つも取れなかった", "tried": ["Dotのブラウザーで撮影", "プレスリリースを検索", "公式アプリのストアページを確認"]}
-ONE_SHOWN = {"reason": "見せる意味のある公式の絵は、商品ページの1枚だけだった", "tried": ["公式サイトの商品ページ", "プレスリリース", "公式アプリのストアページ"]}   # そのまま載せる公式の絵が2枚に届かないときの記録
+ONE_SHOWN = {"reason": "見せる意味のある公式の絵は、商品ページの1枚だけだった", "tried": ["公式サイトのヘッダーをスマホ表示で撮影", "公式サイトの商品ページ", "プレスリリース", "公式アプリのストアページ"]}   # そのまま載せる公式の絵が2枚に届かないときの記録
 
 
 def SEARCHES(n):
@@ -1050,7 +1050,7 @@ class ArticleJobTests(unittest.TestCase):
         for skip in ("短い", why, {"reason": why, "tried": ["公式サイト", "プレスリリース"]}):   # 理由だけ・試した方法が2つでは進めない
             j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=skip))
             self.assertEqual(j.submit()[0], 1, skip)
-        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip={"reason": why, "tried": ["公式サイト", "プレスリリース", "公式アプリのストアページ"]}))
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip={"reason": why, "tried": ["公式サイトのヘッダー", "プレスリリース", "公式アプリのストアページ"]}))
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("本文にそのまま載せる公式の絵が0枚（理由：公式ページは文章だけで", out)
@@ -4766,6 +4766,38 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(run(["start", "--jobs-dir", j.tmp.name, "--floor", "floor-1", "--keyword", "ケノン 口コミ", "--site", "https://example.com", "--redo"])[0], 0)
         self.assertIn("ありません", run(["audit", "--jobs-dir", j.tmp.name])[1])
         self.assertNotIn("手直し：", run(["today", "--jobs-dir", j.tmp.name])[1])
+
+
+class SourceQuoteAndRepeatTests(unittest.TestCase):
+    """公式の原文と対象の記録、同じ説明の繰り返し（2026-12-23：会員に電話解約を勧めた記事、同じ期限を9段落に書いた記事）。"""
+
+    def fact(self, **more):
+        return dict({"id": "F1", "class": "official", "text": "解約の電話は0120-111-222、平日10時〜17時、発送予定日の10日前まで"}, **more)
+
+    def test_a_key_value_needs_the_official_sentence_and_who_it_is_about(self):
+        self.assertIn("source_quote", aj.source_check(self.fact()))
+        quote = "会員登録されていない方は0120-111-222（平日10：00～17：00）へ、次回発送の10日前までにお電話ください"
+        self.assertIn("applies_to", aj.source_check(self.fact(source_quote=quote)))
+        self.assertEqual("", aj.source_check(self.fact(source_quote=quote, applies_to="会員登録していない人の解約")))
+
+    def test_a_value_that_is_not_in_the_official_sentence_is_refused(self):
+        got = aj.source_check(self.fact(source_quote="お電話は0120-111-222、平日10：00～17：00です", applies_to="後払いの問い合わせ先"))
+        self.assertIn("10日前", got)
+        self.assertNotIn("0120", got)
+
+    def test_facts_without_key_values_and_experiences_are_left_alone(self):
+        self.assertEqual("", aj.source_check({"class": "official", "text": "解約はアカウントページで行う"}))
+        self.assertEqual("", aj.source_check({"class": "experience", "text": "電話は3回目でつながった。10分待った。5,000円と言われた"}))
+
+    def test_the_same_deadline_in_too_many_paragraphs_is_refused(self):
+        line = "<p>締切は発送予定日の10日前までです。</p>"
+        self.assertEqual([], aj.repeat_check(line * aj.REPEAT_MAX))
+        self.assertIn("8段落", aj.repeat_check(line * (aj.REPEAT_MAX + 1))[0])
+        self.assertEqual([], aj.repeat_check("<table><tr><td><p>10日前</p></td></tr></table>" * 20))
+
+    def test_the_writer_no_longer_reads_the_inspection_document(self):
+        src = Path(aj.__file__).read_text(encoding="utf-8")
+        self.assertEqual(1, src.count("{w}/references/check_delivery.md"))
 
 
 if __name__ == "__main__":

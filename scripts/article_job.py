@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-21e"
+BUILD = "2026-12-23a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -351,6 +351,53 @@ def structure_check(html, meta=None):
     if long:
         errors.append(f"本文が800字を超えるのにH3で区切っていないH2が{len(long)}個あります（{'、'.join(f'{t[:16]}：{c}字' for t, c in long[:3])}）。話題の切れ目でH3を2つ以上入れてください")
     return errors, flags, {"h2": len(h2s), "h3": sum(h3 for _, h3, _ in sections)}
+
+
+KEY_VALUE = re.compile(r"\d{1,3}(?:,\d{3})+円|\d+円|\d+(?:日|週間|か月|ヶ月)前|\d{1,2}(?::\d{2}|時)|0\d{1,3}-\d{2,4}-\d{3,4}")   # 金額・期限・受付時間・電話番号
+REPEAT_VALUE = re.compile(r"\d{1,3}(?:,\d{3})+円|\d+円|\d+(?:日|週間|か月|ヶ月)前|0\d{1,3}-\d{2,4}-\d{3,4}")
+REPEAT_MAX = 7   # 同じ金額・期限・電話番号を書いてよい段落の数（表・見出しは数えない）。くどいと指摘された記事は8〜10、読める記事は7以下
+
+
+def plain(value):
+    """数字の照合用に、全角・半角、空白、桁区切り、波線の違いをならす。"""
+    return re.sub(r"[\s,]", "", unicodedata.normalize("NFKC", text_of(value)))
+
+
+def key_values(value):
+    """文に出てくる、間違えると読者が困る値（金額・期限・受付時間・電話番号）。"""
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text_of(value)))
+    return list(dict.fromkeys(m.group(0) for m in KEY_VALUE.finditer(text)))
+
+
+def source_check(fact):
+    """公式の事実のうち、金額・期限・受付時間・電話番号を含むものは、公式の原文と、だれ・何の窓口についての記載かを求める。"""
+    if text_of(fact.get("class")) not in ("official", "shop"):
+        return ""
+    values = key_values(fact.get("text"))
+    if not values:
+        return ""
+    quote = plain(fact.get("source_quote"))
+    if len(quote) < 8 or len(text_of(fact.get("applies_to"))) < 4:
+        return ("source_quote に公式ページの一文をそのまま写し、applies_to に、だれ・何についての記載か（例：会員登録していない人の解約／後払いの問い合わせ先）を、"
+                "ページの見出しと前後の文を読んで書いてください")
+    digits = lambda v: re.findall(r"\d+", plain(v))
+    have = re.findall(r"\d+", quote)
+    lost = [v for v in values if (plain(v) not in quote if v.endswith("前") else any(n not in have for n in digits(v)))]   # 期限は「10日前」の形のまま、ほかは数字で照らす
+    return f"source_quote の原文に、{'・'.join(lost[:3])} の数字がありません。その値が書いてある一文を写すか、text を原文に合わせてください" if lost else ""
+
+
+def repeat_check(html):
+    """同じ金額・期限・電話番号の説明を、記事の中で何度も繰り返していないか。"""
+    body = re.sub(r"<script\b.*?</script>|<table\b.*?</table>|<h[1-6]\b.*?</h[1-6]>", "", html, flags=re.S | re.I)
+    count = {}
+    for m in re.finditer(r"<(p|li|dd)\b[^>]*>(.*?)</\1>", body, flags=re.S | re.I):
+        for v in set(REPEAT_VALUE.findall(unicodedata.normalize("NFKC", strip_tags(m.group(2))))):
+            count[v] = count.get(v, 0) + 1
+    over = sorted(((n, v) for v, n in count.items() if n > REPEAT_MAX), reverse=True)
+    if not over:
+        return []
+    return [f"同じ説明の繰り返しがあります（{'、'.join(f'「{v}」が{n}段落' for n, v in over[:3])}。{REPEAT_MAX}段落まで）。導入文・その話の見出し・まとめに残し、ほかの段落からは削ってください。"
+            "削って字数が足りなくなったら、言い換えではなく、まだ答えていない疑問や実際につまずく点を足します"]
 
 
 def depth_check(html, meta=None):
@@ -3034,6 +3081,8 @@ def check_research(job, d, run_id=None):
         errors.append("voice_policy に、声を本文に載せるかの判定（required／optional／none）と理由を書いてください")
 
     facts, ids, untraced = rows(r.get("facts")), [], 0
+    # 前の版でリサーチに合格した作業票には、あとから足した基準（公式の原文）を、さかのぼって求めない
+    first_time = not any(p.get("stage") == "research" for p in job.get("passes", []))
     for f in facts:
         fid = text_of(f.get("id"))
         if not fid or fid in ids:
@@ -3047,6 +3096,9 @@ def check_research(job, d, run_id=None):
             errors.append(f"事実 {fid}：class は official／shop／experience／competitor／other のどれかです")
         if f.get("class") == "experience" and f.get("grade") not in ("A", "B"):
             errors.append(f"事実 {fid}：実体験の情報は信頼度 grade（A か B）が必要です。Cは事実表に入れず、research_db.md の第2部に残します")
+        gap = source_check(f) if first_time else ""
+        if gap:
+            errors.append(f"事実 {fid}：{gap}")
         if f.get("class") == "competitor":
             flags.append(f"事実 {fid} の出典が競合記事です。公式で裏取りできたら差し替えます")
         if text_of(f["source_url"]).split("#")[0].rstrip("/") not in collected and not any(text_of(f["source_url"]).startswith(c) for c in collected):
@@ -3223,7 +3275,7 @@ def check_write(job, d, run_id=None):
             flags += noted
             if fresh:
                 deep, noted = depth_check(html, meta)
-                errors += deep
+                errors += deep + repeat_check(html)
                 flags += noted
             starts = [m.start() for m in re.finditer(r"<h2\b", html, flags=re.I)]
             if len(research_rows(d, "situations")) >= 3 and not re.search(r"<table\b|<ul\b|<ol\b", html[:starts[1]] if len(starts) >= 2 else html, flags=re.I):
@@ -3336,6 +3388,11 @@ def official_file(d, row, files):
     if whole(relay.get("media_id")) and whole(w) and whole(h):
         return w, h, f"メディアID {relay['media_id']}", False
     return None
+
+
+def tried_header(s):
+    """公式サイトのヘッダーの撮影（最優先ルールの7番）を試した記録があるか。"""
+    return isinstance(s, dict) and isinstance(s.get("tried"), list) and any("ヘッダー" in text_of(t) for t in s["tried"])
 
 
 def tried_enough(s, reason=15, tried=3):
@@ -3538,13 +3595,13 @@ def check_images(job, d, run_id=None):
                           "本文に載せるのは、写真・キービジュアル・商品写真・アプリや手続きの画面・表です")
         if len(shown) >= OFFICIAL_SHOWN:
             flags.append(f"公式の絵{len(shown)}枚を、本文にそのまま掲載")
-        elif tried_enough(data.get("as_is_skip")):
+        elif tried_enough(data.get("as_is_skip")) and (tried_header(data["as_is_skip"]) or passed_before):
             flags.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚（理由：{text_of(data['as_is_skip'].get('reason'))[:40]}）")
         else:
             errors.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚です。{OFFICIAL_SHOWN}枚以上にしてください（写真・キービジュアル・商品写真・アプリや手続きの画面・表。文章の切り抜きは数えません）。"
                           "見出しの画像を公式の画像そのまま（made を official）にするか、screenshots の画像に show を as_is・kind・h2・alt を書きます。"
                           "取得元は、公式サイト・プレスリリース（PR TIMESなど）・公式アプリのストアページ。キャラクター・人物が写った公式の画像も、そのまま載せてよい（people を true）。"
-                          "見せる意味のある絵が公式にないときだけ、as_is_skip に理由（reason。15字以上）と試した方法（tried。3つ以上）を書けば進めます")
+                          "見つからないときは、公式サイトのヘッダーをスマホ表示で撮って載せます。それも撮れなかったときだけ、as_is_skip に理由（reason。15字以上）と試した方法（tried。ヘッダーの撮影を含めて3つ以上）を書けば進めます")
     elif as_is or shown:
         flags.append(f"公式の絵・スクリーンショット{len(set(as_is) | set(shown))}枚を、本文にそのまま掲載")
     samples = style_samples(d.parent, job["floor_id"])
@@ -3936,7 +3993,9 @@ def review_plan(job, d, stage, basis):
             ("競合記事", [(text_of(c.get("url")), "扱っている論点：" + first(c.get("points"))) for c in rows(r.get("competitors_read")) if is_url(c.get("url"))], 1),
             ("YouTube", deep("youtube"), 1),
             ("Yahoo!知恵袋", deep("chiebukuro"), 1),
-            ("事実表", [(text_of(f.get("source_url")), f"{text_of(f.get('id'))}：{text_of(f.get('text'))}") for f in rows(r.get("facts")) if is_url(f.get("source_url"))], 2),
+            ("事実表", [(text_of(f.get("source_url")), f"{text_of(f.get('id'))}：{text_of(f.get('text'))}"
+                         + (f"（原文「{text_of(f.get('source_quote'))[:80]}」。対象：{text_of(f.get('applies_to'))[:40]}。ページの見出しと前後の文を読み、対象が違えば match を false にする）" if text_of(f.get("source_quote")) else ""))
+                        for f in rows(r.get("facts")) if is_url(f.get("source_url"))], 2),
         )
         for kind, pool, n in pools:
             for url, claim in pick(job, stage + kind, basis, pool, n):
@@ -4284,7 +4343,7 @@ def seed(job, d, stage):
                 "shortfall": {"reason": "該当する動画が12本しかなかった", "tried": ["YouTubeの検索結果をブラウザで開いた", "関連語で検索し直した"],
                               "searches": [{"query": "正式名称だけ", "found": 12}, {"query": "正式名称 口コミ", "found": 7}, {"query": "正式名称 解約", "found": 0},
                                            {"query": "開けなかった語", "found": None, "blocked": "確認画面が出て結果を開けなかった"}]},
-                "facts": [{"id": "F1", "text": "事実を1文で", "source_url": "https://example.com/official", "checked_at": "2026-12-11", "class": "official／shop／experience／competitor／other", "grade": "実体験だけ A か B", "posted_at": "実体験だけ 投稿日"}],
+                "facts": [{"id": "F1", "text": "事実を1文で", "source_url": "https://example.com/official", "checked_at": "2026-12-11", "source_quote": "金額・期限・受付時間・電話番号の事実だけ。公式ページの一文をそのまま", "applies_to": "その一文は、だれ・何の窓口についての記載か", "class": "official／shop／experience／competitor／other", "grade": "実体験だけ A か B", "posted_at": "実体験だけ 投稿日"}],
                 "voice_policy.decision": "required／optional／none"}})
     elif stage == "write":
         put("meta.json", {"is_template": True, "title": "", "title_candidates": ["", "", ""], "title_reason": "", "slug": "", "category": "", "category_fit": "", "category_new": False,
@@ -4457,7 +4516,7 @@ def brief(job, d):
   3. 公式・販売店：実際にページを開き、価格・条件・正式名称を確かめる
   4. YouTube：一覧{MIN['listed']}件以上、うち{MIN['deep']}件以上は文字起こしかコメント欄を読む
   5. Yahoo!知恵袋：一覧{MIN['listed']}件以上、うち{MIN['deep']}件以上は質問と回答を読む
-  6. 事実表：{MIN['facts']}件以上（出典URLと確認日つき。実体験は投稿日と信頼度A・B）
+  6. 事実表：{MIN['facts']}件以上（出典URLと確認日つき。実体験は投稿日と信頼度A・B）。金額・期限・受付時間・電話番号は、公式の原文（source_quote）と、だれ・何の窓口の話か（applies_to）も写す
   7. LSI・PAA：検索する人が次に調べる語（lsi）を8つ以上、「他の人はこちらも質問」の質問（paa）を3つ以上。ラッコキーワードの「LSI・PAA」が使えれば使い、
      使えなければGoogleの検索結果の「他の人はこちらも質問」「関連性の高い検索」とサジェストから取る。取った場所を hint_source に書く。
   8. 上位記事にない情報（originals）：公式にも、読んだ検索上位の記事にも載っていない情報を3つ以上、出どころのURLつきで。
@@ -4491,7 +4550,6 @@ def brief(job, d):
   {w}/references/structure.md
   {w}/references/writing.md
   {w}/references/swell_html.md
-  {w}/references/check_delivery.md
   （声を本文に載せる記事だけ）{w}/references/review_articles.md
 
 保存するもの（{d}/）
