@@ -139,6 +139,8 @@ SHOTS = [{"file": "images/shot-01.png", "source_url": "https://example.com/offic
           "show": "as_is", "kind": "screen", "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式ショップの商品ページ。価格は69,800円", "css_width": 390}]   # 1枚は、本文にもそのまま載せる
 AI_MADE = {"made": "ai_one_shot", "inputs": ["images/shot-01.png"], "prompt": "ケノンの価格を、見本と同じテイストで大きく見せる"}   # 公式の素材を渡して、AIに1枚まるごと作らせた画像の記録
 NO_MATERIAL = {"reason": "公式ページが画像の保存を拒否し、公式の素材が1つも取れなかった", "tried": ["Dotのブラウザーで撮影", "プレスリリースを検索", "公式アプリのストアページを確認"]}
+HEADER_FAILED = {"kind": "aio-header-shot", "url": "https://example.com/official", "made_at": "2026-12-23T08:00:00+00:00", "service": "mshots", "shots": [],
+                 "failed": [{"view": "pc", "why": "画像を作れませんでした（HTTP 403）"}, {"view": "sp", "why": "画像を作れませんでした（HTTP 403）"}]}
 ONE_SHOWN = {"reason": "見せる意味のある公式の絵は、商品ページの1枚だけだった", "tried": ["公式サイトのヘッダーをスマホ表示で撮影", "公式サイトの商品ページ", "プレスリリース", "公式アプリのストアページ"]}   # そのまま載せる公式の絵が2枚に届かないときの記録
 
 
@@ -222,6 +224,7 @@ class Job:
         self.put("images/h2-01.png", png(1200, 630, 2))
         self.put("images/h2-02.png", png(1200, 630, 3))
         self.put("images/shot-01.png", noisy_png(640, 360))
+        self.put("images/shot-header.json", HEADER_FAILED)   # ヘッダーの保存を試して、できなかった記録（header_shot.py が残す）
         self.put("images.json", {"is_template": False, "viewed": True, "engine": "Gemini", "screenshots": SHOTS, "as_is_skip": ONE_SHOWN, "style_refs": ["https://example.com/kenon-review/"], "hero": dict(AI_MADE, file="images/hero.png", alt="ケノンの口コミ", inputs=["images/shot-01.png"]),
                                  "body": [dict(AI_MADE, h2="ケノンの価格は公式ショップで69,800円", file="images/h2-01.png", alt="ケノンの価格"), dict(AI_MADE, h2="ケノンの価格まとめ", file="images/h2-02.png", alt="ケノンの保証")]})
 
@@ -972,6 +975,46 @@ class ArticleJobTests(unittest.TestCase):
                 j2 = None
                 # 次の組を試すために、画像の工程へ戻す
                 self.assertEqual(run(["back", "--job", str(j.dir), "--to", "images", "--reason", "スクリーンショットの大きさの確認をやり直すため", "--run-id", "maker-1"])[0], 0)
+
+    def test_cannot_capture_is_checked_against_the_record_of_the_header_tool(self):
+        """「撮る道具がない」で公式の絵を0枚にしない。ブラウザなしでヘッダーを保存する道具（header_shot.py）の記録で確かめる。"""
+        j = Job(self)
+        j.through("images")
+        brief = run(["next", "--job", str(j.dir)])[1]
+        self.assertIn(f"header_shot.py --url '<公式ページのURL>' --out {j.dir}/images/shot-header", brief)
+        self.assertIn("「撮る道具がない」「載せてよいか分からない」を理由に、公式の絵を0枚にしない", brief)
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        inside_only = [{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]
+        skip = {"reason": "Chromiumがなく、公式サイトのスクリーンショットを撮れなかった", "tried": ["公式サイトのヘッダーの撮影", "プレスリリース", "公式アプリのストアページ"]}
+        # 記録がなければ、「撮れなかった」という申告だけでは進めない
+        (j.dir / "images" / "shot-header.json").unlink()
+        j.put("images.json", dict(data, screenshots=inside_only, as_is_skip=skip))
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("as_is_skip で進める前に、公式サイトのヘッダーを保存してください", out)
+        self.assertIn(f"header_shot.py --url '<公式ページのURL>' --out {j.dir}/images/shot-header", out)
+        # 保存できているのに載せていなければ、進めない
+        shot = noisy_png(640, 360)
+        j.put("images/shot-header-pc.png", shot)
+        j.put("images/shot-header.json", {"kind": "aio-header-shot", "url": "https://example.com/official", "failed": [{"view": "sp", "why": "時間内に画像ができませんでした（作成中のまま）"}],
+                                          "shots": [{"view": "pc", "file": "shot-header-pc.png", "width": 640, "height": 360, "bytes": len(shot), "sha256": hashlib.sha256(shot).hexdigest()}]})
+        code, out = j.submit()
+        self.assertEqual(code, 1)
+        self.assertIn("公式サイトのヘッダーを保存できています（images/shot-header-pc.png）。本文にそのまま載せてください", out)
+        self.assertIn("本人が判断を済ませています（rules/image-production.md）", out)
+        # 載せれば進める（もう1枚は保存できなかった記録がある）
+        header = {"file": "images/shot-header-pc.png", "source_url": "https://example.com/official", "show": "as_is", "kind": "visual",
+                  "h2": "ケノンの価格は公式ショップで69,800円", "alt": "ケノン公式サイトのトップページ（最初に見える範囲）"}
+        j.put("images.json", dict(data, screenshots=inside_only + [header], as_is_skip=skip))
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("本文にそのまま載せる公式の絵が1枚（理由：Chromiumがなく", out)
+        self.assertIn("ヘッダーの保存も試した", out)
+        # 中身を差し替えた画像は、保存できた画像に数えない（記録のSHA-256と合わない）
+        self.assertEqual(aj.header_tries(j.dir), (1, ["images/shot-header-pc.png"]))
+        j.put("images/shot-header-pc.png", noisy_png(640, 360))
+        self.assertEqual(aj.header_tries(j.dir), (1, []))
 
     def test_when_twice_the_size_cannot_be_taken_the_phone_view_header_is_used_and_work_goes_on(self):
         """本人：公式サイトのヘッダーをスクショで撮って載せたり、スマホ表示に切り替えて撮ったりして、応用して進める。画像を理由に止めない。"""
@@ -4021,6 +4064,7 @@ class PoolTests(unittest.TestCase):
         code, out = run(["shots", "--job", str(j.dir), "--run-id", "cam-1", "--model", "GPT-6.3 Astra・Extra High"])
         self.assertEqual(code, 0)
         self.assertIn("ページの拡大を250〜300%にして、画面をそのまま撮る（表示の幅＝ウィンドウ幅÷拡大率。画像はウィンドウ幅のまま）", out)   # 倍率を指定できないブラウザでの撮り方
+        self.assertIn(f"次のコマンドで保存する：python3 {ROOT / 'scripts' / 'header_shot.py'} --url '<公式ページのURL>' --out {j.dir}/images/shot-header", out)
         for word in ("スクリーンショット（撮る係）", "書く係の執筆と同時に進める仕事。本文は書かない・読まない", "https://example.com/official", "アイキャッチに使う1枚",
                      "情報を渡さない側を選ぶ", "ロボット確認（CAPTCHA）が出たページは、回避しない", "1ページに10分以上かけない", f"shots --job {j.dir} --run-id cam-1 --submit"):
             self.assertIn(word, out)

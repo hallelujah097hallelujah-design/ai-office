@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-23a"
+BUILD = "2026-12-23b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -3395,6 +3395,29 @@ def tried_header(s):
     return isinstance(s, dict) and isinstance(s.get("tried"), list) and any("ヘッダー" in text_of(t) for t in s["tried"])
 
 
+def header_cmd(d):
+    """公式サイトのヘッダーを、ブラウザなしで保存するコマンド（スクリーンショットを撮る道具がない実行環境でも使える）。"""
+    return f"python3 {Path(__file__).resolve().parent / 'header_shot.py'} --url '<公式ページのURL>' --out {d}/images/shot-header"
+
+
+def header_tries(d):
+    """header_shot.py が残した記録。担当の「撮れなかった」という申告ではなく、保存を試した結果そのものを見る。
+
+    (記録の数, 保存できて、いまもフォルダにある画像) を返す。
+    """
+    folder, count, saved = Path(d) / "images", 0, []
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        rec = json_file(path, {})
+        if rec.get("kind") != "aio-header-shot" or not is_url(rec.get("url")):
+            continue
+        count += 1
+        for s in rows(rec.get("shots")):
+            target = folder / Path(text_of(s.get("file")) or "-").name
+            if target.is_file() and sha(target) == text_of(s.get("sha256")):
+                saved.append(f"images/{target.name}")
+    return count, saved
+
+
 def tried_enough(s, reason=15, tried=3):
     """文字とアイコンだけの画像に逃げないための記録。理由と、試した方法が3つ以上あれば進める。"""
     if not isinstance(s, dict) or len(text_of(s.get("reason"))) < reason:
@@ -3595,13 +3618,28 @@ def check_images(job, d, run_id=None):
                           "本文に載せるのは、写真・キービジュアル・商品写真・アプリや手続きの画面・表です")
         if len(shown) >= OFFICIAL_SHOWN:
             flags.append(f"公式の絵{len(shown)}枚を、本文にそのまま掲載")
-        elif tried_enough(data.get("as_is_skip")) and (tried_header(data["as_is_skip"]) or passed_before):
-            flags.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚（理由：{text_of(data['as_is_skip'].get('reason'))[:40]}）")
+        elif tried_enough(data.get("as_is_skip")) and tried_header(data["as_is_skip"]):
+            # 「撮れなかった」は、担当の申告だけで通さない。ブラウザなしでヘッダーを保存する道具（header_shot.py）の記録で確かめる
+            tries, saved = header_tries(d)
+            unused = [f for f in saved if f not in shown]
+            if not tries:
+                errors.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚です。as_is_skip で進める前に、公式サイトのヘッダーを保存してください。スクリーンショットを撮る道具（ブラウザ）がない実行環境でも、次のコマンドで保存できます。"
+                              f"\n      {header_cmd(d)}"
+                              "\n    PC表示とスマホ表示の2枚ができます。保存できた画像を screenshots に書いて、本文にそのまま載せます（書き方は、実行すると表示されます）。"
+                              "どの公式ページでも保存できなかったときだけ、as_is_skip で進めます（コマンドの記録が、試した証拠になります）")
+            elif unused:
+                errors.append(f"公式サイトのヘッダーを保存できています（{'、'.join(unused[:4])}）。本文にそのまま載せてください：screenshots に file・source_url（撮ったページ）・show を as_is・kind を visual・"
+                              "h2（載せる見出しの文）・alt を書きます。スマホ表示の画像は、css_width に画像の横幅と同じ数を書きます。"
+                              "公式ページの画面を載せることは、本人が判断を済ませています（rules/image-production.md）。担当が、サイトの規約を調べて載せるかどうかを決め直しません")
+            else:
+                flags.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚（理由：{text_of(data['as_is_skip'].get('reason'))[:40]}。ヘッダーの保存も試した）")
         else:
             errors.append(f"本文にそのまま載せる公式の絵が{len(shown)}枚です。{OFFICIAL_SHOWN}枚以上にしてください（写真・キービジュアル・商品写真・アプリや手続きの画面・表。文章の切り抜きは数えません）。"
                           "見出しの画像を公式の画像そのまま（made を official）にするか、screenshots の画像に show を as_is・kind・h2・alt を書きます。"
                           "取得元は、公式サイト・プレスリリース（PR TIMESなど）・公式アプリのストアページ。キャラクター・人物が写った公式の画像も、そのまま載せてよい（people を true）。"
-                          "見つからないときは、公式サイトのヘッダーをスマホ表示で撮って載せます。それも撮れなかったときだけ、as_is_skip に理由（reason。15字以上）と試した方法（tried。ヘッダーの撮影を含めて3つ以上）を書けば進めます")
+                          "見つからないときは、公式サイトのヘッダーを載せます。ブラウザがなくても、次のコマンドでPC表示とスマホ表示の2枚を保存できます。"
+                          f"\n      {header_cmd(d)}"
+                          "\n    それも保存できなかったときだけ、as_is_skip に理由（reason。15字以上）と試した方法（tried。ヘッダーの撮影を含めて3つ以上）を書けば進めます")
     elif as_is or shown:
         flags.append(f"公式の絵・スクリーンショット{len(set(as_is) | set(shown))}枚を、本文にそのまま掲載")
     samples = style_samples(d.parent, job["floor_id"])
@@ -4796,6 +4834,9 @@ submit のときに、原本の検品スクリプト（check_decoration.py）を
   ・公式の商品写真・素材が見つからない／取得が時間切れになる／保存してあった画像が別の商品だった → 公式サイトの商品ページ（なければトップページ）を開き、
     ヘッダー（最初に見える範囲。ロゴ・商品名・キービジュアルが写る所）を撮って、そのまま載せる（kind は visual。source_url はそのページ）。PCの表示で撮ってよく（横600px以上）、
     スマホ表示に切り替えて撮ってもよい。同じページのヘッダーを、画像生成の素材（ロゴ・商品の見た目）にも使える。「転載できる公式素材がない」で止めない（本人の指示）。
+    スクリーンショットを撮る道具（ブラウザ）がない実行環境では、次のコマンドで、PC表示とスマホ表示のヘッダーを保存する（記事の内容に合う公式ページを選ぶ。2ページ撮るなら --out の名前を変える）。
+      {header_cmd(d)}
+    「撮る道具がない」「載せてよいか分からない」を理由に、公式の絵を0枚にしない。公式ページの画面を載せることは、本人が判断を済ませている（rules/image-production.md）。
 
 画像の作り方（型は3つ。見出しごとに、内容がいちばん伝わる型を選ぶ）
   ・見出しの内容が、公式の画像でそのまま伝わるなら、型1にする（生成しないので、早く進む）。生成するのは、アイキャッチと、公式の画像では伝わらない見出し（数字のまとめ・比較・手順の流れ）。
@@ -5612,6 +5653,7 @@ def cmd_shots(a):
     ウィンドウの幅も表示倍率も指定できないブラウザでは、ページの拡大を250〜300%にして、画面をそのまま撮る（表示の幅＝ウィンドウ幅÷拡大率。画像はウィンドウ幅のまま）。撮った画像を、あとから引き伸ばさない。
     2倍でも拡大でも撮れない実行環境では、スマホ表示（横390px前後）を等倍のまま撮り、css_width に画像の横幅と同じ数を書く（横360〜639px。縦は520px以上が目安）。「2倍で撮れない」で止めない。
   ・商品写真が見つからない・取得できないページでは、公式サイトのヘッダー（最初に見える範囲。ロゴ・商品名・キービジュアルが写る所）を、PC表示とスマホ表示の両方で撮る（本人の指示。画像を理由に止めない）。
+    スクリーンショットを撮る道具（ブラウザ）がない実行環境では、次のコマンドで保存する：{header_cmd(d)}
   ・商品写真・パッケージ・ロゴも撮る：公式サイト（メーカー・ブランド・提供元）のページで、商品やロゴが大きく写る範囲を撮る（画像の工程で、アイキャッチや表に使う）。
   ・楽天・Amazon・Yahoo!ショッピングなどの通販サイト、価格.comなどの比較サイトのページは撮らない（そのサイト自体がテーマの記事は別）。
   ・ログインしないと見られない画面や、個人情報が写る画面は撮らない。同意やCookieの確認が出たら、情報を渡さない側を選ぶ。
