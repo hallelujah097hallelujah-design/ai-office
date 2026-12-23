@@ -34,6 +34,7 @@ UA = "ai-office-header-shot/1.0"   # 道具の名前を名乗る。ブラウザ�
 VIEWS = {"pc": {"w": 1280, "h": 800}, "sp": {"w": 390, "h": 780, "vpw": 390, "vph": 780}}
 LABEL = {"pc": "PC表示", "sp": "スマホ表示"}
 WAIT, TRIES, BUDGET = 5, 8, 80     # 画像ができるまで待つ秒数・回数と、この実行で使う秒数の目安
+GAP = 3                             # PC表示のあと、スマホ表示を頼むまでの間（続けて頼むと、混んでいる扱い（HTTP 429）になることがある）
 MAX_BYTES = 6 * 1024 * 1024
 BLANK = 0.012                       # 1画素あたりのバイト数がこれより小さい画像は、ほとんど何も写っていない
 SHOPS = ("rakuten.co.jp", "amazon.co.jp", "amazon.com", "amzn.to", "amzn.asia", "shopping.yahoo.co.jp", "paypaymall.yahoo.co.jp",
@@ -133,7 +134,9 @@ def main(argv=None):
     page = urllib.parse.urlunsplit(parts)
     deadline = time.monotonic() + max(10, a.budget)
     record = {"kind": "aio-header-shot", "url": page, "made_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "service": "mshots", "shots": [], "failed": []}
-    for view in (["pc", "sp"] if a.view == "both" else [a.view]):
+    for n, view in enumerate(["pc", "sp"] if a.view == "both" else [a.view]):
+        if n:
+            time.sleep(GAP)
         got = take(page, view, deadline)
         if got[0] is None:
             record["failed"].append({"view": view, "why": got[1]})

@@ -1679,6 +1679,44 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(j.job["stage"], "draft")
 
+    def test_the_boss_judges_whether_a_saved_header_really_does_not_suit_the_article(self):
+        """保存できたが載せなかったヘッダー：上司は「撮れるか」ではなく、「記事に合わない」という判断を確かめる。"""
+        j = Job(self, supervise="on")
+        j.through("images")
+        j.do_images()
+        data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
+        shot = noisy_png(640, 360)
+        j.put("images/shot-header-pc.png", shot)
+        j.put("images/shot-header.json", {"kind": "aio-header-shot", "url": "https://example.com/official", "failed": [],
+                                          "shots": [{"view": "pc", "file": "shot-header-pc.png", "width": 640, "height": 360, "bytes": len(shot), "sha256": hashlib.sha256(shot).hexdigest()}]})
+        skip = {"reason": "公式サイトのヘッダーは、どのページも別の商品の広告だった", "tried": ["公式サイトのヘッダーの撮影", "プレスリリース", "公式アプリのストアページ"],
+                "unused": [{"file": "images/shot-header-pc.png", "why": "別の商品のキャンペーン広告と人物が大きく写り、解約の説明にならない"}]}
+        j.put("images.json", dict(data, screenshots=[], material_shortfall=NO_MATERIAL, as_is_skip=skip, style_refs=[],
+                                  style_shortfall={"reason": "画像つきの記事がまだ1本もないサイト", "tried": ["記事一覧を開いて確かめた"]},
+                                  screenshot_shortfall={"reason": "保存できたヘッダーは、記事の説明に使えない広告だった", "tried": ["header_shot.py で2ページ", "プレスリリース"]}))
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "images.json").read_text(encoding="utf-8"))
+        self.assertEqual([i["kind"] for i in rev["items"] if i.get("noshot")], [])   # 撮れるかは、道具の記録で分かっている
+        item = next(i for i in rev["items"] if i["kind"] == "載せなかったヘッダーの確認")
+        self.assertEqual(item["file"], "images/shot-header-pc.png")
+        self.assertIn("担当の記録：別の商品のキャンペーン広告と人物が大きく写り、解約の説明にならない。上司がこの画像を開いて見る", item["claim"])
+        rev = j.review("images")
+        for i in rev["items"]:
+            if i["kind"] == "載せなかったヘッダーの確認":
+                i.update(opened=True, seen="ケノンの本体と価格が写った公式の商品画面だった", match=False)   # 記事に載せるべき画像だった
+        j.put("reviews/images.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertIn("（載せなかったヘッダーの確認）が合わない", out)
+        self.assertEqual(j.job["stage"], "images")
+        for i in rev["items"]:
+            if i["kind"] == "載せなかったヘッダーの確認":
+                i.update(seen="別の商品のセール告知と、モデルの人物写真だけが写っていた", match=True)
+        j.put("reviews/images.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["stage"], "draft")
+
     def test_headings_use_h2_for_big_questions_and_h3_for_their_parts(self):
         def h2(text, h3s=(), chars=60):
             title = text if text in ("まとめ", "よくある質問") else f"{text}は公式ショップの案内どおり"

@@ -61,7 +61,7 @@ class HeaderShotTests(unittest.TestCase):
         self.serve({"pc": [(307, "", b""), (307, "", b""), (200, "image/jpeg", jpeg(1280, 800))], "sp": [(200, "image/jpeg", jpeg(390, 780, 9000))]})
         code, out = run(["--url", PAGE, "--out", str(self.out)])
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.slept, [hs.WAIT, hs.WAIT])   # 作成中の間は、待って取り直す
+        self.assertEqual(self.slept, [hs.WAIT, hs.WAIT, hs.GAP])   # 作成中の間は、待って取り直す。スマホ表示は、間をあけて頼む
         self.assertTrue(self.calls[0].startswith("https://s0.wp.com/mshots/v1/https%3A%2F%2Fwww.example.co.jp%2Fproducts%2Fbottle%3Fcolor%3Dwhite?w=1280&h=800"), self.calls[0])
         self.assertIn("vpw=390&vph=780", self.calls[-1])
         pc, sp = self.out.with_name("shot-header-pc.jpg"), self.out.with_name("shot-header-sp.jpg")

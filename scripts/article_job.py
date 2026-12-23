@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-23d"
+BUILD = "2026-12-23e"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -4150,7 +4150,15 @@ def review_plan(job, d, stage, basis):
         for b in pick(job, stage, basis, rows(data.get("body")), 2):
             add("本文の画像", file=text_of(b.get("file")), h2=text_of(b.get("h2")), claim=text_of(b.get("alt")), opened=None, seen="", match=None)
         official = next((text_of(o.get("url")) for o in rows(load("research.json").get("official")) if is_url(o.get("url"))), "")
-        if official and not rows(data.get("screenshots")) and shortfall_ok(data.get("screenshot_shortfall"), True):
+        # 保存できたが載せなかったヘッダー：「撮れるか」は道具の記録で分かっている。上司は、記事に合わないという判断のほうを確かめる
+        skip = data.get("as_is_skip") if isinstance(data.get("as_is_skip"), dict) else {}
+        why = {"images/" + Path(text_of(u.get("file")) or "-").name: text_of(u.get("why")) for u in rows(skip.get("unused"))}
+        left = [f for f in header_tries(d)[1] if f in why]
+        for f in left[:2]:
+            add("載せなかったヘッダーの確認", file=f,
+                claim=f"担当の記録：{why[f][:80]}。上司がこの画像を開いて見る。記録のとおり記事の説明に使えない画像なら match を true、記事に載せるべき画像なら false にして差し戻す",
+                opened=None, seen="", match=None)
+        if official and not left and not rows(data.get("screenshots")) and shortfall_ok(data.get("screenshot_shortfall"), True):
             add("スクリーンショットなしの確認", url=official, noshot=True,
                 claim=f"担当の記録：{text_of(data['screenshot_shortfall'].get('reason'))[:60]}。上司がこの公式ページを自分で開き、画面を撮れるか試す。撮れたら captured を true にして差し戻す",
                 opened=None, captured=None, seen="")
