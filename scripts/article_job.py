@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-24a"
+BUILD = "2026-12-24b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -2482,13 +2482,48 @@ def latest_event(base):
     return max((text_of(job.get("updated_at")) for job, _ in all_jobs(base)), default="")
 
 
+def job_files(d, done=False):
+    """作業票のフォルダのうち、写しに入れるファイル（公開まで終わった記事の画像は、写しに入れないので数えない）。"""
+    for path in sorted(Path(d).rglob("*")):
+        rel = path.relative_to(d)
+        if (path.is_file() and not path.is_symlink() and "__pycache__" not in rel.parts and rel.suffix not in (".tmp", ".lock")
+                and not (done and path.suffix.lower() in IMAGE_EXT)):
+            yield rel, path
+
+
+def tree_mark(d, done=False):
+    """作業票のフォルダの中身の印。提出の前（job.json が動く前）に保存された本文や画像も、写しの対象にするために使う。"""
+    h = hashlib.sha256()
+    for rel, path in job_files(d, done):
+        try:
+            h.update(f"{rel.as_posix()}|{sha_file(path)}\n".encode("utf-8"))
+        except OSError:
+            h.update(f"{rel.as_posix()}|?\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def saved_after(d, done, made_at):
+    """印のない古い写しと比べるとき：その写しより後に保存されたファイルがあるか。"""
+    try:
+        t = datetime.fromisoformat(text_of(made_at).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return True
+    return any(path.stat().st_mtime > t for _, path in job_files(d, done))
+
+
+def is_done(job):
+    return job["stage"] == "done" and job["state"] == "done"
+
+
 def backup_gap(base):
-    """最後の写しより後に動いた作業票の数と、最後の写しの記録。"""
+    """最後の写しより後に動いた作業票の数と、最後の写しの記録。提出の前に保存しただけの作業票も数える。"""
     bk = json_file(Path(base) / "backup.json", {})
     since = text_of(bk.get("latest_event"))
     hashes = bk.get("job_hashes", {})
+    marks = bk.get("job_marks") if isinstance(bk.get("job_marks"), dict) else None
     moved = [job for job, d in all_jobs(base) if text_of(job.get("updated_at")) > since
-             or (hashes and hashes.get(d.name) != sha(d / "job.json"))]
+             or (hashes and hashes.get(d.name) != sha(d / "job.json"))
+             or (marks is not None and marks.get(d.name) != tree_mark(d, is_done(job)))]
     return len(moved), bk
 
 
@@ -2603,20 +2638,27 @@ def cmd_backup(a):
     if out == base or base in out.parents:
         sys.exit("写しの出力先は、作業票の保存先の外にしてください")
     out.mkdir(parents=True, exist_ok=True)
-    done = {d.name for job, d in jobs if job["stage"] == "done" and job["state"] == "done"}
+    done = {d.name for job, d in jobs if is_done(job)}
     full = bk.get("full") if isinstance(bk.get("full"), dict) else ({"file": bk["file"], "made_at": bk.get("made_at"), "latest_event": bk.get("latest_event"),
-                                                                     "job_hashes": bk["job_hashes"], "stored": text_of(bk.get("stored"))}
+                                                                     "job_hashes": bk["job_hashes"], "stored": text_of(bk.get("stored")),
+                                                                     **({"job_marks": bk["job_marks"]} if isinstance(bk.get("job_marks"), dict) else {})}
                                                                     if text_of(bk.get("file")) and isinstance(bk.get("job_hashes"), dict) and bk.get("kind") != "changed" else None)
     changed = bool(getattr(a, "changed", False))
     if changed and not full:
         print("完全な写しがまだないので、今回は完全な写しを作ります（変わった分だけの写しは、完全な写しが元になります）。")
         changed = False
     hashes = {d.name: sha(d / "job.json") for _, d in jobs}
-    only = {name for name, digest in hashes.items() if full["job_hashes"].get(name) != digest} if changed else None
+    marks = {d.name: tree_mark(d, d.name in done) for _, d in jobs}
+    only = None
+    if changed:
+        # 提出の前に保存しただけの作業票（job.json は動いていない）も入れる。作業領域が古い状態に戻ったとき、途中の本文や画像を失わないため
+        was = full.get("job_marks") if isinstance(full.get("job_marks"), dict) else None
+        only = {d.name for _, d in jobs if full["job_hashes"].get(d.name) != hashes[d.name]
+                or (was.get(d.name) != marks[d.name] if was is not None else saved_after(d, d.name in done, full.get("made_at")))}
     target, count, skipped = out / f"aio-jobs-{'changed-' if changed else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.zip", 0, 0
     if target.exists() or target.with_name(target.stem + ".manifest.json").exists():
         target = target.with_name(f"{target.stem}-{os.urandom(4).hex()}.zip")
-    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD, "job_hashes": hashes}
+    info = {"made_at": now(), "latest_event": latest_event(base), "jobs": len(jobs), "build": BUILD, "job_hashes": hashes, "job_marks": marks}
     if changed:
         info.update(kind="changed", base={"file": Path(full["file"]).name, "made_at": full.get("made_at"), "latest_event": full.get("latest_event")})
     mtimes = {}
@@ -2648,7 +2690,7 @@ def cmd_backup(a):
     size = target.stat().st_size
     manifest, names = split_backup(target, info)
     if not changed:
-        full = {"file": str(target), "made_at": info["made_at"], "latest_event": info["latest_event"], "job_hashes": hashes, "stored": ""}
+        full = {"file": str(target), "made_at": info["made_at"], "latest_event": info["latest_event"], "job_hashes": hashes, "job_marks": marks, "stored": ""}
     last = ({"file": bk["file"], "stored": bk["stored"]} if text_of(bk.get("stored")) and text_of(bk.get("file"))
             else bk.get("last_stored") if isinstance(bk.get("last_stored"), dict) else None)     # 保管先に置いた、最後の写し
     write_json(record, dict(info, file=str(target), manifest=str(manifest), parts=names, full=full, **({"last_stored": last} if last else {})))
@@ -6609,7 +6651,7 @@ def main(argv=None):
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--out", default="", help="写しのZIPを書き出すフォルダ（標準は、保存先の隣の aio-backup）")
     s.add_argument("--stored", default="", help="最後の写しを置いた、消えない場所（例：Google Drive / AIオフィスの写し / ファイル名）")
-    s.add_argument("--changed", action="store_true", help="最後の完全な写しのあと動いた作業票だけを入れる（小さい。戻すときは、完全な写しと組み合わせる）")
+    s.add_argument("--changed", action="store_true", help="最後の完全な写しのあと動いた作業票だけを入れる（提出の前に保存しただけの作業票も入る。小さい。戻すときは、完全な写しと組み合わせる）")
     s.add_argument("--keep-old", action="store_true", help="作業ディスクの古い写しを片づけない")
     s.set_defaults(fn=cmd_backup)
     s = sub.add_parser("restore")

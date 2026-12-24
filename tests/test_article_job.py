@@ -3569,6 +3569,54 @@ class BackupTests(unittest.TestCase):
             run(["restore", "--jobs-dir", str(base), "--from", str(newer), "--then", str(delta), "--force"])
         self.assertIn("この完全な写しを元にしたものではありません", str(stop.exception))
 
+    def test_work_saved_before_submit_is_in_the_changed_backup(self):
+        # 作業領域が古い状態に戻ることがある。提出の前に保存しただけの本文や画像（job.json は動いていない）も、変わった分だけの写しに入れる
+        import time
+        import zipfile
+        j = Job(self)
+        base = Path(j.tmp.name)
+        j.through("write")
+        run(["start", "--jobs-dir", str(base), "--floor", "floor-1", "--keyword", "ケノン 解約", "--site", "https://example.com", "--supervise", "off"])
+        other = next(p for p in base.iterdir() if p.is_dir() and p != j.dir)
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out)])
+        self.assertEqual(code, 0, msg)
+        full = next(out.glob("aio-jobs-2*.zip"))
+        self.assertNotIn("より後に動いた作業票", run(["today", "--jobs-dir", str(base)])[1])
+        ticket = (j.dir / "job.json").read_bytes()
+        (j.dir / "article-wip.md").write_text("# 書きかけの本文（まだ提出していない）\n", encoding="utf-8")
+        self.assertEqual((j.dir / "job.json").read_bytes(), ticket)                      # 作業票そのものは動いていない
+        self.assertIn("より後に動いた作業票が1件あります", run(["today", "--jobs-dir", str(base)])[1])
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed"])
+        self.assertEqual(code, 0, msg)
+        self.assertIn(f"変わった分だけの写し（作業票1件。元の完全な写し：{full.name}）を作りました", msg)
+        delta = max(out.glob("aio-jobs-changed-*.zip"))
+        names = zipfile.ZipFile(delta).namelist()
+        self.assertIn(j.dir.name + "/article-wip.md", names)
+        self.assertFalse(any(n.startswith(other.name + "/") for n in names), names)     # 保存していない作業票は入れない
+        self.assertNotIn("より後に動いた作業票", run(["today", "--jobs-dir", str(base)])[1])
+        # 中身が同じなら、保存し直しただけ（時刻だけ新しい）では入れない
+        (other / "job.json").write_bytes((other / "job.json").read_bytes())
+        self.assertNotIn("より後に動いた作業票", run(["today", "--jobs-dir", str(base)])[1])
+        # 印のない古い完全な写し（3.6.38まで）が元のときは、その写しより後に保存されたファイルで判断する
+        record = base / "backup.json"
+        bk = json.loads(record.read_text(encoding="utf-8"))
+        bk.pop("job_marks", None)
+        bk["full"].pop("job_marks", None)
+        record.write_text(json.dumps(bk, ensure_ascii=False), encoding="utf-8")
+        time.sleep(1.1)
+        (other / "memo.txt").write_text("調べている途中のメモ", encoding="utf-8")
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed", "--keep-old"])
+        self.assertEqual(code, 0, msg)
+        names = zipfile.ZipFile(max(out.glob("aio-jobs-changed-*.zip"))).namelist()
+        self.assertIn(other.name + "/memo.txt", names)
+        # 戻すと、書きかけの本文も戻る
+        shutil.rmtree(j.dir)
+        code, msg = run(["restore", "--jobs-dir", str(base), "--from", str(full), "--then", str(delta), "--force"])
+        self.assertEqual(code, 0, msg)
+        self.assertTrue((j.dir / "article-wip.md").is_file())
+
     def test_old_local_backups_are_tidied_once_a_newer_one_exists(self):
         # 写しは保管庫に置くもの。作業ディスクに毎時の写しを積み上げない（容量切れで全部の記事が止まった）
         j = Job(self)
