@@ -984,6 +984,11 @@ class ArticleJobTests(unittest.TestCase):
         brief = run(["next", "--job", str(j.dir)])[1]
         self.assertIn(f"header_shot.py --url '<公式ページのURL>' --out {j.dir}/images/shot-header", brief)
         self.assertIn("「撮る道具がない」「載せてよいか分からない」を理由に、公式の絵を0枚にしない", brief)
+        # 本人の方針（2026-12-24）：公式の画像は引用の形で載せる。規約を調べて外さない。商品を悪く言う箇所の挿絵にはしない
+        self.assertIn("載せ方は、引用の形にする（本人の方針）", brief)
+        self.assertIn("出どころは記事の最後にまとめて書く", brief)
+        self.assertIn("悪く言う箇所（悪い口コミ・欠点の指摘・トラブルの話）の挿絵には、公式の画像を使わない", brief)
+        self.assertIn("各サイトの規約を調べて公式の画像を外す必要はない", brief)
         j.do_images()
         data = json.loads((j.dir / "images.json").read_text(encoding="utf-8"))
         inside_only = [{k: v for k, v in SHOTS[0].items() if k not in ("show", "h2", "alt")}]

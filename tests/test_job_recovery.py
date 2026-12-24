@@ -169,6 +169,11 @@ class JobRecoveryTests(unittest.TestCase):
             self.invoke("submit", *self.arg, "--run-id", "w")
         self.assertIn("担当が提出（submit）の前に終了したと分かったとき", aj.HANDOFF_NOTE)
         self.assertIn("同じ担当に続けさせるか、新しい担当に", aj.HANDOFF_NOTE)
+        # 担当が全員、保存できない（読むだけ）ときは止めない：運営Dot本体が、自分の実行IDで1本ずつ進める。担当が実行したとは記録しない
+        self.assertIn("担当を新しく立てても全員が保存できないとき（実行環境が読むだけ）は、「サブエージェントを使えない環境」として進める", aj.HANDOFF_NOTE)
+        self.assertIn("運営Dot本体が自分の実行IDで next・submit を実行し、1本ずつ制作する", aj.HANDOFF_NOTE)
+        self.assertIn("担当が実行したとは記録しない", aj.HANDOFF_NOTE)
+        self.assertIn("保存できたら plan --parallel を元の数に戻す", aj.HANDOFF_NOTE)
 
     def test_owner_and_draft_only_hold_remain_protected(self):
         self.invoke("plan", "--jobs-dir", str(self.base), "--floor", "A", "--publish-mode", "auto")
