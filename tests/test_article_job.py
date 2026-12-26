@@ -1608,6 +1608,44 @@ class ArticleJobTests(unittest.TestCase):
         new = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file() and p != j.dir)
         self.assertTrue(json.loads((new / "research.json").read_text(encoding="utf-8")).get("is_template"))
 
+    def test_article_gives_the_answer_instead_of_pointing_at_the_label(self):
+        def page(paragraphs):
+            return "".join(f"<!-- wp:paragraph -->\n<p>{t}</p>\n<!-- /wp:paragraph -->\n" for t in paragraphs)
+        plain = ["カヌレは凍ったままでも食べられます。中がアイスのように冷たく、噛むと外側だけがほろりと崩れる食感です。",
+                 "いちごは自然解凍で食べる商品です。室温に20分置くと、真ん中に少し氷が残るくらいの食べごろになります。",
+                 "休憩が15分しかないなら、チョコがけのいちごが向いています。袋を開けてすぐ口に入れられる大きさです。",
+                 "家にトースターがあれば、カヌレは2分で表面が固くなります。焼いた直後より、3分ほど置いた方が香りが立ちます。",
+                 "職場に冷凍庫がない日は、食べる直前に買うのが確実です。朝に買った品は、昼には形が崩れてしまいます。",
+                 "二人で分けるなら4個入りのマカロンがちょうどよい量です。味は2種類なので、1種類ずつ食べ比べられます。",
+                 "甘さを控えたい人には、ダークチョコを使った品が合います。いちごの酸味が先に来るので、後味が軽くなります。",
+                 "値段だけで選ぶなら275円の品がいちばん手ごろです。量は50gで、間食としては十分に満足できます。"]
+        dodge = ["すぐ食べたいときは、まず包装の「お召し上がり方」を見て選びます。加熱が必要と書かれていれば、別の品に替えます。",
+                 "マカロンを買うなら、包装にそのまま食べられる記載があるかを確認するのがポイントです。味の数も以前とは変わっています。",
+                 "温める場合は、商品に記載された調理条件に従います。前に見た動画の分数とは違うことがあります。",
+                 "チョコの品も、包装に指定された食べ方を確認してから買います。冷凍のまま食べたい人は注意が必要です。",
+                 "持ち帰るときは、包装にある保存方法を守って運びます。途中で溶けることを前提にしない方が安全です。",
+                 "残った分は、開封後の表示を確かめてから冷凍庫に戻します。数個入りの品では、特に気をつけたい点です。"]
+        errors, stats = aj.prose_check(page(plain + dodge), ["ローソン"])
+        self.assertEqual(stats["label"], 0.21)
+        self.assertTrue(any("答えを、読者の手元の表示に任せています" in e and "back --to research" in e for e in errors), errors)
+        # 答えを書いたうえで、表示を見るよう一言そえるのは止めない
+        self.assertEqual(aj.prose_check(page(plain + dodge[:3]), ["ローソン"])[0], [])
+        j = Job(self)
+        r = json.loads((j.dir / "research.json").read_text(encoding="utf-8")) if (j.dir / "research.json").is_file() else {}
+        self.assertIsInstance(r, dict)
+        j.do_research()
+        r = json.loads((j.dir / "research.json").read_text(encoding="utf-8"))
+        keep = json.dumps(r, ensure_ascii=False)
+        for x in r["situations"]:
+            x["answer"] = "包装の「お召し上がり方」の表示を確かめて、書かれた方法で食べる"
+        (j.dir / "research.json").write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+        code, out = j.submit()
+        self.assertNotEqual(code, 0)
+        self.assertIn("その表示に何と書いてあるか", out)
+        (j.dir / "research.json").write_text(keep, encoding="utf-8")
+        self.assertEqual(j.submit()[0], 0)
+        self.assertIn("答えを、読者の手元の表示に任せない", run(["next", "--job", str(j.dir)])[1])
+
     def test_article_decides_for_the_reader_instead_of_telling_them_to_ask(self):
         def page(paragraphs):
             return "".join(f"<!-- wp:paragraph -->\n<p>{t}</p>\n<!-- /wp:paragraph -->\n" for t in paragraphs)
