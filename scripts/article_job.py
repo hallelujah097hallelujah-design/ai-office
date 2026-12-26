@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-24b"
+BUILD = "2026-12-26a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -80,7 +80,7 @@ PRODUCTION = ["research", "write", "finish", "images", "draft"]
 # 上司が自分で確かめる工程。確かめる対象は、成果物の中から作業票が選ぶ。
 SUPERVISED = ["research", "write", "finish", "images"]
 HOW = {
-    "research": "上のURLを、上司が自分で開く。opened に開けたか（true／false）、seen にそのページで実際に見えた内容（タイトルや該当の一文）、match に担当の記録（claim）と合うか（true／false）を書く。「不足の確認」は、表示された検索ページを上司が自分で開き、found に関係のある結果の件数を書く。担当の一覧より多く見つかったら match を false にする",
+    "research": "上のURLを、上司が自分で開く。opened に開けたか（true／false）、seen にそのページで実際に見えた内容（タイトルや該当の一文）、match に担当の記録（claim）と合うか（true／false）を書く。「不足の確認」は、表示された検索ページを上司が自分で開き、found に関係のある結果の件数を書く。担当の一覧より多く見つかったら match を false にする。検索ページがエラーで開けないときは、opened を false、seen に出たエラーと、ほかの検索で見えた内容を書き、担当の記録と食い違いがなければ match は true にする（開けないことだけを理由に差し戻さない）",
     "write": "article.html を上司が自分で読む。quote に、その事実を使っている本文の一文をそのまま写し、match に事実表の内容（fact）と合うか（true／false）を書く。「PAAへの答え」は、その質問に答えている本文の一文を写し、match にきちんと答えになっているかを書く。「外した質問の確認」は、担当が検索の目的と違うとして外した質問。match に外してよいか（この記事で答えるべき質問なら false）、note に理由を書く。questions は answer（true／false）と、根拠（quote＝本文の一文、または note）を書く",
     "finish": "article_finished.html と image_requests.md を上司が自分で読む。quote に、その見出しの画像の計画（image_requests.md の一文）をそのまま写し、match に見出しの内容が一目で伝わる計画か（true／false）を書く。questions は answer（true／false）と note を書く",
     "images": "上の画像ファイルを、上司が自分で開いて見る。opened に開けたか（true／false）、seen に画像に実際に写っているものと入っている文字、match に見出しの内容と合い、正式名称が入り、文字が崩れていないか（true／false）を書く",
@@ -1005,6 +1005,23 @@ def shortfall_ok(s, zero):
     return len(tried) >= (2 if zero else 1)
 
 
+def video_blocked(item):
+    """動画のページそのものを開けなかった記録（出たエラーと、試した方法2つ以上）。読んだことにはしない。"""
+    tried = {norm(text_of(t)) for t in item.get("tried", []) if text_of(t)} if isinstance(item.get("tried"), list) else set()
+    return item.get("opened") is False and len(text_of(item.get("note"))) >= 8 and len(tried) >= 2
+
+
+def other_voices(r):
+    """YouTube・知恵袋以外の場所で見つけた、出どころと内容のある声。"""
+    return {text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(r.get("other_voices")) if is_url(x.get("url")) and text_of(x.get("source"))
+            and len(text_of(x.get("finding"))) >= 8 and not re.search(r"youtube\.com|youtu\.be|chiebukuro\.yahoo", text_of(x.get("url")))}
+
+
+def voices_replace(r):
+    """動画を開けない分を、ほかの場所の声で補えているか。"""
+    return len(other_voices(r)) >= 3
+
+
 def search_gap(s, names, listed, label):
     """一覧が目標に届かないときの、検索した語の記録。キーワードそのままの検索だけで「なかった」にしない。"""
     queries, found = [], []
@@ -1780,7 +1797,7 @@ def review_misses(rev):
     """差し戻した確認の記録（reviews/<工程>-returned-N.json）で、×が付いた確認の名前。質問は内容の短い名前、抜き取りの照合は種類の名前。"""
     out = []
     for i in rows(rev.get("items")):
-        miss = (i.get("found") is True if i.get("absent") else i.get("captured") is True if i.get("noshot")
+        miss = (i.get("opened") is True if i.get("novideo") else i.get("found") is True if i.get("absent") else i.get("captured") is True if i.get("noshot")
                 else i.get("match") is False or (i.get("opened") is False and "query" not in i))
         if miss:
             out.append("照合：" + text_of(i.get("kind")))
@@ -3086,6 +3103,7 @@ def check_research(job, d, run_id=None):
         listed = urls_of(sec.get("listed"), f"{key}.listed", pattern, f"{label}のURL")
         deep_rows = rows(sec.get("deep"))
         deep, empty = [], []   # empty：開いたが、読める中身（概要欄・字幕・コメント）が1つもなかった動画
+        blocked = []           # blocked：実行環境のエラーで、動画のページそのものを開けなかった（試した方法2つ以上と、出たエラーの記録つき）
         for item in deep_rows:
             u = text_of(item.get("url"))
             m = pattern.match(u)
@@ -3101,7 +3119,9 @@ def check_research(job, d, run_id=None):
                     deep.append(ident)
             elif key == "youtube" and item.get("opened") is True and len(text_of(item.get("note"))) >= 8 and ident not in deep + empty:
                 empty.append(ident)
-        if len(deep) + len(empty) != len(deep_rows):
+            elif key == "youtube" and video_blocked(item) and ident not in deep + empty + blocked:
+                blocked.append(ident)
+        if len(deep) + len(empty) + len(blocked) != len(deep_rows):
             hint = "transcript（文字起こしを読んだ）か comments（読んだコメント数）" if key == "youtube" else "question（質問を読んだ）と answers（読んだ回答数）"
             errors.append(f"{key}.deep は、実際に深く読んだものだけを書いてください（url、{hint}、findings＝分かったこと。なければ空の一覧）")
         counts[key] = (len(listed), len(deep))
@@ -3109,10 +3129,14 @@ def check_research(job, d, run_id=None):
         # 開いたが読める中身がなかった動画も、「開いた」に数える（ないものは読めない。ログインを求められて見られない実行環境もある）
         if len(deep) < floor_deep <= len(deep) + len(empty):
             flags.append(f"{label}：開いた{len(deep) + len(empty)}件のうち、読める中身があったのは{len(deep)}件（{len(empty)}件は、概要欄・字幕・コメントのどれも読めなかった）")
+        elif blocked and len(deep) < floor_deep and len(deep) + len(empty) + len(blocked) >= min(5, len(listed)) and voices_replace(r):
+            flags.append(f"{label}：この実行環境では動画のページを開けなかった（{len(blocked)}件を2つ以上の方法で試した。読めたのは{len(deep)}件）。体験の声は、ほかの場所で補った")
         elif len(deep) < floor_deep:
             errors.append(f"{label}：一覧が{len(listed)}件あるのに、深く読んだものが{len(deep)}件です。目標に届かないときでも、一覧にあるものは少なくとも{floor_deep}件、中身を開いて読んでください"
                           "（読んでも記事に使える内容がなければ、findings を空にして記録します）"
-                          + (f"。概要欄・字幕・コメントのどれも読めない動画（ログインを求められて見られない場合も）は、deep に url・opened を true・note（何が読めなかったか）を書きます。開いた動画が{floor_deep}件あれば、それで進めます" if key == "youtube" else ""))
+                          + (f"。概要欄・字幕・コメントのどれも読めない動画（ログインを求められて見られない場合も）は、deep に url・opened を true・note（何が読めなかったか）を書きます。開いた動画が{floor_deep}件あれば、それで進めます。"
+                             f"動画のページそのものがエラーで開けないときは、deep に url・opened を false・note（出たエラー）・tried（試した方法を2つ以上。例：watch のURL、m.youtube.com、youtu.be、検索結果から開く）を書きます。"
+                             f"一覧のうち{min(5, len(listed))}件（少なければ全部）で試し、other_voices（ほかの場所の体験の声）が3件以上あれば、保留にせず進めます。同じ失敗で3回提出しないでください" if key == "youtube" else ""))
         if len(listed) < MIN["listed"] or len(deep) < MIN["deep"]:
             gap = search_gap(sec.get("shortfall"), names, len(listed), label) if len(listed) < MIN["listed"] else None
             if shortfall_ok(sec.get("shortfall"), not listed) and not gap:
@@ -3220,8 +3244,7 @@ def check_research(job, d, run_id=None):
         return len({text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(sec.get("listed")) if is_url(x.get("url"))})
     thin = [label for key, label in (("youtube", "YouTube"), ("chiebukuro", "Yahoo!知恵袋")) if count_listed(key) < MIN["listed"]]
     if thin or len(originals) < 3:
-        voices = {text_of(x.get("url")).split("#")[0].rstrip("/") for x in rows(r.get("other_voices")) if is_url(x.get("url")) and text_of(x.get("source"))
-                  and len(text_of(x.get("finding"))) >= 8 and not re.search(r"youtube\.com|youtu\.be|chiebukuro\.yahoo", text_of(x.get("url")))}
+        voices = other_voices(r)
         why = r.get("other_voices_shortfall") if isinstance(r.get("other_voices_shortfall"), dict) else {}
         tried = [x for x in rows(why.get("searches")) if text_of(x.get("query")) and isinstance(x.get("found"), int) and not isinstance(x.get("found"), bool)]
         need = "・".join(thin + (["上位記事にない情報"] if len(originals) < 3 else []))
@@ -4015,6 +4038,7 @@ WORKER_HINTS = {
     "公式にないことの確認": "「公式に書かれていません」と書く前に、その公式ページを開いて探す（書かれていたら、その内容を本文に書く）",
     "公式・販売店": "official の facts は、そのページを開いて見えた文面を書く（検索結果の抜粋や記憶で書かない）",
     "競合記事": "competitors_read の points は、その記事の本文を開いて読んだ論点を書く",
+    "動画を開けないことの確認": "動画のページは、watch のURL・m.youtube.com・youtu.be・検索結果から、の順に試し、それでも開けないときだけ「開けない」と記録する",
     "YouTube": "深読みした動画・コメントは、キーワードの商品そのものの話かを、開いて確かめてから findings に書く",
     "Yahoo!知恵袋": "深読みした質問は、キーワードの商品そのものの話かを、開いて確かめてから findings に書く",
     "事実表": "facts の1行ごとに、source_url のページを開き、その文面に書いてあるとおりかを見る",
@@ -4105,7 +4129,8 @@ def review_plan(job, d, stage, basis):
 
         def deep(key):
             sec = r.get(key) if isinstance(r.get(key), dict) else {}
-            return [(text_of(x.get("url")), first(x.get("findings"), "（分かったことの記録なし）")) for x in rows(sec.get("deep")) if is_url(x.get("url"))]
+            return [(text_of(x.get("url")), first(x.get("findings"), "（分かったことの記録なし）")) for x in rows(sec.get("deep"))
+                    if is_url(x.get("url")) and not (key == "youtube" and x.get("opened") is False)]   # 開けなかった動画は、読んだ動画として照合しない
         pools = (
             ("公式・販売店", [(text_of(o.get("url")), first(o.get("facts"))) for o in rows(r.get("official")) if is_url(o.get("url"))], 1),
             ("競合記事", [(text_of(c.get("url")), "扱っている論点：" + first(c.get("points"))) for c in rows(r.get("competitors_read")) if is_url(c.get("url"))], 1),
@@ -4118,6 +4143,13 @@ def review_plan(job, d, stage, basis):
         for kind, pool, n in pools:
             for url, claim in pick(job, stage + kind, basis, pool, n):
                 add(kind, url=url, claim=claim, opened=None, seen="", match=None)
+        # 動画を開けないと申告したときは、上司も1件だけ開いてみる。上司が開けたら差し戻す
+        yt = r.get("youtube") if isinstance(r.get("youtube"), dict) else {}
+        stuck = [x for x in rows(yt.get("deep")) if is_url(x.get("url")) and video_blocked(x)]
+        for x in pick(job, stage + "blocked", basis, stuck, 1):
+            add("動画を開けないことの確認", url=text_of(x["url"]), novideo=True,
+                claim=f"担当の記録：開けなかった（{text_of(x.get('note'))[:60]}）。上司がこの動画を自分で開いてみる。同じく開けなければ、それが確認になる（opened を false、seen に出たエラー）。開けたら opened を true にして差し戻す",
+                opened=None, seen="")
         # 件数が届かないと申告した媒体は、上司が同じ語で検索して確かめる
         names = [norm(text_of(n)) for n in r.get("official_names", []) if text_of(n)] if isinstance(r.get("official_names"), list) else []
         for key, label in (("youtube", "YouTube"), ("chiebukuro", "Yahoo!知恵袋")):
@@ -4300,6 +4332,12 @@ def check_supervisor(job, d, stage, run_id, worker_id, basis):
                 incomplete.append(f"{label}：match（外してよい質問か。検索の目的と違えば true、この記事で答えるべき質問なら false）と、note（そう判断した理由）を書いてください")
             elif i["match"] is False:
                 bad.append(f"{label}：この記事で答えるべき質問が外されている")
+            continue
+        if want.get("novideo"):
+            if not isinstance(i.get("opened"), bool) or len(text_of(i.get("seen"))) < 8:
+                incomplete.append(f"{label}：opened（上司がこの動画を開けたか。true／false）と、seen（開けたら見えた内容、開けなければ出たエラー）を書いてください")
+            elif i["opened"]:
+                bad.append(f"{label}：上司はこの動画を開けた（担当は開いて読み直す）")
             continue
         if want.get("noshot"):
             if not isinstance(i.get("opened"), bool) or not isinstance(i.get("captured"), bool) or len(text_of(i.get("seen"))) < 8:

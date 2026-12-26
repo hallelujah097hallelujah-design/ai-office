@@ -1684,6 +1684,38 @@ class ArticleJobTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(j.job["stage"], "draft")
 
+    def test_the_boss_opens_one_video_when_the_worker_could_not(self):
+        """動画を開けないと申告したとき：上司も1件開いてみる。開けたら差し戻し、開けなければ確認済みとして進める。"""
+        j = Job(self, supervise="on")
+        data = research(youtube=6, chiebukuro=42)
+        data["youtube"]["shortfall"] = {"reason": "動画のページがエラーで、1本も開けなかった", "tried": ["watch のURL", "m.youtube.com"],
+                                        "searches": [{"query": "ケノン", "found": 6}, {"query": "ケノン 口コミ", "found": 2}, {"query": "ケノン レビュー", "found": 1}]}
+        data["youtube"]["deep"] = [{"url": y["url"], "opened": False, "note": "Internal Error で動画ページを開けない", "tried": ["watch のURL", "m.youtube.com"]} for y in data["youtube"]["listed"][:5]]
+        data["other_voices"] = [{"url": f"https://blog.example.com/{n}", "source": "個人ブログ", "finding": f"解約の電話がつながるまで{n + 1}日かかった"} for n in range(5)]
+        j.put("research.json", data)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 2, out)
+        rev = json.loads((j.dir / "reviews" / "research.json").read_text(encoding="utf-8"))
+        self.assertEqual([i["kind"] for i in rev["items"] if i.get("novideo")], ["動画を開けないことの確認"])
+        self.assertNotIn("YouTube", [i["kind"] for i in rev["items"]])   # 開けなかった動画を、読んだ動画として照合させない
+        rev = j.review("research")   # 上司は開けた、と答えた
+        for i in rev["items"]:
+            if "query" in i:
+                i.update(opened=False, seen="検索ページが Internal Error で開けない。ほかの検索で見えた動画は一覧と同じ", match=True)
+        j.put("reviews/research.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("上司はこの動画を開けた（担当は開いて読み直す）", out)
+        for i in rev["items"]:
+            if i.get("novideo"):
+                i.update(opened=False, seen="Internal Error と出て、動画のページを開けない")
+        j.put("reviews/research.json", rev)
+        code, out = j.submit("boss-1", "maker-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["stage"], "write")
+
     def test_the_boss_judges_whether_a_saved_header_really_does_not_suit_the_article(self):
         """保存できたが載せなかったヘッダー：上司は「撮れるか」ではなく、「記事に合わない」という判断を確かめる。"""
         j = Job(self, supervise="on")
@@ -4641,6 +4673,32 @@ class OwnerFeedbackTests(unittest.TestCase):
         code, out = j.submit()
         self.assertEqual(code, 0, out)
         self.assertIn("YouTube：開いた3件のうち、読める中身があったのは0件（3件は、概要欄・字幕・コメントのどれも読めなかった）", out)
+        # 動画のページそのものがエラーで開けない環境：試した方法と、ほかの場所の声がそろえば進める。読んだことにはしない
+        j = Job(self)
+        dead = research(youtube=6, chiebukuro=42)
+        dead["youtube"]["shortfall"] = dict(data["youtube"]["shortfall"], searches=[{"query": "ケノン", "found": 6}, {"query": "ケノン 口コミ", "found": 2}, {"query": "ケノン レビュー", "found": 1}])
+        voices = [{"url": f"https://blog.example.com/{n}", "source": "個人ブログ", "finding": f"解約の電話がつながるまで{n + 1}日かかった"} for n in range(5)]
+        row = lambda y: {"url": y["url"], "opened": False, "note": "Internal Error で動画ページを開けない", "tried": ["watch のURL", "m.youtube.com"]}
+        rows6 = [row(y) for y in dead["youtube"]["listed"]]
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        for deep, other, want in ((rows6[:3], voices, "一覧のうち5件（少なければ全部）で試し"),                       # 3件しか試していない
+                                  ([dict(x, tried=["watch のURL"]) for x in rows6[:5]], voices, "youtube.deep は、実際に深く読んだものだけ"),   # 方法が1つ
+                                  (rows6[:5], voices[:2], "深く読んだものが0件です")):                               # 声で補えていない
+            dead["youtube"]["deep"], dead["other_voices"] = deep, other
+            j.put("research.json", dead)
+            code, out = j.submit()
+            self.assertEqual(code, 1, out)
+            self.assertIn(want, out)
+        j = Job(self)
+        dead["youtube"]["deep"], dead["other_voices"] = rows6[:5], voices
+        j.put("research.json", dead)
+        j.put("research_db.md", DB)
+        j.put("conclusion.md", CONCLUSION)
+        code, out = j.submit()
+        self.assertEqual(code, 0, out)
+        self.assertIn("この実行環境では動画のページを開けなかった（5件を2つ以上の方法で試した。読めたのは0件）", out)
+        self.assertIn("YouTube 一覧6件・深読み0件", out)
         j = Job(self)
         data = research()
         data["competitors_read"] = []
