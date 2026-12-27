@@ -69,7 +69,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-26b"
+BUILD = "2026-12-27a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -170,6 +170,10 @@ DEFER = re.compile(r"(聞い|聞き|問い合わせ|お問い合わせ|相談し
 # 「包装の表示を確かめて」「記載に従って」と、答えを読者の手元の表示に任せる文。
 # 公開済みの93本で数えると、答えの大半を任せた1本だけが24%、次が12%、残りは8%以下だった
 LABEL = re.compile(r"(表示|包装|パッケージ|袋の裏|ラベル|記載|指定|指示|現物|食べ方)[^。]{0,24}(確認し|確認す|確認で|確かめ|を見て|を見る|を見れば|に従|を守|どおり|通り|基準に|優先)")
+# 何を採用し、何を外し、何を混ぜなかったかという、調べた側の都合の文。
+# 公開済みの128本で数えると、多い1本だけが7文、残りは3文以下だった
+BACKSTAGE = re.compile(r"混ぜていません|(比較|表|一覧)から外し(まし|てい)|未確認です|推測で(案内|書|説明|紹介)[^。]{0,8}(ません|ない)|今回照合した|照合しました|(とは|として)扱いません|だけを扱いました"
+                       r"|断定(は|し|でき)[^。]{0,4}ません|根拠を得られ|(実例|記録|根拠)を採用|(記録|根拠)に基づきます。|(過去|旧)[^。]{0,24}区別(し|して)")
 # 調べきれなかったことを、そのまま本文に書いた文
 HEDGE = re.compile(r"(確認|判断|断定)(は)?できません。")
 SOFT = re.compile(r"(と|だと|かと)思います|思われます|だそうです|みたいです|かもしれません|でしょう[。か]|おそらく|たぶん|検討してみるのも")
@@ -238,6 +242,11 @@ def prose_check(html, names, kind=""):
                       "商品・条件ごとの答えを調べて、表にして言い切ってください（公式の商品ページと発売の案内、パッケージの裏が写った写真や動画、買って試した人の声）。"
                       "調べ足すときは back --to research で戻れます。調べても答えが出ない商品は記事から外し、答えられる商品だけで書きます。"
                       f"主な商品の答えがどれも出ないキーワードは、drop --kind evidence で見送ります。表示を見るよう勧めるのは、答えを書いたあとの一言で足ります。例：{show(label)}")
+    back = [x for x in sents if BACKSTAGE.search(x)]
+    stats["backstage"] = len(back)
+    if len(back) > 3:
+        errors.append(f"調べた側の都合が本文に多すぎます（{len(back)}文）：何を採用し、何を比較から外し、何を混ぜなかったかは、読者の知りたいことではありません。"
+                      f"3文以内にし、残りは消すか、読者が使える答え（この商品なら何分、この条件なら対象）に書き替えてください。例：{show(back)}")
     soft = [x for x in sents if SOFT.search(x)]
     stats["soft"] = len(soft)
     if len(soft) > 2:
@@ -1307,7 +1316,7 @@ def article_view(job, d=None):
         state = "skip" if skipped else "pass" if st in passed or (done and not skipped) else "now" if job["stage"] == st else "todo"
         steps.append({"stage": st, "label": SHORT[st], "state": state, "fails": count(st, "fail"),
                       "returns": count(st, "review_return") + count(st, "inspect_return", "back") + count(st, "self_return", "back")})
-    last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
+    last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit", "site")), None)
     if job["state"] == "held":
         status = hold_label(job)
     elif done:
@@ -1599,7 +1608,7 @@ def board_html(data):
                  "review_return": f"{label}：上司が差し戻し", "pass": f"{label}：合格", "inspect_return": f"検品で差し戻し（{LABELS.get(e.get('back'), '')}からやり直し）",
                  "self_return": f"{label}の途中で、前の工程の誤りを見つけて戻した（{LABELS.get(e.get('back'), '')}からやり直し）",
                  "side_take": "スクリーンショット：撮る係が受け取った", "side_pass": "スクリーンショット：そろった", "side_fail": f"スクリーンショット：不合格（{len(e.get('reasons', []))}件）",
-                 "hold": "保留にした", "resume": "再開した", "done": "完了", "permit": "公開の許可証を出した",
+                 "hold": "保留にした", "resume": "再開した", "site": "サイトのURLを補った", "done": "完了", "permit": "公開の許可証を出した",
                  "take": f"{label}：{'上司' if e.get('role') == 'supervisor' else '担当'}が受け取った", "begin": f"{label}：着手（保存ファイルが動いた）"}.get(e.get("kind"), e.get("kind", ""))
         lines = [x for x in [e.get("line"), e.get("supervisor")] + list(e.get("reasons", [])) + [f"注意：{f}" for f in e.get("flags", [])] + [who] if x]
         body = "<ul>" + "".join(f"<li>{esc(str(x))}</li>" for x in lines) + "</ul>" if lines else ""
@@ -2265,6 +2274,20 @@ def floor_site(base, floor, jobs):
     if not URL.match(site):
         site = next((j.get("site_url", "") for j, _ in jobs if j.get("floor_id") == floor and URL.match(j.get("site_url", ""))), "")
     return site.rstrip("/")
+
+
+def fill_site(job, d):
+    """サイトのURLを書かずに作った作業票へ、同じサイトの登録（ノルマ表・ほかの作業票）からURLを補う。
+    URLがないまま進むと、検品まで合格したあとの公開の許可証で初めて止まる。"""
+    if URL.match(text_of(job.get("site_url"))):
+        return False
+    site = floor_site(Path(d).parent, job["floor_id"], all_jobs(Path(d).parent))
+    if not URL.match(site):
+        return False
+    job["site_url"] = site
+    log(job, "site", line=f"サイトのURLを補った：{site}")
+    write_json(Path(d) / "job.json", job)
+    return True
 
 
 def local_publishes(jobs, floor):
@@ -5153,6 +5176,8 @@ def cmd_start(a):
     if not keyword_key(a.keyword) or not a.floor.strip():
         sys.exit("空白だけのキーワードやフロア名では開始できません")
     key = hashlib.sha1((a.floor + "\n" + a.keyword.strip()).encode()).hexdigest()[:8]
+    if not a.site:      # URLを書き忘れても、登録済みのサイトなら補う
+        a.site = floor_site(base, a.floor, all_jobs(base))
     redo_of = ""
     wip = outside = 0
     floor_routes = load_connections(base).get(a.floor, [])
@@ -5262,9 +5287,11 @@ def cmd_next(a):
     run = text_of(getattr(a, "run_id", None))
     live = job["stage"] != "done" and job["state"] != "held"
     note = ""
+    if live:
+        fill_site(job, d)
     if live and run:
         events = job.get("events") or []
-        last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit")), None)
+        last = next((e for e in reversed(events) if e.get("stage") == job["stage"] and e.get("kind") not in ("take", "begin", "permit", "site")), None)
         role = "supervisor" if last and last.get("kind") == "review_wait" else ""
         blocked = operation_blocked(d.parent, job["floor_id"], job.get("site_url"), "review" if role else job["stage"])
         routes = load_connections(d.parent).get(job["floor_id"], [])
@@ -5894,6 +5921,7 @@ def cmd_permit(a):
     if taken and taken["run_id"] != getattr(a, "run_id", "").strip():
         print("現在の公開担当の --run-id が必要です。許可証は出せません。")
         return 1
+    fill_site(job, d)
     token, why, post_id = permit_token(job, d)
     if not token:
         print(f"公開の許可証を出せません：{why}")
@@ -5954,6 +5982,7 @@ def cmd_resume(a):
     job.update(state="working", updated_at=now())
     for key in ("hold_kind", "hold_reason", "held_at"):
         job.pop(key, None)
+    fill_site(job, d)
     # 票ごとの禁止や下書き限定を全体設定の変更で解除しない。
     site = load_plan(d.parent)["sites"].get(job["floor_id"])
     changed = [(k, job.get(k), strict) for k, strict in (("assets", "no_official"), ("publish_mode", "draft_only"))

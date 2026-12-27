@@ -1608,6 +1608,21 @@ class ArticleJobTests(unittest.TestCase):
         new = next(p for p in Path(j.tmp.name).iterdir() if p.is_dir() and (p / "job.json").is_file() and p != j.dir)
         self.assertTrue(json.loads((new / "research.json").read_text(encoding="utf-8")).get("is_template"))
 
+    def test_backstage_notes_about_the_research_stay_out_of_the_article(self):
+        plain = ["カヌレは凍ったままでも食べられます。中がアイスのように冷たく、噛むと外側だけがほろりと崩れる食感です。",
+                 "いちごは自然解凍で食べる商品です。室温に20分置くと、真ん中に少し氷が残るくらいの食べごろになります。",
+                 "休憩が15分しかないなら、チョコがけのいちごが向いています。袋を開けてすぐ口に入れられる大きさです。",
+                 "家にトースターがあれば、カヌレは2分で表面が固くなります。焼いた直後より、3分ほど置いた方が香りが立ちます。"]
+        notes = ["具体的な答えを確かめられないものは、比較から外しました。残した3品なら、どれも買ったその日に食べられます。",
+                 "昔の4種マカロンの説明とは混ぜていません。いま売っている2種は、どちらも冷蔵庫で10分置くと食べごろです。",
+                 "最新の包装裏は未確認です。買った人の記録では、500Wのトースターで6分という手順が最も多く見つかりました。",
+                 "別の加熱法を推測で案内しません。電子レンジしかないときは、凍ったまま食べる方が食感を保てます。"]
+        page = lambda ps: "".join(f"<!-- wp:paragraph -->\n<p>{t}</p>\n<!-- /wp:paragraph -->\n" for t in ps)
+        errors, stats = aj.prose_check(page(plain * 2 + notes), ["ローソン"])
+        self.assertEqual(stats["backstage"], 4)
+        self.assertTrue(any("調べた側の都合" in e for e in errors), errors)
+        self.assertFalse(any("調べた側の都合" in e for e in aj.prose_check(page(plain * 2 + notes[:3]), ["ローソン"])[0]))
+
     def test_article_gives_the_answer_instead_of_pointing_at_the_label(self):
         def page(paragraphs):
             return "".join(f"<!-- wp:paragraph -->\n<p>{t}</p>\n<!-- /wp:paragraph -->\n" for t in paragraphs)
@@ -2086,6 +2101,41 @@ class PublishGateTests(unittest.TestCase):
                                  env=dict(os.environ, GATE_HOME=home))
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         return json.loads(out.stdout)
+
+    def test_a_ticket_started_without_the_site_url_gets_it_from_the_same_floor(self):
+        j = Job(self)
+        base = str(j.dir.parent)
+        # URLを書き忘れて始めても、同じサイトの登録から補う。知らないサイトは空のまま（勝手に決めない）
+        self.assertEqual(run(["start", "--jobs-dir", base, "--floor", "floor-1", "--keyword", "ケノン 解約", "--supervise", "off"])[0], 0)
+        self.assertEqual(run(["start", "--jobs-dir", base, "--floor", "floor-9", "--keyword", "別サイト 解約", "--supervise", "off"])[0], 0)
+        urls = {json.loads(p.read_text(encoding="utf-8"))["keyword"]: json.loads(p.read_text(encoding="utf-8"))["site_url"] for p in Path(base).glob("*/job.json")}
+        self.assertEqual(urls["ケノン 解約"], "https://example.com")
+        self.assertEqual(urls["別サイト 解約"], "")
+        # 前の版で、URLのないまま検品まで進んだ票は、許可証を出すときに補う
+        j.through("inspect")
+        j.do_inspect()
+        self.assertEqual(j.submit("checker-1")[0], 0)
+        job = dict(j.job, site_url="")
+        j.put("job.json", job)
+        code, out = run(["permit", "--job", str(j.dir)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(j.job["site_url"], "https://example.com")
+        # 保留にした票も、再開すると補われ、工程は戻らない
+        j.put("job.json", dict(j.job, site_url="", state="held", hold_kind="retry", hold_reason="許可証のURLがない"))
+        code, out = run(["resume", "--job", str(j.dir)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((j.job["site_url"], j.job["stage"]), ("https://example.com", "publish"))
+        self.assertEqual(run(["permit", "--job", str(j.dir)])[0], 0)
+
+    def test_filling_the_site_url_does_not_hide_a_waiting_review(self):
+        j = Job(self, supervise="on")
+        run(["start", "--jobs-dir", str(j.dir.parent), "--floor", "floor-1", "--keyword", "ケノン 解約", "--supervise", "off"])
+        j.do_research()
+        self.assertEqual(j.submit()[0], 2)      # 上司の確認待ち
+        before = run(["next", "--job", str(j.dir)])[1]
+        j.put("job.json", dict(j.job, site_url=""))
+        self.assertEqual(run(["next", "--job", str(j.dir)])[1], before)
+        self.assertEqual(j.job["site_url"], "https://example.com")
 
     def test_permit_is_issued_only_after_inspection_and_only_for_the_inspected_version(self):
         j = Job(self, supervise="on")
