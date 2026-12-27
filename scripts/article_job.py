@@ -27,6 +27,7 @@
   reconcile 作業票とサイトを突き合わせる。保存先が古い状態へ戻っていないか、公開済みなのに途中の作業票がないかを調べる
   adopt    公開済みなのに途中のままの作業票を、公開ページを確かめたうえで「公開済み」として記録する（新しい投稿を作らない）
   backup   保存先の写し（1つのZIP）を作る。作った写しは、消えない場所へ置く。置いた場所は --stored で記録する
+  trim     公開済みの記事の作業用の画像を数える。本人の許可（--owner-decision）が記録されると、backup のたびに自動で片づける
   restore  保存先が消えた・古い状態へ戻ったときに、写しから戻す（いまのほうが新しいときは戻さない）
 
 作業票が動くたびに、できごと（開始・不合格・上司の確認待ち・差し戻し・合格・保留）を job.json に記録し、
@@ -44,6 +45,7 @@
 import argparse
 import unicodedata
 import contextlib
+import errno
 import base64
 import hashlib
 import io
@@ -69,7 +71,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-27a"
+BUILD = "2026-12-27b"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -2636,6 +2638,104 @@ def tidy_backups(out, keep):
     return len(gone), freed
 
 
+def free_stored_copies(base, bk):
+    """空きが少ないとき、保管先に置いたと記録のある写しの本体を、次の backup を待たずに作業ディスクから消す（目録は残す）。戻り値は空いた大きさ。"""
+    free = disk_free(base)
+    if free is None or free >= DISK_LOW:
+        return 0
+    freed = 0
+    for row in (bk, bk.get("full"), bk.get("last_stored")):
+        if not isinstance(row, dict) or not text_of(row.get("stored")) or not backup_stem(row.get("file")):
+            continue
+        folder = Path(row["file"]).parent
+        for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+            m = BACKUP_NAME.match(path.name)
+            if not m or m.group(1) != backup_stem(row["file"]) or path.name.endswith(".manifest.json") or not path.is_file() or path.is_symlink():
+                continue
+            try:
+                size = path.stat().st_size
+                path.unlink()
+            except OSError:
+                continue
+            freed += size
+    return freed
+
+
+TRIM_DAYS = 2        # 公開した直後の手直し・作り直しで使うため、公開から2日は残す
+
+
+def done_images(base, days=TRIM_DAYS):
+    """公開まで終わった記事の、作業用の画像。同じ画像がWordPressにあり、写し（backup）にも入れていないもの。作り直しの途中で見比べる記事は除く。"""
+    jobs = all_jobs(base)
+    limit = datetime.now(timezone.utc) - timedelta(days=days)
+    in_use = {Path(text_of(j.get("redo_of"))).name for j, _ in jobs if j.get("redo_of") and not is_done(j)}
+    out = []
+    for job, d in jobs:
+        try:
+            ended = datetime.fromisoformat(text_of(job.get("updated_at")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if is_done(job) and ended <= limit and d.name not in in_use:
+            out += [p for p in d.rglob("*") if p.suffix.lower() in IMAGE_EXT and p.is_file() and not p.is_symlink()]
+    return out
+
+
+def trim_done_images(base, days):
+    count = freed = 0
+    for path in done_images(base, days):
+        try:
+            size = path.stat().st_size
+            path.unlink()
+        except OSError:
+            continue
+        count, freed = count + 1, freed + size
+    return count, freed
+
+
+def cmd_trim(a):
+    """公開済みの記事の作業用の画像を片づける。本人の許可が記録されるまでは、数えるだけで消さない。"""
+    base = Path(a.jobs_dir).expanduser().resolve()
+    record = base / "trim.json"
+    rule = json_file(record, {})
+    if a.stop:
+        write_json(record, dict(rule, auto=False, stopped_at=now()))
+        print("自動の片づけを止めました。")
+        return 0
+    decision = a.owner_decision.strip()
+    if decision and len(decision) < 8:
+        sys.exit("--owner-decision には、本人の返事をそのまま書いてください")
+    if a.days < 1:
+        sys.exit("--days は1以上にしてください（公開した直後の手直しで使います）")
+    if decision:
+        rule = {"auto": True, "days": a.days, "owner_decision": decision[:300], "at": now()}
+        write_json(record, rule)
+    if not rule.get("auto"):
+        files = done_images(base, a.days)
+        size = sum(p.stat().st_size for p in files) // (1024 * 1024)
+        print(f"公開から{a.days}日を過ぎた記事の、作業用の画像：{len(files)}枚・{size}MiB（まだ消していません）。")
+        print("同じ画像はWordPressに登録済みで、写し（backup）にも入れていません。本文・調査の記録・作業票は対象外です。")
+        print(f"本人に1回だけ聞きます：「公開済みの記事の作業用の画像を、公開から{a.days}日で自動で片づけてよいですか？（元に戻せません。サイトの画像はそのままです）」")
+        print(f"許可が出たら：{Path(sys.argv[0])} trim --jobs-dir {base} --owner-decision \"<本人の返事>\"　次からは backup のたびに自動で片づけます。")
+        return 0
+    count, freed = trim_done_images(base, rule.get("days") or TRIM_DAYS)
+    print(f"公開済みの記事の作業用の画像{count}枚（{freed // (1024 * 1024)}MiB）を片づけました。次からは backup のたびに自動で片づけます（止めるとき：trim --stop）。")
+    return 0
+
+
+@contextlib.contextmanager
+def room_for_copy(out, stem):
+    """空きが足りずに写しを作れなかったとき、書きかけを消し、記事の作業を止めない案内で終える。"""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        for path in Path(out).glob(stem + ".*"):
+            path.unlink(missing_ok=True)
+        sys.exit("作業ディスクの空きが足りず、写しを作れませんでした（書きかけは消しました。前の写しは保管先に残っています）。"
+                 "記事の作業は止めず、進行中の記事の公開を先に終える。空きは trim と、大きいフォルダの調べで作る。")
+
+
 def backup_stem(value):
     """写しの記録（ZIPか目録のパス）から、世代の名前。"""
     m = BACKUP_NAME.match(Path(str(value or "")).name)
@@ -2681,6 +2781,9 @@ def cmd_backup(a):
             bk["full"]["stored"] = bk["stored"]
         write_json(record, bk)
         print(f"写しを置いた場所を記録しました：{bk['stored']}（{Path(bk['file']).name}）")
+        freed = 0 if getattr(a, "keep_old", False) else free_stored_copies(base, bk)
+        if freed:
+            print(f"空きが少ないので、保管先に置いた写しの本体（{freed // (1024 * 1024)}MiB）を、作業ディスクから片づけました。目録は残しています。戻すときは、保管先から取り直します。")
         print("作業ディスクの古い写しは、次に backup を実行したときに片づけます（残すのは、新しい写しと、保管先に置いた最後の写し）。")
         return 0
     jobs = all_jobs(base)
@@ -2688,6 +2791,13 @@ def cmd_backup(a):
     if out == base or base in out.parents:
         sys.exit("写しの出力先は、作業票の保存先の外にしてください")
     out.mkdir(parents=True, exist_ok=True)
+    if not getattr(a, "keep_old", False):
+        freed = free_stored_copies(base, bk)
+        rule = json_file(base / "trim.json", {})
+        if rule.get("auto"):
+            freed += trim_done_images(base, rule.get("days") or TRIM_DAYS)[1]
+        if freed:
+            print(f"作業ディスクを{freed // (1024 * 1024)}MiB空けました（保管先に置いた写しの本体・本人が許可した公開済みの記事の画像）。")
     done = {d.name for job, d in jobs if is_done(job)}
     full = bk.get("full") if isinstance(bk.get("full"), dict) else ({"file": bk["file"], "made_at": bk.get("made_at"), "latest_event": bk.get("latest_event"),
                                                                      "job_hashes": bk["job_hashes"], "stored": text_of(bk.get("stored")),
@@ -2712,33 +2822,34 @@ def cmd_backup(a):
     if changed:
         info.update(kind="changed", base={"file": Path(full["file"]).name, "made_at": full.get("made_at"), "latest_event": full.get("latest_event")})
     mtimes = {}
-    with tempfile.TemporaryDirectory(dir=out) as temp:
-        incoming = Path(temp) / target.name
-        with zipfile.ZipFile(incoming, "w", zipfile.ZIP_DEFLATED) as z:
-            for path in sorted(base.rglob("*")):
-                rel = path.relative_to(base)
-                if (not path.is_file() or path.is_symlink() or "__pycache__" in rel.parts
-                        or rel.name in ("backup.json", "aio-backup.json") or rel.suffix in (".tmp", ".lock")):
-                    continue
-                if rel.parts[0] in done and path.suffix.lower() in IMAGE_EXT:
-                    skipped += 1
-                    continue
-                if only is not None and len(rel.parts) > 1 and rel.parts[0] in hashes and rel.parts[0] not in only:
-                    continue                  # 完全な写しのあと動いていない作業票は、入れない
-                before = path.stat()
-                z.write(path, rel.as_posix())
-                after = path.stat()
-                if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
-                    sys.exit("バックアップ中にファイルが動きました。直前の写しを残します。保存が終わってから再試行してください")
-                mtimes[rel.as_posix()] = before.st_mtime_ns
-                count += 1
-            z.writestr("aio-backup.json", json.dumps(dict(info, mtimes_ns=mtimes), ensure_ascii=False))
-        with zipfile.ZipFile(incoming) as z:
-            if z.testzip():
-                sys.exit("バックアップの検証に失敗しました。直前の写しを残します")
-        os.replace(incoming, target)
-    size = target.stat().st_size
-    manifest, names = split_backup(target, info)
+    with room_for_copy(out, target.stem):
+        with tempfile.TemporaryDirectory(dir=out) as temp:
+            incoming = Path(temp) / target.name
+            with zipfile.ZipFile(incoming, "w", zipfile.ZIP_DEFLATED) as z:
+                for path in sorted(base.rglob("*")):
+                    rel = path.relative_to(base)
+                    if (not path.is_file() or path.is_symlink() or "__pycache__" in rel.parts
+                            or rel.name in ("backup.json", "aio-backup.json") or rel.suffix in (".tmp", ".lock")):
+                        continue
+                    if rel.parts[0] in done and path.suffix.lower() in IMAGE_EXT:
+                        skipped += 1
+                        continue
+                    if only is not None and len(rel.parts) > 1 and rel.parts[0] in hashes and rel.parts[0] not in only:
+                        continue                  # 完全な写しのあと動いていない作業票は、入れない
+                    before = path.stat()
+                    z.write(path, rel.as_posix())
+                    after = path.stat()
+                    if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+                        sys.exit("バックアップ中にファイルが動きました。直前の写しを残します。保存が終わってから再試行してください")
+                    mtimes[rel.as_posix()] = before.st_mtime_ns
+                    count += 1
+                z.writestr("aio-backup.json", json.dumps(dict(info, mtimes_ns=mtimes), ensure_ascii=False))
+            with zipfile.ZipFile(incoming) as z:
+                if z.testzip():
+                    sys.exit("バックアップの検証に失敗しました。直前の写しを残します")
+            os.replace(incoming, target)
+        size = target.stat().st_size
+        manifest, names = split_backup(target, info)
     if not changed:
         full = {"file": str(target), "made_at": info["made_at"], "latest_event": info["latest_event"], "job_hashes": hashes, "job_marks": marks, "stored": ""}
     last = ({"file": bk["file"], "stored": bk["stored"]} if text_of(bk.get("stored")) and text_of(bk.get("file"))
@@ -2910,6 +3021,13 @@ def disk_free(base):
         return None
 
 
+def trim_hint(base):
+    if json_file(Path(base) / "trim.json", {}).get("auto"):
+        return ""
+    size = sum(p.stat().st_size for p in done_images(base)) // (1024 * 1024)
+    return f"公開から{TRIM_DAYS}日を過ぎた記事の、作業用の画像が{size}MiBある（trim で数え、本人に1回だけ許可を聞く）。" if size else ""
+
+
 def disk_note(base):
     """空きが少ないときの知らせ。空きがなくなってから気づくと、作業票も提出も書けず、全部の記事が止まる。"""
     free = disk_free(base)
@@ -2919,9 +3037,10 @@ def disk_note(base):
         return (f"［容量］作業票の保存先の空きが、あと{free}MiBです。このままでは、成果物・作業票・提出の記録を保存できません。"
                 "新しい記事は始めず、進行中の記事の提出を先に終える。"
                 "すぐに、大きいフォルダの上位（名前・大きさ・中身の種類）と、消すと空く量を調べ、本人へのお願いを1回だけ出す（どれを消すと何MiB空くか・消さずに残すものを添える）。"
-                "取り直せる一時ファイル（依存パッケージ・キャッシュ）でも、本人の返事なしには消さない。")
+                "取り直せる一時ファイル（依存パッケージ・キャッシュ）でも、本人の返事なしには消さない。" + trim_hint(base))
     return (f"［容量］作業票の保存先の空きが、{free}MiBに減っています（{DISK_LOW}MiBを切ると知らせます）。作業は続ける。"
-            "空きがなくなる前に、大きいフォルダの上位（名前・大きさ・中身の種類）を調べ、1日のまとめで本人へ知らせる（消してよい候補と、空く量を添える）。")
+            "空きがなくなる前に、大きいフォルダの上位（名前・大きさ・中身の種類）を調べ、1日のまとめで本人へ知らせる（消してよい候補と、空く量を添える）。"
+            + trim_hint(base))
 
 
 def doctor_checks(base, floor):
@@ -6736,6 +6855,12 @@ def main(argv=None):
     s.add_argument("--changed", action="store_true", help="最後の完全な写しのあと動いた作業票だけを入れる（提出の前に保存しただけの作業票も入る。小さい。戻すときは、完全な写しと組み合わせる）")
     s.add_argument("--keep-old", action="store_true", help="作業ディスクの古い写しを片づけない")
     s.set_defaults(fn=cmd_backup)
+    s = sub.add_parser("trim")
+    s.add_argument("--jobs-dir", required=True)
+    s.add_argument("--days", type=int, default=TRIM_DAYS, help="公開から何日たった記事を対象にするか（1以上）")
+    s.add_argument("--owner-decision", default="", help="自動の片づけを許可した、本人の返事")
+    s.add_argument("--stop", action="store_true", help="自動の片づけを止める")
+    s.set_defaults(fn=cmd_trim)
     s = sub.add_parser("restore")
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--from", dest="source", required=True, help="backup で作った写しのZIP、または目録（manifest.json。分けたファイルを同じフォルダーに置く）")

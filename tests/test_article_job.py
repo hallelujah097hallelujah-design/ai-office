@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 import zlib
@@ -3766,6 +3767,81 @@ class BackupTests(unittest.TestCase):
         fifth, msg = make("--keep-old")
         self.assertTrue(fourth.exists() and fifth.exists())
         self.assertEqual((out / "my-notes.zip").read_bytes(), b"not ours")   # backup が作ったファイル以外には触れない
+
+    def test_a_nearly_full_disk_drops_only_copies_that_are_already_in_the_vault(self):
+        j = Job(self)
+        base = Path(j.tmp.name)
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+        free, real = [100000], aj.disk_free
+        aj.disk_free = lambda b: free[0]
+        self.addCleanup(lambda: setattr(aj, "disk_free", real))
+        self.assertEqual(run(["backup", "--jobs-dir", str(base), "--out", str(out)])[0], 0)
+        first = next(out.glob("aio-jobs-*.zip"))
+        free[0] = 61
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed"])
+        self.assertEqual(code, 0, msg)
+        self.assertTrue(first.exists())                           # まだ保管先に置いていない写しは、空きが少なくても消さない
+        changed = next(out.glob("aio-jobs-changed-*.zip"))
+        code, msg = run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / 保管庫 / " + changed.name])
+        self.assertIn("保管先に置いた写しの本体", msg)
+        self.assertFalse(changed.exists())
+        self.assertTrue(changed.with_name(changed.stem + ".manifest.json").exists())
+        self.assertTrue(first.exists())
+        code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed"])   # 本体がなくても、差分は作れる
+        self.assertEqual(code, 0, msg)
+        # 空きが足りずに書けなかったときは、書きかけを残さず、記事の作業を止めない案内で終わる
+        before = sorted(p.name for p in out.iterdir())
+        real_zip = aj.zipfile.ZipFile
+
+        def full(*args, **kw):
+            raise OSError(aj.errno.ENOSPC, "No space left on device")
+        time.sleep(1.1)
+        aj.zipfile.ZipFile = full
+        try:
+            with self.assertRaises(SystemExit) as stop:
+                run(["backup", "--jobs-dir", str(base), "--out", str(out), "--changed"])
+        finally:
+            aj.zipfile.ZipFile = real_zip
+        self.assertIn("記事の作業は止めず", str(stop.exception))
+        self.assertEqual(sorted(p.name for p in out.iterdir()), before)
+
+    def test_images_of_published_articles_are_cleared_only_after_the_owner_agreed(self):
+        j = Job(self)
+        base = Path(j.tmp.name)
+        out = base.parent / (base.name + "-copies")
+        self.addCleanup(shutil.rmtree, out, True)
+
+        def finish(days_ago):
+            at = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat(timespec="seconds")
+            j.put("job.json", dict(j.job, stage="done", state="done", updated_at=at))
+        j.put("images/hero.png", png(1200, 630, 7))
+        j.put("article.html", "<p>本文</p>")
+        image = j.dir / "images" / "hero.png"
+        self.assertIn("0枚", run(["trim", "--jobs-dir", str(base)])[1])     # 制作中の記事は対象外
+        finish(3)
+        code, msg = run(["trim", "--jobs-dir", str(base)])
+        self.assertIn("1枚", msg)
+        self.assertIn("まだ消していません", msg)
+        self.assertIn("本人に1回だけ聞きます", msg)
+        run(["backup", "--jobs-dir", str(base), "--out", str(out)])
+        self.assertTrue(image.exists())                              # 許可の記録がないあいだは、backup でも消さない
+        with self.assertRaises(SystemExit):
+            run(["trim", "--jobs-dir", str(base), "--owner-decision", "はい"])
+        self.assertTrue(image.exists())
+        finish(1)
+        self.assertEqual(run(["trim", "--jobs-dir", str(base), "--owner-decision", "公開から2日で片づけてよい"])[0], 0)
+        self.assertTrue(image.exists())                              # 公開した直後の記事は、手直しに使うので残す
+        finish(3)
+        time.sleep(1.1)
+        self.assertEqual(run(["backup", "--jobs-dir", str(base), "--out", str(out)])[0], 0)
+        self.assertFalse(image.exists())
+        self.assertTrue((j.dir / "article.html").exists())
+        j.put("images/hero.png", png(1200, 630, 7))
+        run(["trim", "--jobs-dir", str(base), "--stop"])
+        time.sleep(1.1)
+        run(["backup", "--jobs-dir", str(base), "--out", str(out)])
+        self.assertTrue(image.exists())
 
     def test_a_workspace_that_went_back_in_time_hands_out_nothing(self):
         # 再接続のあと、作業領域が何日も前の状態に戻っていた。そのまま進めると、公開済みの記事をもう一度投稿する
