@@ -71,7 +71,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / "sources" / "article-skills"
-BUILD = "2026-12-27b"
+BUILD = "2026-12-28a"
 SHORT = {"research": "リサーチ", "write": "執筆", "finish": "装飾", "images": "画像", "draft": "下書き", "inspect": "検品", "publish": "公開"}
 JST = timezone(timedelta(hours=9))
 STAGES = ["research", "write", "finish", "images", "draft", "inspect", "publish"]
@@ -2638,6 +2638,69 @@ def tidy_backups(out, keep):
     return len(gone), freed
 
 
+def tidy_recorded(bk, keep, here):
+    """毎回ちがうフォルダに書き出した写しも片づける。対象は、このプログラムが書き出して記録した世代だけ。空になったフォルダも消す。戻り値は、残っている世代の記録・片づけた数・空いた大きさ。"""
+    left, gone, freed = [], 0, 0
+    for row in rows(bk.get("copies")):
+        folder, stem = Path(text_of(row.get("dir"))), text_of(row.get("stem"))
+        if not stem or not folder.is_dir():
+            continue
+        if stem not in keep and folder != here:
+            for path in sorted(folder.iterdir()):
+                m = BACKUP_NAME.match(path.name)
+                if m and m.group(1) == stem and path.is_file() and not path.is_symlink():
+                    try:
+                        size = path.stat().st_size
+                        path.unlink()
+                    except OSError:
+                        continue
+                    freed += size
+            gone += 1
+            if row.get("made") and not any(folder.iterdir()):
+                with contextlib.suppress(OSError):
+                    folder.rmdir()
+        if folder.is_dir() and any((m := BACKUP_NAME.match(x.name)) and m.group(1) == stem for x in folder.iterdir()):
+            left.append(row)
+    return left, gone, freed
+
+
+def drop_checked(bk, given):
+    """保管先から取り直した照合用の写しを、目録の検証値と比べる。全部そろって一致したら、照合用のファイルだけを消す。合わなければ止める。"""
+    manifest = json_file(text_of(bk.get("manifest")), {})
+    want = {text_of(x.get("name")): x for x in rows(manifest.get("parts"))}
+    whole = text_of(manifest.get("file"))
+    if not want:
+        sys.exit("最後の写しの目録が見つかりません。--checked なしで記録してください")
+    home = Path(bk["file"]).parent.resolve()
+    files = []
+    for x in given:
+        p = Path(x).expanduser().resolve()
+        files += [f for f in sorted(p.iterdir()) if f.is_file()] if p.is_dir() else [p]
+    seen, drop = set(), []
+    for f in files:
+        if f.parent == home:
+            sys.exit("--checked には、保管先から取り直したファイルを渡してください（渡されたのは、作業ディスクの写しそのものです）")
+        if f.name.endswith(".manifest.json") and f.name == Path(bk["manifest"]).name:
+            drop.append(f)
+            continue
+        if f.name not in want and f.name != whole:
+            continue                              # 写し以外のファイルには触れない
+        if not f.is_file():
+            sys.exit(f"照合用のファイルがありません：{f}")
+        digest, size = sha_file(f), f.stat().st_size
+        row = want.get(f.name) or {}
+        if (digest, size) not in ((text_of(row.get("sha256")), row.get("size")), (text_of(manifest.get("sha256")), manifest.get("size"))):
+            sys.exit(f"保管先から取り直した写しが、目録と合いません：{f.name}。記録していません。もう一度置き直してください")
+        seen |= set(want) if digest == manifest.get("sha256") else {f.name}
+        drop.append(f)
+    if seen != set(want):
+        sys.exit(f"照合用のファイルが足りません（{len(seen)}/{len(want)}個）。記録していません。全部を取り直してから渡してください")
+    freed = sum(f.stat().st_size for f in drop)
+    for f in drop:
+        f.unlink(missing_ok=True)
+    return freed
+
+
 def free_stored_copies(base, bk):
     """空きが少ないとき、保管先に置いたと記録のある写しの本体を、次の backup を待たずに作業ディスクから消す（目録は残す）。戻り値は空いた大きさ。"""
     free = disk_free(base)
@@ -2776,6 +2839,9 @@ def cmd_backup(a):
     if text_of(a.stored).strip():
         if not text_of(bk.get("file")):
             sys.exit("まだ写しがありません。先に backup --jobs-dir <保存先> で写しを作ってください")
+        if a.checked:
+            print(f"保管先から取り直した写しは、目録と一致しました。照合用のファイル（{drop_checked(bk, a.checked) // (1024 * 1024)}MiB）は片づけました。")
+            bk["checked_at"] = now()
         bk.update(stored=text_of(a.stored).strip()[:300], stored_at=now())
         if isinstance(bk.get("full"), dict) and backup_stem(bk["full"].get("file")) == backup_stem(bk["file"]):
             bk["full"]["stored"] = bk["stored"]
@@ -2790,6 +2856,7 @@ def cmd_backup(a):
     out = Path(a.out).expanduser().resolve() if a.out else base.parent / "aio-backup"
     if out == base or base in out.parents:
         sys.exit("写しの出力先は、作業票の保存先の外にしてください")
+    made = not out.exists()
     out.mkdir(parents=True, exist_ok=True)
     if not getattr(a, "keep_old", False):
         freed = free_stored_copies(base, bk)
@@ -2854,7 +2921,9 @@ def cmd_backup(a):
         full = {"file": str(target), "made_at": info["made_at"], "latest_event": info["latest_event"], "job_hashes": hashes, "job_marks": marks, "stored": ""}
     last = ({"file": bk["file"], "stored": bk["stored"]} if text_of(bk.get("stored")) and text_of(bk.get("file"))
             else bk.get("last_stored") if isinstance(bk.get("last_stored"), dict) else None)     # 保管先に置いた、最後の写し
-    write_json(record, dict(info, file=str(target), manifest=str(manifest), parts=names, full=full, **({"last_stored": last} if last else {})))
+    copies = [x for x in rows(bk.get("copies")) if x.get("stem") != backup_stem(target)] + [{"stem": backup_stem(target), "dir": str(out), "made": made, "at": info["made_at"]}]
+    bk = dict(info, file=str(target), manifest=str(manifest), parts=names, full=full, copies=copies, **({"last_stored": last} if last else {}))
+    write_json(record, bk)
     what = f"変わった分だけの写し（作業票{len(only)}件。元の完全な写し：{Path(full['file']).name}）" if changed else "写し"
     print(f"{what}を作りました：{target}（{size // 1024}KB・作業票{len(jobs)}件・ファイル{count}個" + (f"・公開済みの記事の画像{skipped}枚は除外" if skipped else "") + "）")
     if len(names) > 1:
@@ -2862,6 +2931,7 @@ def cmd_backup(a):
     print(f"目録（全体と各ファイルの大きさ・検証値）：{manifest}")
     print("この写し" + (f"（分けた{len(names)}個）" if len(names) > 1 else "") + "と目録を、再接続や再起動のあとも消えない場所（接続しているクラウドストレージの保管庫）へ置きます。")
     print(f"置いたら、場所を記録します：{Path(sys.argv[0])} backup --jobs-dir {base} --stored \"<置いた場所とファイル名>\"")
+    print("保管先から取り直して確かめたときは、同じコマンドに --checked <取り直したファイルかフォルダ> を足す（目録と照合し、合えば照合用のファイルを片づける）。写しの置き場所（--out）は、毎回同じフォルダにする。")
     print("保管先への保存に承認が要る・失敗したときは、写しを作業ディスクに置いたまま、記事の作業を先へ進めます（保存待ちで止めない）。次に保存できるときに置きます。")
     if changed:
         print(f"戻すとき：{Path(sys.argv[0])} restore --jobs-dir <保存先> --from <完全な写しのZIPか目録> --then <この写しのZIPか目録>")
@@ -2871,6 +2941,9 @@ def cmd_backup(a):
     if not getattr(a, "keep_old", False):
         keep = {backup_stem(target), backup_stem((last or {}).get("file")), "" if text_of(full.get("stored")) else backup_stem(full.get("file"))}
         gone, freed = tidy_backups(out, keep - {""})
+        bk["copies"], more, size = tidy_recorded(bk, keep, out)
+        write_json(record, bk)
+        gone, freed = gone + more, freed + size
         if gone:
             print(f"作業ディスクの古い写し{gone}世代（{freed // (1024 * 1024)}MiB）を片づけました。残したのは、いま作った写し・保管先に置いた最後の写し・まだ保管先に置いていない完全な写しです（残したいときは --keep-old）。")
     return 0
@@ -6852,6 +6925,7 @@ def main(argv=None):
     s.add_argument("--jobs-dir", required=True)
     s.add_argument("--out", default="", help="写しのZIPを書き出すフォルダ（標準は、保存先の隣の aio-backup）")
     s.add_argument("--stored", default="", help="最後の写しを置いた、消えない場所（例：Google Drive / AIオフィスの写し / ファイル名）")
+    s.add_argument("--checked", nargs="+", default=[], help="--stored と一緒に使う。保管先から取り直した照合用のファイル（かフォルダ）。目録と合えば記録し、照合用のファイルを消す")
     s.add_argument("--changed", action="store_true", help="最後の完全な写しのあと動いた作業票だけを入れる（提出の前に保存しただけの作業票も入る。小さい。戻すときは、完全な写しと組み合わせる）")
     s.add_argument("--keep-old", action="store_true", help="作業ディスクの古い写しを片づけない")
     s.set_defaults(fn=cmd_backup)

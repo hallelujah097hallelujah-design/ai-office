@@ -3806,6 +3806,54 @@ class BackupTests(unittest.TestCase):
         self.assertIn("記事の作業は止めず", str(stop.exception))
         self.assertEqual(sorted(p.name for p in out.iterdir()), before)
 
+    def test_copies_written_to_a_new_folder_each_time_do_not_pile_up(self):
+        j = Job(self)
+        base = Path(j.tmp.name)
+        root = base.parent / (base.name + "-many")
+        self.addCleanup(shutil.rmtree, root, True)
+
+        def make(name, *extra):
+            time.sleep(1.1)
+            code, msg = run(["backup", "--jobs-dir", str(base), "--out", str(root / name), *extra])
+            self.assertEqual(code, 0, msg)
+            return max((root / name).glob("aio-jobs-*.zip"), key=lambda p: p.stat().st_mtime_ns), msg
+        root.mkdir()
+        (root / "one").mkdir()
+        (root / "one" / "memo.txt").write_text("本人のメモ", encoding="utf-8")
+        old = root / "before"                      # この版より前に作られた、記録のない写しには触れない
+        old.mkdir()
+        (old / "aio-jobs-changed-20261227-010203.zip").write_bytes(b"old copy")
+        first, _ = make("one")
+        run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / " + first.name])
+        second, _ = make("two", "--changed")
+        self.assertTrue(first.exists() and second.exists())        # 保管先に置いた最後の写しと、いまの写しは残す
+        # 保管先から取り直した写しは、目録と照合してから片づける
+        back = root / "download"
+        back.mkdir()
+        (back / second.name).write_bytes(b"broken")
+        with self.assertRaises(SystemExit) as stop:
+            run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / " + second.name, "--checked", str(back)])
+        self.assertIn("目録と合いません", str(stop.exception))
+        self.assertFalse(json.loads((base / "backup.json").read_text(encoding="utf-8")).get("stored"))
+        with self.assertRaises(SystemExit):                        # 作業ディスクの写しそのものは、照合用として渡せない
+            run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / " + second.name, "--checked", str(second)])
+        shutil.copy(second, back / second.name)
+        (back / "other.txt").write_text("別のファイル", encoding="utf-8")
+        code, msg = run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / " + second.name, "--checked", str(back)])
+        self.assertEqual(code, 0, msg)
+        self.assertIn("目録と一致しました", msg)
+        self.assertFalse((back / second.name).exists())
+        self.assertTrue((back / "other.txt").exists() and second.exists())
+        third, msg = make("three", "--changed")
+        self.assertFalse(first.exists())                           # 別のフォルダに書き出した古い世代も片づける
+        self.assertIn("作業ディスクの古い写し1世代", msg)
+        self.assertTrue((root / "one" / "memo.txt").exists())
+        run(["backup", "--jobs-dir", str(base), "--stored", "Google Drive / " + third.name])
+        make("four", "--changed")
+        self.assertFalse((root / "two").exists())                  # 自分で作って空になったフォルダは消す
+        self.assertTrue(third.exists())
+        self.assertEqual((old / "aio-jobs-changed-20261227-010203.zip").read_bytes(), b"old copy")
+
     def test_images_of_published_articles_are_cleared_only_after_the_owner_agreed(self):
         j = Job(self)
         base = Path(j.tmp.name)
